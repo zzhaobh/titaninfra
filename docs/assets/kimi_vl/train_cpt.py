@@ -1,4 +1,3 @@
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -30,7 +29,7 @@ model = ModelConfig(
     ac_mode="selective",  # Recompute selected activations to save memory.
     compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-# Proportions select packed rows. Token counts depend on the lengths of those rows.
+# A fresh run targets a 70/30 split of nonpadding inputs across these two streams.
 streams = [
     StreamConfig(
         family="kimi_vl",  # Use Kimi's native message and text conventions.
@@ -38,7 +37,7 @@ streams = [
         local="/data/raw/pretrain.jsonl",
         stream_id="text",
         data_type="text",
-        proportion=0.7,  # Sampling weight per packed row.
+        proportion=0.7,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -48,7 +47,7 @@ streams = [
         local="/data/raw/sft.parquet",
         stream_id="messages",
         data_type="messages",
-        proportion=0.3,  # Sampling weight per packed row.
+        proportion=0.3,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -64,12 +63,11 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # Eight rows per update / (four ranks x one row) = two microbatch groups.
+    # Target eight full rows of input tokens. Whole conversations can change the group count.
     accelerator_graph="off",  # EP=4 already requires eager execution.
-    # Compare preparing both groups up front with preparing each just before use.
+    # Compare preparing all groups up front with preparing each just before use.
     preprocess_microbatch_groups_lazily=False,  # Set True for the second run.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=8,
@@ -94,5 +92,7 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)

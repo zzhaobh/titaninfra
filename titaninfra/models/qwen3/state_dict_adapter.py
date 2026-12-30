@@ -4,15 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""
-This script is adapted from torchtitan/models/llama3/model/state_dict_adapter.py.
-
-We can use this script to adapt the checkpoint from HF to the format that we can load into
-the torchtitan model and vice versa.
-This can enable us to do a parity test with the HF implementation and make sure that our results are
-aligned with the HF implementation.
-
-"""
+"""Bidirectional HF checkpoint conversion, adapted from TorchTitan's Llama3 adapter."""
 
 from __future__ import annotations
 
@@ -58,18 +50,13 @@ class Qwen3StateDictAdapter(MoEStateDictAdapter):
             "lm_head.weight": "lm_head.weight",
         }
 
-    def to_hf(
-        self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
-    ) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False) -> dict[str, Any]:
         """
         1. Convert between the HF shape and the torchtitan shape.
-        2. Split the GroupedExperts' weight into separate expert's wegiht.
+        2. Split grouped-linear weights into individual expert weights.
         """
         if to_quantized_layout:
-            raise ValueError(
-                f"{type(self).__name__} does not support loading quantized "
-                "HF checkpoints."
-            )
+            raise ValueError(f"{type(self).__name__} does not support loading quantized HF checkpoints.")
         state_dict = self._native_fused_linears_to_hf(
             state_dict,
             split_routed_experts=True,
@@ -87,15 +74,13 @@ class Qwen3StateDictAdapter(MoEStateDictAdapter):
                 layer_num = re.search(r"\d+", key).group(0)
                 new_abstract_key = to_hf_map[abstract_key]
 
-                # Store the GroupedExperts Weight metadata for from_hf()
+                # Store grouped-weight metadata for from_hf().
                 if isinstance(value, DTensor):
-                    self.grouped_expert_weight_placements[
-                        abstract_key
-                    ] = value.placements
+                    self.grouped_expert_weight_placements[abstract_key] = value.placements
                     self.grouped_expert_weight_shape[abstract_key] = value.shape
                     self.grouped_expert_weight_mesh[abstract_key] = value.device_mesh
 
-                    # Split GroupedExperts weight to local individual expert weights
+                    # Split the grouped weight into local individual experts.
                     local_expert_fqn = self._get_local_experts_weights(
                         new_abstract_key,
                         abstract_key,
@@ -144,18 +129,13 @@ class Qwen3StateDictAdapter(MoEStateDictAdapter):
 
         return hf_state_dict
 
-    def from_hf(
-        self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
-    ) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False) -> dict[str, Any]:
         """
         1. Convert between the HF shape and the torchtitan shape.
-        2. Concate separate expert's wegiht into GroupedExperts' weight.
+        2. Concatenate individual expert weights into grouped-linear weights.
         """
         if is_quantized_layout:
-            raise ValueError(
-                f"{type(self).__name__} does not support loading quantized "
-                "HF checkpoints."
-            )
+            raise ValueError(f"{type(self).__name__} does not support loading quantized HF checkpoints.")
         self._validate_hf_rope_config(CosSinRoPE.Config)
 
         state_dict = {}
@@ -163,8 +143,7 @@ class Qwen3StateDictAdapter(MoEStateDictAdapter):
 
         if (
             # pyrefly: ignore [missing-attribute]
-            self.model_config.enable_weight_tying
-            and "lm_head.weight" not in hf_state_dict
+            self.model_config.enable_weight_tying and "lm_head.weight" not in hf_state_dict
         ):
             assert "model.embed_tokens.weight" in hf_state_dict
             hf_state_dict["lm_head.weight"] = hf_state_dict["model.embed_tokens.weight"]
@@ -182,9 +161,7 @@ class Qwen3StateDictAdapter(MoEStateDictAdapter):
                     expert_weights_by_layer[layer_num] = {}
                 if titan_abstract_key not in expert_weights_by_layer[layer_num]:
                     expert_weights_by_layer[layer_num][titan_abstract_key] = {}
-                expert_weights_by_layer[layer_num][titan_abstract_key][
-                    int(expert_num)
-                ] = value
+                expert_weights_by_layer[layer_num][titan_abstract_key][int(expert_num)] = value
 
                 # Use stored metadata to decide path (online vs offline)
                 # Online mode: local_experts_indices was populated during to_hf()

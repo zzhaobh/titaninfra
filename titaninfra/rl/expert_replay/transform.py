@@ -6,6 +6,9 @@
 
 """Model-config transformation swapping MoE routers for replay routers (R3).
 
+Managed RL uses only apply_expert_replay_transform. A separate private V4
+entry exercises fixed actions without advertising a managed worker.
+
 Applied to the resolved model config BEFORE model construction: every router
 config of one of the two verified exact types found at
 ``layers.N.feed_forward.router`` is cloned field-by-field into an
@@ -42,7 +45,7 @@ from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
 from titaninfra.config import ExpertReplayConfig
 from titaninfra.models.deepseek_v3.moe import DeepSeekV3Router
-from titaninfra.models.expert_replay.router import ExpertReplayRouter
+from titaninfra.models.expert_replay.router import DeepSeekV4ReplayRouter, ExpertReplayRouter
 from titaninfra.rl.expert_replay.visits import layer_visit_schedule, layer_visit_slots_by_layer
 
 __all__ = ["apply_expert_replay_transform"]
@@ -58,6 +61,10 @@ _SUPPORTED_ROUTER_CONFIG_TYPES = (
     TokenChoiceTopKRouter.Config,
     DeepSeekV3Router.Config,
 )
+
+
+def _router_fields(cfg: TokenChoiceTopKRouter.Config) -> dict:
+    return {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg) if f.init}
 
 
 def apply_expert_replay_transform(
@@ -107,9 +114,7 @@ def apply_expert_replay_transform(
                 f"model effective_layers={effective}."
             )
     elif spec.loop_start is not None:
-        raise ValueError(
-            "expert replay spec declares loop bounds but model_config has no 'loop' attribute."
-        )
+        raise ValueError("expert replay spec declares loop bounds but model_config has no 'loop' attribute.")
 
     # Materialize before mutating: traverse walks the live config tree.
     entries = list(model_config.traverse(TokenChoiceTopKRouter.Config))
@@ -159,8 +164,7 @@ def apply_expert_replay_transform(
             visit_slots = visit_slots_map.get(layer_index, ())
             if not visit_slots:
                 raise ValueError(
-                    f"MoE layer {layer_index} has no visits in the loop schedule; "
-                    "check model loop bounds."
+                    f"MoE layer {layer_index} has no visits in the loop schedule; check model loop bounds."
                 )
         replacements.append((layer_index, parent, attr, cfg, visit_slots))
 
@@ -174,15 +178,81 @@ def apply_expert_replay_transform(
 
     expected_slots: set[int] = set()
     for layer_index, parent, attr, cfg, visit_slots in replacements:
-        cloned = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg) if f.init}
         setattr(
             parent,
             attr,
             ExpertReplayRouter.Config(
                 replay_layer_index=layer_index,
                 replay_visit_slots=visit_slots,
-                **cloned,
+                **_router_fields(cfg),
             ),
         )
         expected_slots.update(visit_slots)
     return tuple(sorted(expected_slots))
+
+
+def _apply_v4_fixed_replay_transform(model_config, spec: ExpertReplayConfig) -> tuple[int, ...]:
+    """Bind a complete, auxiliary-free V4 trunk to explicitly supplied fixed actions.
+
+    Keep this out of the managed transform until worker capture, publication
+    and restart have been verified. The ordinary replay_microbatch boundary
+    requires actual packed data and enforces consumption of every column.
+    """
+    from torchtitan.models.common import MoE, SqrtSoftplus
+
+    from titaninfra.config._decoder import v4_routes_match
+    from titaninfra.models.deepseek_v4.attention import DeepSeekV4Attention
+    from titaninfra.models.deepseek_v4.model import DeepSeekV4Model
+    from titaninfra.models.deepseek_v4.moe import DeepSeekV4Router
+
+    if type(model_config) is not DeepSeekV4Model.Config or not model_config.released_layout:
+        raise ValueError("fixed V4 replay requires a released layout")
+    if not isinstance(spec, ExpertReplayConfig) or not spec.enabled:
+        raise ValueError("fixed V4 replay requires an enabled ExpertReplayConfig")
+    if model_config.mtp_layers or spec.loop_start is not None or getattr(model_config, "loop", None) is not None:
+        raise ValueError("fixed V4 replay does not support MTP or loop visits")
+    depth = len(model_config.layers)
+    if spec.num_hidden_layers != depth or spec.num_route_layers != depth:
+        raise ValueError("fixed V4 replay requires one route slot per physical layer")
+    entries = list(model_config.traverse(TokenChoiceTopKRouter.Config))
+    if len(entries) != depth or {fqn for fqn, *_ in entries} != {
+        f"layers.{i}.feed_forward.router" for i in range(depth)
+    }:
+        raise ValueError("fixed V4 replay requires a routed MoE at every physical layer")
+
+    # Validate and construct all replacements before mutating any component.
+    replacements = []
+    for index, layer in enumerate(model_config.layers):
+        attn = layer.attention
+        ffn = layer.feed_forward
+        if type(attn) is not DeepSeekV4Attention.Config or attn.layer_id != index or attn.n_layers != depth:
+            raise ValueError(f"fixed V4 replay requires the original layer topology at layer {index}")
+        if type(ffn) is not MoE.Config or type(ffn.router) is not DeepSeekV4Router.Config:
+            raise ValueError(f"fixed V4 replay requires the native DeepSeekV4Router at layer {index}")
+        cfg = ffn.router
+        if cfg.aux_loss is not None or attn.inner_attention.aux_loss is not None:
+            raise ValueError(f"fixed V4 replay excludes auxiliary losses at layer {index}")
+        dispatcher = ffn.routed_experts.token_dispatcher
+        if (
+            type(cfg.layer_id) is not int
+            or cfg.layer_id != index
+            or cfg.ordered_topk is not True
+            or type(cfg.score_func) is not SqrtSoftplus.Config
+            or cfg.num_experts != spec.num_experts
+            or cfg.top_k != spec.top_k
+            or cfg.vocab_size != model_config.vocab_size
+            or cfg.gate.in_features != model_config.dim
+            or cfg.gate.out_features != spec.num_experts
+            or ffn.num_experts != spec.num_experts
+            or dispatcher.num_experts != spec.num_experts
+            or dispatcher.top_k != spec.top_k
+            or not v4_routes_match(
+                {"layers": cfg.n_hash_layers, "vocab": cfg.vocab_size, "experts": cfg.num_experts, "top_k": cfg.top_k}
+            )
+        ):
+            raise ValueError(f"fixed V4 replay requires the original ordered router topology at layer {index}")
+        replacements.append(DeepSeekV4ReplayRouter.Config(replay_layers=depth, **_router_fields(cfg)))
+
+    for layer, router in zip(model_config.layers, replacements, strict=True):
+        layer.feed_forward.router = router
+    return tuple(range(depth))

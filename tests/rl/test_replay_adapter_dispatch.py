@@ -105,6 +105,8 @@ def _exchanges(shapes, experts, k, width):
 
 
 def _wave(adapters, active, audit):
+    from torchtitan.models.common.moe import token_dispatcher
+
     slots, visits, modules, spec, x, native = adapters
     experts, k = spec.num_experts, spec.top_k
     routes = _routes(slots, native, experts, active)
@@ -113,15 +115,30 @@ def _wave(adapters, active, audit):
     mismatches = 0
     shapes = []
     exchange = dist.all_to_all
+    functional = token_dispatcher.all_to_all_single
 
     def observe(outputs, inputs, *, group):
         result = exchange(outputs, inputs, group=group)
         assert group.size() == len(inputs) == len(outputs) == 2
         assert all(t.shape == inputs[0].shape for t in inputs + outputs)
+        if inputs[0].ndim == 1:
+            assert all(t.dtype == torch.int64 for t in inputs + outputs)
         shapes.append(tuple(inputs[0].shape))
         return result
 
-    with _batch(routes, slots, acc), patch.object(dist, "all_to_all", observe):
+    def observe_counts(counts, output_splits, input_splits, *, group):
+        assert output_splits is None and input_splits is None
+        assert group.size() == 2 and counts.shape == (2, experts // 2) and counts.dtype == torch.int64
+        pending = functional(counts, output_splits, input_splits, group=group)
+        # Observe the per-peer input shape without consuming the asynchronous result.
+        shapes.append(tuple(counts.shape[1:]))
+        return pending
+
+    with (
+        _batch(routes, slots, acc),
+        patch.object(dist, "all_to_all", observe),
+        patch.object(token_dispatcher, "all_to_all_single", observe_counts),
+    ):
         state = current_replay_state()
         assert state is not None
         if audit:
@@ -170,6 +187,8 @@ def _wave(adapters, active, audit):
     # Alter the observation only. Dropping a live collective could hang the peer.
     with pytest.raises(AssertionError, match="combine exchanges"):
         _exchanges(shapes[:-1], experts, k, x.shape[1])
+    with pytest.raises(AssertionError, match="combine exchanges"):
+        _exchanges([shapes[0], *shapes], experts, k, x.shape[1])
 
 
 @torch.no_grad()

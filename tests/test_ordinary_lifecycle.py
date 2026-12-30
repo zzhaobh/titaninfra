@@ -84,7 +84,7 @@ def test_grain_progress_waits_for_validated_restore(tmp_path, validated):
     from titaninfra.checkpointing.manager import CheckpointEvent
 
     with nullcontext() if validated else pytest.raises(ValueError, match="corrupt"):
-        with _checkpoint_output(tmp_path, "sft", data_loading="streaming", logging={"save_weights": False}) as output:
+        with _checkpoint_output(tmp_path, "sft", logging={"save_weights": False}) as output:
             engine = output.trainer.engine
             output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
             assert output.state["last_durable_checkpoint"] is None
@@ -111,7 +111,7 @@ def test_grain_progress_logging_failure_preserves_training_error(tmp_path, monke
 
     primary = RuntimeError("training failed")
     with pytest.raises(RuntimeError) as caught:
-        with _checkpoint_output(tmp_path, "sft", data_loading="streaming", logging={"save_weights": False}) as output:
+        with _checkpoint_output(tmp_path, "sft", logging={"save_weights": False}) as output:
             output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
             output.trainer.engine.num_completed_steps = 3
             monkeypatch.setattr(output, "persist", unavailable)
@@ -124,21 +124,30 @@ def test_grain_progress_logging_failure_preserves_training_error(tmp_path, monke
 
 
 @pytest.mark.parametrize("restored_step", [0, 2])
-def test_ordinary_load_persists_once(tmp_path, restored_step):
+@pytest.mark.parametrize("loading", [None, "full_preload"])
+def test_ordinary_load_persists_once(tmp_path, restored_step, loading):
     from titaninfra.checkpointing.manager import CheckpointEvent
 
-    with _checkpoint_output(tmp_path, "pretrain", data_loading="full_preload") as output:
+    options = {} if loading is None else {"data_loading": loading}
+    with _checkpoint_output(tmp_path, "pretrain", **options) as output:
         output.trainer.engine.num_completed_steps = restored_step
         with patch.object(output, "persist", wraps=output.persist) as persist:
             output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
             persist.assert_called_once_with()
+            if loading is None:
+                # Grain confirms the restored step after validation. The legacy manager confirms it on return.
+                assert output.state["last_durable_checkpoint"] is None
+                persist.reset_mock()
+                output.checkpoint_loaded()
+                persist.assert_called_once_with()
         state = json.loads(output.paths.run_manifest.read_text())
         assert state["latest_effective_update"] == restored_step
         assert state["last_durable_checkpoint"] == (restored_step or None)
 
 
-def test_ordinary_progress_excludes_model_export_and_missing_receipts(tmp_path):
-    with _checkpoint_output(tmp_path, "pretrain", data_loading="full_preload", last_save_model_only=True) as output:
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+def test_ordinary_progress_excludes_model_export_and_missing_receipts(tmp_path, loading):
+    with _checkpoint_output(tmp_path, "pretrain", data_loading=loading, last_save_model_only=True) as output:
         engine = output.trainer.engine
         receipts = iter([True, False, None, True])
         engine.checkpointer._save = lambda step, last: next(receipts)
@@ -152,6 +161,7 @@ def test_ordinary_progress_excludes_model_export_and_missing_receipts(tmp_path):
     assert state["checkpoint_events"]["durability_claim"] is False
 
 
+# Async uploads are a legacy-only path. Grain requires synchronous full checkpoints.
 class _Upload(Future):
     """Fail immediately if a monitor or cleanup tries to wait on an unfinished fixture."""
 
@@ -394,13 +404,40 @@ dist.destroy_process_group()
     assert all(json.loads((tmp_path / f"rank-{rank}.json").read_text())["gloo"] for rank in (0, 1))
 
 
+@pytest.fixture
+def entry_config(monkeypatch):
+    """Capture the real checkpoint selection without reading model or stream assets."""
+    from titaninfra.engine import grain, pretrain
+
+    captured = {}
+
+    def loaders(streams, train, *args, **kwargs):
+        assert train.uses_grain
+        weighted = any(stream.data_type == "messages" for stream in streams)
+        return SimpleNamespace(streams=streams, weighted=weighted), None
+
+    def config(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            training=SimpleNamespace(steps=kwargs["train_config"].steps),
+            checkpointer=SimpleNamespace(),
+            parallelism=SimpleNamespace(),
+        )
+
+    monkeypatch.setattr(pretrain, "build_model_spec", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(grain, "loaders", loaders)
+    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
+    return captured
+
+
 @pytest.mark.parametrize("task", ["pretrain", "sft", "cpt"])
 @pytest.mark.parametrize("absolute", [False, True])
-def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task, absolute):
-    from titaninfra.engine import pretrain, train_step
+def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task, absolute, entry_config):
+    from titaninfra.engine import grain, pretrain
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
     from titaninfra.utils.resume import resolve_checkpoint_config
 
-    train = make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path / "dump"), steps=2,
+    train = make_test_train_config(dump_folder=str(tmp_path / "dump"), steps=2,
                                    ckpt_subdir=str(tmp_path / "absolute") if absolute else "checkpoints",
                                    logging={"task": "rl"}, enable_wandb=False)
     model = make_test_model_config(name="qwen3/8B")
@@ -408,27 +445,19 @@ def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task,
     monkeypatch.chdir(tmp_path)
     expected = resolve_checkpoint_config(resume_from=train.resume_from, ckpt_subdir=train.ckpt_subdir,
                                          dump_folder=train.dump_folder, hf_ckpt_path=None, task_name="recipe", stage=task)
-    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
-                           layers=[], max_context_length=train.seq_len)
-    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
-    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
-    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
-    captured = {}
-
-    def config(**kwargs):
-        captured.update(kwargs)
-        return SimpleNamespace(training=SimpleNamespace(steps=train.steps))
-
-    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
+    captured = entry_config
     for name in ("setup_training_hooks", "build_and_inject_data_metrics"):
         monkeypatch.setattr(pretrain, name, lambda *a, **kw: None)
     monkeypatch.setattr("torch.distributed.barrier", lambda: None)
     calls = []
 
     class Trainer:
-        def __init__(self, cfg):
+        def __init__(self, cfg, *args, **kwargs):
             self.config = cfg
-            self.engine = SimpleNamespace(checkpointer=SimpleNamespace(load=lambda: None))
+            self.engine = SimpleNamespace(checkpointer=SimpleNamespace(load=lambda: None), loss_fn=None)
+            self.dataloader = SimpleNamespace(
+                group=SimpleNamespace(agree=lambda fn: fn()), worker_stats={}, target=train.seq_len, main_steps=train.steps,
+            )
 
         def train(self):
             calls.append("train")
@@ -438,13 +467,15 @@ def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task,
         def close(self):
             calls.append("close")
 
-    monkeypatch.setattr(train_step, "TitanInfraTrainer", Trainer)
+    monkeypatch.setattr(grain, "build", Trainer)
+    monkeypatch.setattr(grain, "check", lambda trainer, *, finish: calls.append(("check", finish)))
+    monkeypatch.setattr(OrdinaryRunOutput, "record_stream_exposure", lambda self, phase: calls.append(phase))
     result = pretrain.run_train(model, train, stream, task_name="recipe")
     assert result.stage == task and result.ckpt_dir == expected.ckpt_subdir
     assert captured["ckpt_setup"] == expected and captured["dump_folder"] == expected.dump_folder
     assert captured["ckpt_dir"] == expected.ckpt_subdir
     assert captured["run_paths"].attempt_root.is_relative_to(tmp_path / "dump/logs/rl")
-    assert calls == ["train", "close"]
+    assert calls == ["train", ("check", True), "finish", "close"]
     state = json.loads(captured["run_paths"].run_manifest.read_text())
     assert state["checkpoint"] == vars(expected)
     records = [json.loads(line) for path in captured["run_paths"].workers.rglob("*.jsonl")
@@ -492,29 +523,19 @@ def test_sink_close_failure_has_failure_artifact(tmp_path, monkeypatch):
     assert "sink-close-failure" in next((root / "failures").glob("*.json")).read_text()
 
 
-def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_path, monkeypatch):
+def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_path, monkeypatch, entry_config):
     from titaninfra.engine import pretrain, train_step
 
     primary = RuntimeError("engine-construction")
-    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
-                           layers=[], max_context_length=128)
-    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
-    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
-    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
-    captured = {}
+    captured = entry_config
 
-    def config(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    def engine(*args):
+    def engine(config, *, engine_cls):
+        assert engine_cls is not None
         assert captured["run_paths"].run_manifest.is_file()
         raise primary
 
-    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
-    monkeypatch.setattr(train_step, "TitanInfraTrainer", engine)
-    train = make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path),
-                                   ckpt_subdir=str(tmp_path / "ckpt"))
+    monkeypatch.setattr(train_step.OfflineTrainer, "_bind_runtime", staticmethod(engine))
+    train = make_test_train_config(dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"))
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
     assert caught.value is primary
@@ -530,7 +551,7 @@ def test_grain_initialization_log_follows_selection(tmp_path, monkeypatch, caplo
     path = tmp_path / "step-2"
     path.mkdir()
     config = make_test_train_config(
-        data_loading="streaming", dump_folder=str(tmp_path / "out"), ckpt_subdir="ckpt",
+        dump_folder=str(tmp_path / "out"), ckpt_subdir="ckpt",
         initial_load_path=str(path) if source in ("model_only", "hf") else None,
         initial_load_model_only=True if source == "model_only" else None,
         initial_load_in_hf=source == "hf",
@@ -584,29 +605,23 @@ def test_checkpoint_config_failure_still_has_attempt(tmp_path):
 
 
 def test_resume_from_enables_wandb_legacy_lookup(tmp_path, monkeypatch):
+    from titaninfra.checkpointing import grain
     from titaninfra.engine import pretrain
-    from titaninfra.utils.resume import CheckpointSetup
 
-    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
-                           layers=[], max_context_length=128)
-    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
-    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
-    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
-    monkeypatch.setattr(pretrain, "resolve_checkpoint_config", lambda **kw: CheckpointSetup("ckpt", str(tmp_path), None, False))
-    monkeypatch.setattr(pretrain, "validate_initial_checkpoint", lambda setup: None)
-    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", lambda **kw: object())
+    monkeypatch.setattr(pretrain, "build_model_spec", lambda *args: SimpleNamespace())
+    selection = grain.Selection(path=tmp_path / "source" / "step-2", folder=True)
+    monkeypatch.setattr(grain, "select", lambda train, setup: selection)
     calls = []
-    monkeypatch.setattr(pretrain, "setup_wandb_env", lambda *a, **kw: calls.append(kw))
     stop = RuntimeError("after-resume-lookup")
 
-    def data(*a, **kw):
+    def observe(*a, **kw):
+        calls.append(kw)
         raise stop
 
-    monkeypatch.setattr("titaninfra.engine.train_step.TitanInfraTrainer", data)
+    monkeypatch.setattr(pretrain, "setup_wandb_env", observe)
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"),
-                           make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path),
-                                                  resume_from=str(tmp_path / "source")),
+                           make_test_train_config(dump_folder=str(tmp_path), resume_from=str(tmp_path / "source")),
                            _streams("pretrain"))
     assert caught.value is stop
     assert calls[0]["is_resume"] is True

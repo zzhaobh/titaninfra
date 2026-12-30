@@ -116,6 +116,8 @@ class BridgeResult:
 class FamilyMessageRenderer:
     """Adapter from family message encoders to the RL renderer interface."""
 
+    uses_base_images = False
+
     def __init__(
         self, tokenizer: Any, family: str, *, reasoning_effort=None, system_instruction=None,
         image_budget=None, image_prompt_tokens=None,
@@ -127,6 +129,16 @@ class FamilyMessageRenderer:
         self.system_instruction = system_instruction
         self._tokenizer = tokenizer
         self.family = family
+        if family == "inkling2_loop":
+            from titaninfra.rl.environments.inkling_base import base_stop_policy
+
+            base = base_stop_policy(tokenizer)
+            if base is not None:
+                if any(option is not None for option in (reasoning_effort, system_instruction, image_budget)):
+                    raise ValueError("Mini Base image prompts exclude effort, system instructions and image budgets")
+                self.uses_base_images = True
+                self._stop_policy = base
+                return
         self._stop_policy = stop_policy_for(tokenizer, family)
 
     @property
@@ -148,6 +160,12 @@ class FamilyMessageRenderer:
             raise ValueError("history and history_policy are mutually exclusive")
         if history_policy is not None and not isinstance(history_policy, HistoryPolicy):
             raise TypeError("history_policy must be a HistoryPolicy")
+        if self.uses_base_images:
+            from titaninfra.rl.environments.inkling_base import render_question
+
+            if history is not None or history_policy is not None:
+                raise ValueError("Mini Base supports one image question without history")
+            return render_question(self._tokenizer, messages, self._stop_policy)
         if self.family == 'inkling2_loop':
             from titaninfra.data.native_encoder import render_native_prompt
 
@@ -223,6 +241,10 @@ class FamilyMessageRenderer:
         return self._tokenizer.decode(list(token_ids))
 
     def parse_completion(self, token_ids, finish_reason, context=None):
+        if self.uses_base_images:
+            from titaninfra.rl.environments.inkling_base import parse_answer
+
+            return parse_answer(self._tokenizer, token_ids, finish_reason)
         # Family parsers already have a verbatim, unterminated-token path.
         # Reuse only that rendering behavior, preserving the actual stop evidence.
         repeated = finish_reason == "repetition"
@@ -261,6 +283,10 @@ def build_configured_renderer(
         max_response_tokens=max_response_tokens,
         max_context_tokens=max_context_tokens,
     )
+    if config.text_stop_token_ids:
+        from titaninfra.rl.environments.text_renderer import SingleTurnTextRenderer
+
+        return SingleTurnTextRenderer(tokenizer, config.family)
     if config.family == "inkling2_loop" or config.image_budget is not None:
         return FamilyMessageRenderer(
             tokenizer,

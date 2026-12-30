@@ -1,9 +1,16 @@
-"""Read the existing trainer allocation without initializing distributed state."""
+"""Allocation and tensor helpers that never initialize a process group."""
 
 import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
+
+
+def materialize_full(value: Any) -> Any:
+    """Gather FSDP or EP shards on their owning mesh. Leave plain tensors untouched."""
+    full_tensor = getattr(value, "full_tensor", None)
+    return full_tensor() if callable(full_tensor) else value
 
 
 def worker_world_size() -> int | None:

@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any, NamedTuple
@@ -10,9 +11,18 @@ from typing import Any, NamedTuple
 import torch
 
 from titaninfra.config import StreamConfig
+from titaninfra.config.data import is_repeating_record_stream
 from titaninfra.data.elastic_plan import PackedRow
-from titaninfra.data.grain_documents import Occurrence, process_window
+from titaninfra.data.grain_documents import (
+    InterleavedChunk,
+    Occurrence,
+    _digest,
+    check_interleaved_stream,
+    image_family,
+    process_window,
+)
 from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource
+from titaninfra.data.multimodal.image_processor import KIMI_IMAGE_RECIPE
 from titaninfra.data.packer import MMDoc, StreamingPacker, strategy_to_pack_mode
 
 logger = logging.getLogger(__name__)
@@ -30,8 +40,42 @@ class Probe(NamedTuple):
     length: int
     labels: int
     first: int
-    cuts: tuple[int, ...]
+    cuts: tuple[int | InterleavedChunk, ...]
     patches: int
+
+    def valid_cuts(self, *, continuous_interleaved: bool, seq_len: int) -> bool:
+        if not continuous_interleaved:
+            return (
+                all(type(c) is int and 0 < c <= self.length for c in self.cuts)
+                and tuple(sorted(set(self.cuts))) == self.cuts
+            )
+        if not self.cuts:
+            return self.length <= seq_len + 1
+        start = labels = patches = 0
+        for chunk in self.cuts:
+            if (
+                type(chunk) is not InterleavedChunk
+                or any(type(n) is not int for n in chunk)
+                or not 1 <= chunk.stop - start - 1 <= seq_len
+                or not 0 <= chunk.labels <= chunk.stop - start - 1
+                or (len(self.cuts) > 1 and not chunk.labels)
+                or chunk.patches < 0
+            ):
+                return False
+            start = chunk.stop
+            labels += chunk.labels
+            patches += chunk.patches
+        return start == self.length and labels + self.first == self.labels and patches == self.patches
+
+    def rejected(self, reason: str) -> "Probe":
+        """Keep the original draw coordinates for the exclusion audit."""
+        occ, name = self.occurrence, self.business_id
+        return Probe(occ, name, reason, _digest(occ, name, reason, None), 0, 0, 0, (), 0)
+
+
+def _prefix_digest(document_digest: str, limit: int) -> str:
+    """Bind a fixed-row cut to the entire document, including the discarded suffix."""
+    return digest(("no-pack-text-prefix-v1", document_digest, limit))
 
 
 class Span(NamedTuple):
@@ -44,6 +88,57 @@ class Span(NamedTuple):
 class RowRef(NamedTuple):
     row: PackedRow
     spans: tuple[Span, ...]
+
+
+def _chunk_at(chunks, start):
+    index = bisect_right(chunks, start, key=lambda c: c.stop)
+    if index == len(chunks) or start != (chunks[index - 1].stop if index else 0):
+        raise ValueError("invalid interleaved chunk offset")
+    return index, chunks[index]
+
+
+def _chunk_data(doc, chunks, span):
+    """Translate consecutive unshifted row offsets back to the original document and grids."""
+    index, chunk = _chunk_at(chunks, span.start)
+    if chunk.stop != span.stop:
+        raise ValueError("invalid interleaved chunk boundary")
+    # The preceding rows each included one lookahead token for the shift.
+    start, stop = span.start - index, span.stop - index
+    fragment = doc.tokens[start:stop]
+    if stop == len(doc.tokens) + 1:
+        # A terminal image without EOS has no next target. Keep the closing
+        # marker as an input. This masked slot is never sent to the model.
+        fragment.append((0, -100))
+    if not chunk.patches:
+        return fragment, None
+    pixels, grids = doc.images
+    offset = sum(c.patches for c in chunks[:index])
+    selected = []
+    cursor = 0
+    for grid in grids:
+        if cursor >= offset:
+            selected.append(grid)
+        cursor += math.prod(grid)
+        if cursor >= offset + chunk.patches:
+            break
+    if cursor != offset + chunk.patches or sum(map(math.prod, selected)) != chunk.patches:
+        raise ValueError("interleaved chunk grid drift")
+    return fragment, (pixels[offset:cursor], selected)
+
+
+def _matches_pixels(packed: torch.Tensor | None, parts: list[torch.Tensor]) -> bool:
+    """Compare each document against its packed view without allocating another full row."""
+    if packed is None:
+        return not parts
+    if not parts or not packed.ndim:
+        return False
+    start = 0
+    for part in parts:
+        stop = start + len(part)
+        if part.dtype != packed.dtype or not torch.equal(packed[start:stop], part):
+            return False
+        start = stop
+    return start == len(packed)
 
 
 def document_requests(spans: tuple[Span, ...]) -> tuple[tuple[Occurrence, ...], ...]:
@@ -70,24 +165,70 @@ class Stream:
     tokenizer: Any
     assets: str
     mix_weight: float = 1.0
+    continuous_interleaved: bool = field(default=False, kw_only=True)
     _bound_config: str = field(init=False, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, "_bound_config", digest(self.config.replay_options(mode="json")))
 
     def check_config(self):
-        if digest(self.config.replay_options(mode="json")) != self._bound_config:
+        self._checked_options()
+
+    def _checked_options(self):
+        options = self.config.replay_options(mode="json")
+        if digest(options) != self._bound_config:
             raise ValueError("stream config drift")
+        return options
+
+    @property
+    def full_sample_text(self) -> bool:
+        return self.rule == "full_sample" and self.config.data_type == "text" and self.config.resolution_policy is None
+
+    def admit_full_sample(self, probes: tuple[Probe, ...], seq_len: int) -> tuple[Probe, ...]:
+        """Apply the complete-text limit before selection, retaining source coordinates."""
+        if not self.full_sample_text:
+            return probes
+
+        return tuple(p if p.length <= seq_len + 1 else p.rejected("overlength") for p in probes)
+
+    @property
+    def _no_pack_text(self) -> bool:
+        return self.config.data_type == "text" and is_repeating_record_stream(self.config)
+
+    def admit_no_pack_text(self, probes: tuple[Probe, ...], seq_len: int) -> tuple[Probe, ...]:
+        """Count one shifted prefix per plain-text record in fixed-step record batches."""
+        if not self._no_pack_text:
+            return probes
+        limit = seq_len + 1
+
+        def admit(probe: Probe) -> Probe:
+            if probe.reason:
+                return probe
+            if probe.length < 2:
+                return probe.rejected("too_short")
+            if probe.length <= limit:
+                return probe
+            if probe.labels != probe.length or probe.first != 1 or probe.patches or probe.cuts:
+                raise ValueError("unsafe no_pack text cut")
+            return probe._replace(length=limit, labels=limit, digest=_prefix_digest(probe.digest, limit))
+
+        return tuple(map(admit, probes))
 
     def warn_overlength(self, probe: Probe, seq_len: int) -> None:
-        if probe.reason == "overlength" and self.rule == "no_pack" and self.config.data_type == "messages":
+        messages = self.config.data_type == "messages"
+        if (probe.reason == "overlength" and (messages or self.full_sample_text)) or (
+            messages and probe.reason == "image_budget"
+        ):
             occ = probe.occurrence
             logger.warning(
-                "Grain no_pack dropping overlength SFT sample stream=%s epoch=%d index=%d seq_len=%d",
+                "Grain %s dropping overlength %s sample stream=%s epoch=%d index=%d seq_len=%d reason=%s",
+                self.rule,
+                "SFT" if messages else "text",
                 occ.stream_id,
                 occ.epoch,
                 occ.index,
                 seq_len,
+                probe.reason,
             )
 
     @property
@@ -100,19 +241,18 @@ class Stream:
 
     @property
     def identity(self):
-        self.check_config()
+        options = self._checked_options()
         if not self.assets:
             raise ValueError("require tokenizer/template assets fingerprint")
-        return digest(
-            (
-                self.sid,
-                self.source.digest,
-                self.assets,
-                self.config.replay_options(
-                    mode="json", exclude={"local", "remote", "cache_limit"}
-                ),
-            )
-        )
+        # Check live paths and limits before excluding them from the portable identity.
+        for key in ("local", "remote", "cache_limit"):
+            options.pop(key, None)
+        if self.config.resolution_policy is not None and image_family(self.config) == "kimi_vl":
+            options["image_recipe"] = KIMI_IMAGE_RECIPE
+        if self.continuous_interleaved:
+            check_interleaved_stream(self.config)
+            options["continuous_interleaved"] = "chunks-v1"
+        return digest((self.sid, self.source.digest, self.assets, options))
 
     def boundaries(self):
         if self.rule != "sentence_boundary":
@@ -127,7 +267,7 @@ class Stream:
             ids.extend(encoded)
         return tuple(ids)
 
-    def _read(self, req, seq_len, *, admit=None):
+    def _read(self, req, seq_len, *, admit=None, process=None):
         self.check_config()
         indices = tuple(x.index for x in req)
         rows = self.source.windows((indices,), max_bytes=None if admit is None else admit.remaining)[0]
@@ -140,8 +280,16 @@ class Stream:
             if fatal:
                 raise ValueError("raw bytes or pixels budget")
 
-        results = process_window(
-            rows, self.config, self.tokenizer, seq_len=seq_len, epoch=req[0].epoch, start_ordinal=req[0].ordinal
+        # Workers may reuse encoded documents only after source and admission checks.
+        encode = process_window if process is None else process
+        results = encode(
+            rows,
+            self.config,
+            self.tokenizer,
+            seq_len=seq_len,
+            epoch=req[0].epoch,
+            start_ordinal=req[0].ordinal,
+            **({"continuous_interleaved": True} if self.continuous_interleaved else {}),
         )
         if tuple(x.occurrence for x in results) != tuple(req):
             raise ValueError("native occurrence drift")
@@ -165,22 +313,22 @@ class Stream:
             tokens = x.document.tokens if mm else x.document or []
             patches = sum(math.prod(g) for g in x.document.images[1]) if mm else 0
             cuts = tuple(i + 1 for i, t in enumerate(tokens) if t[0] in boundaries) if boundaries else ()
+            if x.chunks and not self.continuous_interleaved:
+                raise ValueError("unexpected interleaved chunk plan")
             return Probe(
                 x.occurrence,
                 x.business_id,
                 x.reason,
                 x.digest,
-                len(tokens),
+                x.chunks[-1].stop if x.chunks else len(tokens),
                 sum(t[1] != -100 for t in tokens),
                 int(bool(tokens) and tokens[0][1] != -100),
-                cuts,
+                x.chunks or cuts,
                 patches,
             )
 
         if repeats is None:
             return tuple(map(describe, outcomes))
-        from titaninfra.data.grain_documents import _digest
-
         result = []
         for item, group in zip(outcomes, repeats, strict=True):
             base = describe(item)
@@ -217,17 +365,34 @@ class Stream:
                 yield from (self._read(req, seq_len) if read is None else read(req, seq_len))
 
         for i, (span, x) in enumerate(zip(ref.spans, documents(), strict=True)):
-            if x.reason or x.digest != span.digest:
-                raise ValueError(f"native content drift: {span}")
             doc = x.document
+            if x.reason or doc is None:
+                raise ValueError(f"native content drift: {span}")
             tokens, images = (doc.tokens, doc.images) if isinstance(doc, MMDoc) else (doc, None)
-            if not 0 <= span.start < span.stop <= len(tokens) or (
-                (images or self.rule in ("full_sample", "no_pack")) and (span.start or span.stop != len(tokens))
+            length = len(tokens)
+            if x.digest != span.digest:
+                # Only fixed-step plain-text admission can issue this cut. An
+                # ordinary exact reference still requires the whole document.
+                if (
+                    not self._no_pack_text
+                    or isinstance(doc, MMDoc)
+                    or length <= seq_len + 1
+                    or span.digest != _prefix_digest(x.digest, seq_len + 1)
+                ):
+                    raise ValueError(f"native content drift: {span}")
+                length = seq_len + 1
+            if x.chunks:
+                if not self.continuous_interleaved or len(ref.spans) != 1:
+                    raise ValueError("unexpected interleaved chunk plan")
+                fragment, images = _chunk_data(doc, x.chunks, span)
+            elif not 0 <= span.start < span.stop <= length or (
+                (images or self.rule in ("full_sample", "no_pack")) and (span.start or span.stop != length)
             ):
                 raise ValueError("illegal span")
-            if (i and span.start) or (i + 1 < len(ref.spans) and span.stop != len(tokens)):
+            elif (i and span.start) or (i + 1 < len(ref.spans) and span.stop != len(tokens)):
                 raise ValueError("illegal continuation")
-            fragment = tokens[span.start : span.stop]
+            else:
+                fragment = tokens[span.start : span.stop]
             expected_tokens.extend(fragment)
             positions.extend(range(len(fragment)))
             if images and images[0] is not None:
@@ -240,11 +405,7 @@ class Stream:
             weights = [t[2] if len(t) == 3 else float(t[1] != -100) for t in expected_tokens]
         native = ([t[0] for t in expected_tokens], [t[1] for t in expected_tokens], positions, weights, grids)
         actual = (sample.input_ids, sample.labels, sample.positions, sample.loss_weights, sample.grid_thw or [])
-        if (
-            digest(native) != digest(actual)
-            or bool(pixels) != (sample.pixel_values is not None)
-            or (pixels and not torch.equal(torch.cat(pixels), sample.pixel_values))
-        ):
+        if digest(native) != digest(actual) or not _matches_pixels(sample.pixel_values, pixels):
             raise ValueError("native realization drift")
         patches = sum(math.prod(g) for g in sample.grid_thw or [])
         expected = self.reference(
@@ -284,27 +445,33 @@ class Stream:
         else:
             sample = self.packed(ref, seq_len, read=read)
         pad = seq_len - ref.row.input_tokens
+        # Shift and pad each field once. Keep the reference conversion
+        # independent so the seal still catches a corrupted delivery.
+        tokens = sample.input_ids[:-1] + [pad_id] * pad
+        positions = sample.positions[:-1] + [-1] * pad
+        targets = sample.labels[1:] + [-100] * pad
+        weights = sample.loss_weights[1:] + [0.0] * pad if sample.loss_weights is not None else None
         if sealed:
             expected = dict(
-                input=torch.as_tensor(sample.input_ids[:-1] + [pad_id] * pad, dtype=torch.int64),
-                positions=torch.as_tensor(sample.positions[:-1] + [-1] * pad, dtype=torch.int64),
+                input=torch.as_tensor(tokens, dtype=torch.int64),
+                positions=torch.as_tensor(positions, dtype=torch.int64),
                 padding_mask=torch.as_tensor([False] * ref.row.input_tokens + [True] * pad),
             )
-            if sample.loss_weights is not None:
-                expected["loss_weights"] = torch.as_tensor(sample.loss_weights[1:] + [0.0] * pad, dtype=torch.float32)
+            if weights is not None:
+                expected["loss_weights"] = torch.as_tensor(weights, dtype=torch.float32)
             if sample.pixel_values is not None:
                 expected.update(pixel_values=sample.pixel_values, grid_thw=sample.grid_thw)
-            seal = row_seal(ref, expected, torch.as_tensor(sample.labels[1:] + [-100] * pad, dtype=torch.int64))
+            seal = row_seal(ref, expected, torch.as_tensor(targets, dtype=torch.int64))
         output = {
-            "input": torch.LongTensor(sample.input_ids[:-1] + [pad_id] * pad),
-            "positions": torch.LongTensor(sample.positions[:-1] + [-1] * pad),
+            "input": torch.LongTensor(tokens),
+            "positions": torch.LongTensor(positions),
             "padding_mask": torch.arange(seq_len) >= ref.row.input_tokens,
         }
-        if sample.loss_weights is not None:
-            output["loss_weights"] = torch.tensor(sample.loss_weights[1:] + [0.0] * pad, dtype=torch.float32)
+        if weights is not None:
+            output["loss_weights"] = torch.tensor(weights, dtype=torch.float32)
         if sample.pixel_values is not None:
             output.update(pixel_values=sample.pixel_values, grid_thw=sample.grid_thw)
-        labels = torch.LongTensor(sample.labels[1:] + [-100] * pad)
+        labels = torch.LongTensor(targets)
         if blocks:
             ids = torch.zeros(seq_len, dtype=torch.uint8)
             if self.config.data_type == "messages":
@@ -317,21 +484,52 @@ class Stream:
         return output, labels
 
 
-def tensor_id(t):
+def _tensor_bytes(t):
     if t.device.type != "cpu" or t.layout != torch.strided:
         raise ValueError("expected dense CPU tensor")
-    return str(t.dtype), list(t.shape), sha256(t.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest()
+    # Hash the live buffer on every check. Token IDs and masks already expose
+    # contiguous bytes, including slices that start inside a larger allocation.
+    if t.dtype in (torch.int64, torch.bool, torch.float32) and t.is_contiguous() and t.numel():
+        return t.numpy()
+    return t.contiguous().reshape(-1).view(torch.uint8).numpy()
 
 
-def row_seal(ref, output, labels):
-    return digest(
-        (
-            ref.row.content_digest,
-            ref.row.row_id,
-            {k: tensor_id(v) if torch.is_tensor(v) else v for k, v in output.items()},
-            tensor_id(labels),
-        )
-    )
+def tensor_id(t):
+    return str(t.dtype), list(t.shape), sha256(_tensor_bytes(t)).hexdigest()
+
+
+def flat_tensor_id(parts):
+    """Hash a leading-axis concatenation without copying the batch or image patches."""
+    first = parts[0]
+    if len(parts) == 1:
+        return tensor_id(first)
+    h = sha256()
+    length = 0
+    for part in parts:
+        if part.dtype != first.dtype or not part.ndim or part.shape[1:] != first.shape[1:]:
+            raise ValueError("inconsistent flat row layout")
+        if part.ndim == 1 and part.shape != first.shape:
+            raise ValueError("inconsistent flat row width")
+        length += part.shape[0]
+        h.update(_tensor_bytes(part))
+    return str(first.dtype), [length, *first.shape[1:]], h.hexdigest()
+
+
+def row_seal(ref: RowRef, output, labels, *, prepared: tuple[RowRef, str] | None = None) -> str:
+    """Read the live tensors once, checking any original seal before rebinding this copy."""
+    fields = {k: tensor_id(v) if torch.is_tensor(v) else v for k, v in output.items()}
+    targets = tensor_id(labels)
+
+    def bind(row: PackedRow) -> str:
+        return digest((row.content_digest, row.row_id, fields, targets))
+
+    if prepared is not None:
+        original, expected = prepared
+        if bind(original.row) != expected:
+            raise ValueError("prepared row seal drift")
+        if original == ref:
+            return expected
+    return bind(ref.row)
 
 
 def next_row(stream, seq_len, row_id, pos, get):
@@ -347,6 +545,14 @@ def next_row(stream, seq_len, row_id, pos, get):
         if doc is None:
             break
         doc, ordinal = doc
+        if atomic and (doc.cuts or start) and stream.continuous_interleaved:
+            if pieces:
+                break
+            _, chunk = _chunk_at(doc.cuts, start)
+            span = Span(doc.occurrence, doc.digest, start, chunk.stop)
+            row = stream.reference(row_id, [span], seq_len, chunk.labels, chunk.patches)
+            pos[:] = [ordinal + 1, 0] if chunk.stop == doc.length else [ordinal, chunk.stop]
+            return row
         if atomic and doc.length > limit:
             raise ValueError(f"oversized {doc.occurrence}")
         if atomic and doc.length < 2:

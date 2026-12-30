@@ -16,7 +16,8 @@ from titaninfra.planning.verification import verify_engine_mesh
 
 if TYPE_CHECKING:
     from torchtitan.config.configurable import Configurable
-    from torchtitan.training_engine import TrainingEngine
+
+    from titaninfra.engine.train_step import TrainingEngine
 
 
 def requested_swiglu_depth(config: RLConfig) -> int:
@@ -39,7 +40,7 @@ def requested_swiglu_depth(config: RLConfig) -> int:
     _validate_rl_vision_training(model, config.train)
     if config.algorithm.expert_replay.enabled or config.generator.image_inputs or config.mtp is not None:
         raise ValueError("RL FusedSwiGLU requires dense text without expert replay, image inputs or MTP")
-    if model.dtype != "bf16" or model.lora_rank is not None:
+    if model.dtype != "bf16" or model.lora is not None:
         raise ValueError("RL FusedSwiGLU requires BF16 dense projections without LoRA")
     if (model.tp, model.cp, model.pp, model.ep) != (1, 1, 1, 1):
         raise ValueError("RL FusedSwiGLU requires TP=CP=PP=EP=1")
@@ -106,7 +107,7 @@ def verify_trainer_kernels(
         raise ValueError(f"Expected trainer kernel bindings on cuda:{rank}")
     if (prior is not None and prior != observed) or (before_restore is not None and prior != before_restore):
         raise ValueError("RL kernel binding changed after checkpoint restore")
-    # TitanInfraTrainingEngine.load_checkpoint checks this exact receipt itself.
+    # TrainingEngine.load_checkpoint checks this exact receipt itself.
     # Keep the engine's baseline independent of mutable monitoring output.
     if prior is None:
         engine.kernel_override_receipt = deepcopy(observed)

@@ -9,6 +9,7 @@ from titaninfra.engine.pretrain import _apply_moe_comm_backend, _apply_moe_confi
 
 
 def test_ep_combine_and_freeze():
+    from torchtitan.models.common.moe import token_dispatcher
     from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
         LocalTokenDispatcher,
@@ -32,6 +33,8 @@ def test_ep_combine_and_freeze():
         ids_TK = torch.tensor([[0, 1]], dtype=torch.int64)
         routing_map_TE = torch.tensor([[True, True]], dtype=torch.bool)
         _, _, metadata = local.dispatch(x, scores_TK, ids_TK, routing_map_TE)
+        assert torch.equal(metadata.topk_scores_experts_sorted_N, scores_TK.flatten())
+        assert torch.equal(metadata.token_indices_experts_sorted_N, torch.zeros(2, dtype=torch.int64))
         outputs = torch.tensor([[1.0], [-1.0]], dtype=x.dtype)
         result = local.combine(outputs, metadata, x)
         products = outputs.view(1, 2, 1).float() * scores_TK.view(1, 2, 1)
@@ -39,6 +42,13 @@ def test_ep_combine_and_freeze():
         assert not torch.equal(expected, products.sum(dim=1).to(x.dtype))
         assert result.dtype == torch.bfloat16 and result.shape == x.shape
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        # Only the merged source also ships the later single-rounding reference.
+        if hasattr(token_dispatcher, "_weighted_gather_sum"):
+            reference = token_dispatcher._weighted_gather_sum(
+                outputs, topk_scores_TK=scores_TK, row_of_route_N=torch.arange(2), output_dtype=x.dtype
+            )
+            assert torch.equal(reference, products.sum(dim=1).to(x.dtype))
+            assert not torch.equal(reference, result)
 
 
 def test_bias_selection_and_update():

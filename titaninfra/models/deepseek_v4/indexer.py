@@ -24,16 +24,14 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.deepseek_v4.compressor import (
+
+from titaninfra.models.deepseek_v4._sharding import (
+    inner_indexer_sharding_config,
+)
+from titaninfra.models.deepseek_v4.compressor import (
     Compressor,
     Indexer,
     InnerIndexer,
-)
-from torchtitan.models.deepseek_v4.sharding import (
-    inner_indexer_sharding_config,
-)
-
-from titaninfra.models.deepseek_v4.compressor import (
     _PlainCompressRoPE,
     make_compressor_config,
 )

@@ -1,4 +1,4 @@
-"""Contract tests for the actor-critic (gae) TrainerService transaction (R3 Task 3).
+"""Contract tests for the actor-critic (gae) RLTrainerService transaction (R3 Task 3).
 
 Pins the synchronous trainer-service integration of the shared value head:
 
@@ -56,7 +56,7 @@ from tests.rl.actor_critic_fixtures import (
 from titaninfra.config import ExpertReplayConfig, LoggingConfig, RLConfig, RLDiagnosticsConfig, RLGeneratorConfig
 from titaninfra.rl.algorithms.gae import compute_gae
 from titaninfra.rl.services.trainer import (
-    TrainerService,
+    RLTrainerService,
     TrainerStateError,
     _build_training_sample_group,
     _default_loss_config,
@@ -351,7 +351,7 @@ def _make_service(
     engine: _FakeActorCriticEngine | None = None,
     real_bridge: bool = True,
 ):
-    """A TrainerService over the REAL actor-critic batcher/bridge + fake engine."""
+    """A RLTrainerService over the REAL actor-critic batcher/bridge + fake engine."""
     from titaninfra.rl.services.actor_critic.batcher import ActorCriticBatcher
 
     config = config if config is not None else _native_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
@@ -418,7 +418,7 @@ def _make_service(
     service_kwargs = {}
     if not real_bridge:
         service_kwargs["group_bridge"] = lambda group, algorithm: group
-    service = TrainerService(
+    service = RLTrainerService(
         config,
         hf_ckpt_path,
         engine_factory=engine_factory,
@@ -495,13 +495,13 @@ def test_select_engine_base_returns_the_actor_critic_engine_for_gae():
 
 
 def test_select_engine_base_keeps_the_legacy_engine_for_batch_mean():
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.services.trainer import _select_engine_base
 
     engine_cls, extra_kwargs = _select_engine_base(
         _native_config(algorithm=_ppo_algorithm()), SimpleNamespace(mtp_layers=None)
     )
-    assert engine_cls is TitanInfraTrainingEngine
+    assert engine_cls is TrainingEngine
     assert extra_kwargs == {}
 
 
@@ -984,40 +984,67 @@ def test_gae_normalize_and_epsilon_come_from_the_ppo_config(monkeypatch, tmp_pat
 
 
 def test_gae_terminated_mapping_bootstraps_truncated_episodes(monkeypatch, tmp_path):
-    fakes = _initialize(_make_service(monkeypatch, tmp_path))
-    truncated = _trainable_group("g0", rewards=(1.0, 0.0))
-    truncated = RolloutGroup(
-        group_id=truncated.group_id,
-        sample_id=truncated.sample_id,
-        rollouts=tuple(
-            Rollout(
-                sample_id=rollout.sample_id,
-                policy_version=rollout.policy_version,
-                status=RolloutStatus.TRUNCATED_MAX_LENGTH,
-                turns=rollout.turns,
-                reward=rollout.reward,
-            )
-            for rollout in truncated.rollouts
-        ),
-    )
-    groups = [truncated, _trainable_group("g1", rewards=(1.0, 0.0))]
-
-    _run(fakes.service.train_with_metrics(groups, expected_version=0))
+    # A complete turn can exhaust the environment's turn budget. Inspect the
+    # nonterminal GAE boundary below admission, without training on the cutoff.
+    service = _writeback_service(monkeypatch, tmp_path)
+    microbatch = _packed_microbatch(status=RolloutStatus.TRUNCATED_MAX_TURNS)
+    values = torch.full((microbatch.input.numel(),), _VALUE)
+    service._writeback_microbatch_gae(microbatch, values, {})
 
     # Truncated r=1.0 stream (v=0.25 everywhere, gamma=lam=0.5): the final
     # position bootstraps from its own visible value, so gae3 = 1 + 0.5*0.25
     # - 0.25 = 0.875 and gae2 = -0.125 + 0.25*0.875 = 0.09375 (vs 0.75 and
     # 0.0625 terminal); the masked-out prompt row stays zero.
-    snapshot = fakes.engine.snapshots[0]
-    microbatch = snapshot["microbatch"]
-    span = microbatch.sample_spans[0]
+    (span,) = microbatch.sample_spans
     assert span.terminated is False
+    assert span.num_tokens == 3
     np.testing.assert_allclose(
-        snapshot["advantages"][span.start : span.start + 3].numpy(),
+        microbatch.advantages[span.start : span.start + 3].numpy(),
         (0.0, 0.09375, 0.875),
         rtol=0,
         atol=0,
     )
+    np.testing.assert_array_equal(microbatch.returns[span.start : span.start + 3].numpy(), (0.0, 0.34375, 1.125))
+
+
+def test_gae_excludes_entire_length_cut_before_value_prepass(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    groups = []
+    for index in range(2):
+        group = _trainable_group(f"g{index}", rewards=(1.0, 0.0))
+        cut, zero = group.rollouts
+        (turn,) = cut.turns
+        partial = replace(turn, completion=replace(turn.completion, finish_reason="length"))
+        if index == 0:
+            cut = replace(cut, status=RolloutStatus.TRUNCATED_MAX_LENGTH, turns=(partial,))
+        else:
+            # An earlier partial generation still excludes a final normal stop.
+            final = replace(
+                turn,
+                prompt_token_ids=(*turn.prompt_token_ids, *partial.completion.token_ids, 12),
+                completion=replace(turn.completion, request_id="final"),
+            )
+            cut = replace(cut, turns=(partial, final))
+        mixed = replace(group, rollouts=(cut, zero))
+        assert mixed.candidate_indices == (1,)
+        (sample,) = _build_training_sample_group(mixed, _gae_algorithm(), index).training_samples
+        assert sample.rollout_id.rollout_id == 1
+        groups.append(mixed)
+
+    result = _run(fakes.service.train_with_metrics(groups, expected_version=0))
+    assert result.policy_version == 1
+    (snapshot,) = fakes.engine.snapshots
+    microbatch = snapshot["microbatch"]
+    assert len(microbatch.sample_spans) == 2
+    assert int(microbatch.loss_mask.sum()) == 4
+    for span in microbatch.sample_spans:
+        assert span.terminated is True
+        np.testing.assert_array_equal(
+            snapshot["advantages"][span.start : span.start + span.num_tokens].numpy(),
+            _EXPECTED_ADVANTAGES[0.0],
+        )
 
 
 def test_gae_zero_reward_variance_still_produces_a_committed_update(monkeypatch, tmp_path):
@@ -1100,8 +1127,10 @@ def test_batch_mean_never_runs_the_value_prepass(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _packed_microbatch(*, num_samples: int = 1, reward: float = 1.0):
+def _packed_microbatch(*, num_samples: int = 1, reward: float = 1.0, status=RolloutStatus.COMPLETED):
     """One REAL packed actor-critic microbatch with tiny hand-made samples."""
+    from dataclasses import replace
+
     from titaninfra.rl.services.actor_critic.batcher import ActorCriticBatcher
     from titaninfra.rl.training import rollout_to_actor_critic_training_sample
 
@@ -1109,7 +1138,7 @@ def _packed_microbatch(*, num_samples: int = 1, reward: float = 1.0):
     for index in range(num_samples):
         rollout = _trainable_group(f"g{index}", rewards=(reward,)).rollouts[0]
         samples.append(
-            rollout_to_actor_critic_training_sample(rollout, group_index=0, rollout_index=index)
+            rollout_to_actor_critic_training_sample(replace(rollout, status=status), group_index=0, rollout_index=index)
         )
     batcher = ActorCriticBatcher.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=16,

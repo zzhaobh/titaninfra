@@ -42,7 +42,7 @@ def test_fixed_weight_per_token_vs_sequence_grpo(length):
 
     n = 1 + length
     logits = torch.zeros(n, 2, requires_grad=True)
-    loss_fn = _default_loss_config(_config(), global_vocab_size=2).build()
+    loss_fn = _default_loss_config(_config(), global_vocab_size=2, rollout_slots=2).build()
     loss, metrics = loss_fn(
         logits, torch.zeros(n, dtype=torch.long), torch.tensor([n]),
         generator_logprobs=torch.full((n,), math.log(0.5)), temperature=torch.ones(n),
@@ -59,8 +59,14 @@ def test_fixed_weight_per_token_vs_sequence_grpo(length):
     assert grpo_objective(seq, seq, [[1], [1] * length], [-1, 1], control) == 0
 
 
+@pytest.mark.parametrize("slots", [None, -1, 0, True])
+def test_fixed_budget_needs_resolved_slots(slots):
+    with pytest.raises(ValueError, match="resolved train.global_batch_size"):
+        _default_loss_config(_config(), global_vocab_size=2, rollout_slots=slots)
+
+
 def test_chunked_fixed_denominator():
-    wrapper = _default_loss_config(_config(num_loss_chunks=2), global_vocab_size=2).build()
+    wrapper = _default_loss_config(_config(num_loss_chunks=2), global_vocab_size=2, rollout_slots=2).build()
     losses = []
     for ratio in (1.0, 1.5):
         loss, _ = wrapper.loss_fn(

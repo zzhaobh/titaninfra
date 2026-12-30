@@ -50,7 +50,7 @@ def _build(train, model, spec, *, images=True):
     )
     cached = list(model.parameters())
     result = NS(parameters=cached, optimizers=cfg.build(model_parts=[model]))
-    bind_trainable_clipping(result)
+    bind_trainable_clipping(result, [model])
     return result
 
 
@@ -241,8 +241,8 @@ def test_disabled_wire_and_conflicting_rules():
     with pytest.raises(ValueError, match="matched no parameters"):
         _build(cfg.model_copy(update={"optimizer": {"layer_lr_overrides": {"nonexistent": 0.2}}}), model, spec)
     assert all(p.requires_grad for p in model.parameters())
-    with pytest.raises(ValueError, match="clipping ownership"):
-        bind_trainable_clipping(NS(parameters=list(model.parameters()), optimizers=NS(optimizers=[])))
+    with pytest.raises(ValueError, match="has no optimizer owner"):
+        bind_trainable_clipping(NS(parameters=list(model.parameters()), optimizers=NS(optimizers=[])), [model])
 
 
 def test_no_loop_overrides_still_records_per_parameter_rates():

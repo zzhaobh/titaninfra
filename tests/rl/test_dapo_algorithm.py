@@ -10,7 +10,7 @@ from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.algorithms.dapo import dapo_objective
 from titaninfra.rl.algorithms.grpo import grpo_objective
 from titaninfra.rl.services.trainer import (
-    TrainerService,
+    RLTrainerService,
     _build_training_sample_group,
     _default_loss_config,
 )
@@ -55,7 +55,7 @@ def _run(config, ratios, advantage, observe=False):
     inner = _default_loss_config(config, global_vocab_size=2)
     assert isinstance(inner, DAPOLoss.Config)
     engine = SimpleNamespace(loss_fn=DAPOLoss(inner), parallelism_context=SimpleNamespace(pp=1))
-    service = object.__new__(TrainerService)
+    service = object.__new__(RLTrainerService)
     service._config = SimpleNamespace(algorithm=config)
     service._plan = SimpleNamespace(rl=RLDiagnosticsConfig(logprob_ulp=observe))
     observer = service._maybe_wrap_logprob_ulp(engine)

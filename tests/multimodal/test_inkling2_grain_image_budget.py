@@ -70,14 +70,15 @@ def test_stream_configuration_and_transport():
 @pytest.mark.parametrize(
     "override",
     [
-        {"family": "kimi_vl"},
+        {"family": "qwen3"},
+        {"family": "kimi_vl", "resolution_policy": {"min_pixels": 1}},
         {"data_type": "text"},
         {"resolution_policy": None},
         {"truncate_at_last_segment": True},
     ],
 )
 def test_unsupported_profiles_fail(override):
-    with pytest.raises(ValidationError, match="image_budget requires Inkling messages"):
+    with pytest.raises(ValidationError, match="image_budget requires complete image messages"):
         _config(**override)
 
 
@@ -169,7 +170,7 @@ def test_budgeted_rows_use_whole_multimodal_path(num_workers, monkeypatch):
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", Executor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda _: "test")
     monkeypatch.setattr(grain_workers, "_run", whole_row)
-    workers = grain_workers.Workers(streams, cfg, list(range(4)))
+    workers = grain_workers.Workers(streams, cfg, list(range(4)), host_bytes=128 << 30)
     try:
         assert workers.split_candidates == {"split"}
         assert workers.split_enabled is bool(num_workers)

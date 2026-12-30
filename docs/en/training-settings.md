@@ -57,6 +57,13 @@ load_only = LoggingConfig(
 
 To disable one destination, set `tensorboard`, `wandb` or `trackio` to `TensorBoardConfig(enabled=False)`, `WandbConfig(enabled=False)` or `TrackioConfig(enabled=False)` respectively. TensorBoard defaults on. Enable W&B and Trackio separately. With `metrics.enabled=False`, independent probes can still run. Scalar reporting includes `mtp/loss` automatically when an MTP head trains. Hiding it leaves the objective unchanged.
 
+Grain validation reports `validation_metrics/throughput(tps)` using
+TorchTitan's per-device convention. It counts local positions including
+padding before context sharding, then divides by elapsed time and the
+non-data-parallel group size. The validation log reports global input and
+supervised token counts separately. Use the supervised count as the loss
+denominator.
+
 ## Edit a recipe
 
 Use `model_copy(update=...)` on the outer config to change related settings
@@ -106,8 +113,8 @@ when replacing a schedule, explicitly pass `enabled=False`.
 
 1. **Read the inputs.** Import the [four-GPU Kimi-VL SFT recipe](../assets/kimi_vl/train_sft.py)
    from the repository root. `train.optimizer.lr` is the peak before AdamW grouping.
-   `train.data_loading` determines the loader and batch unit. This example uses the original
-   recipe, leaving `trial` from the previous example separate.
+   This recipe omits `train.data_loading` to use Grain. Inspect the original
+   recipe separately from `trial`.
 2. **Resolve on CPU.** `preflight` computes the topology and input budget.
    `plan.explain` reuses the selected candidate. Pass the original recipe. Regenerate the
    plan if you change a rate, rule order or loader.
@@ -118,26 +125,27 @@ from titaninfra.config import ClusterConfig, preflight
 
 plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=4))
 trace = plan.explain(model=model, train=train)
-print(trace.data_loading, trace.num_workers)
+print(trace.data_loading, trace.grain_pools)
 print(trace.global_batch_size, trace.batch_unit, trace.dp, trace.ep)
 for group in trace.learning_rates:
     print(group.optimizer_type, group.rule, group.initial_lr, group.step_lr.status)
 ```
 
-Here `full_preload` uses zero loader workers per process. Both DP and EP are four.
-Each update consumes four rows in total. The base rate is `1e-5`. The first four
+Grain binds worker pools at startup. The preview has no observed pool sizes. Both DP and EP are four.
+The target is `4 × 8,192 = 32,768` input tokens per update. Grain keeps whole rows
+and aligns cumulative progress. Actual row counts can vary. The base rate is `1e-5`. The first four
 layers peak at `5e-6`, and token embeddings at `1e-6`. Each field records
 `requested`, `resolved`, `source` and `observed`. Omitted loader inputs can
 show `requested=None`. Fields without observations stay `pending`.
 
-3. **Trace execution.** [Trainer](../../titaninfra/trainer.py) binds the launch plan before
+3. **Trace execution.** [`OfflineTrainer.run()`](../../titaninfra/engine/train_step.py) binds the launch plan before
    resolving data bundles, then checks the actual streams and precision. The
    [engine](../../titaninfra/engine/pretrain.py) constructs the loader. The
    [optimizer adapter](../../titaninfra/engine/_pretrain_helpers.py) builds parameter groups
    and binds the scheduler. Check the worker mesh, loader and optimizer groups before the update.
 4. **Use existing evidence.** The helper reads the `grain` section of `run.json` written
    by [Grain](../../titaninfra/engine/grain.py). Supply the plan, original recipe, node
-   count and reporting rank for that streaming run. The preload example above has no Grain section.
+   count and reporting rank for the same run. Leave observations pending if no worker record is available.
 
 ```python
 from titaninfra.planning.resolution import RuntimeReceipt
@@ -148,20 +156,25 @@ def check_grain(plan, model, train, run, *, nodes, rank):
     physical = grain["physical"]
     observed = RuntimeReceipt(
         rank=rank,
-        data_loading="streaming",
         token_target=grain["target"],
         dp=physical["dp"],
-        num_workers=physical["num_workers"],
+        grain_pools=physical.get("worker_pools"),
     )
     return plan.explain(model=model, train=train, nodes=nodes, observed=observed)
 ```
 
 `RuntimeReceipt` contains observations. Supply only measured fields. Use `rows_per_step`
-for preloaded rows, `token_target` for the global Grain input token target, and
+for historical preload runs, `token_target` for the global Grain input token target, and
 `rollout_slots` for RL requests before filtering. With `global_batch_size=-1`, inspect
 `source` for a shared elastic or restored budget. A matching field becomes `verified`.
 A mismatched value, unit or trainer mesh raises `ValueError`. Inspection needs no
 monitoring, reads no files and leaves the saved plan intact.
+
+**Check finite `no_pack` message batches.** For [ordered conversation quotas](data.md#choose-a-budget-for-your-data),
+check that `global_batch_size / (DP × local_batch_size)` is a positive integer.
+This is the number of microbatches per rank per update. Divide the selected record
+count across all passes by `global_batch_size` to verify the inferred update count.
+The division must be exact even when a batch spans two passes.
 
 **Check group rates.** For a group audit, include the one-based `update_step` and a tuple
 of `optimizer_groups` in the same `RuntimeReceipt`. Each `OptimizerGroupReceipt` from the
@@ -177,7 +190,7 @@ Muon applies matrix shape scaling separately.
 The default `role="standard"` covers the base group and layer overrides.
 For a separate PPO value head, use `role="value_head"` with `rule=None`.
 Its initial AdamW rate includes `rl.algorithm.critic.lr_multiplier`.
-For a zero-rate group in `full_preload`, use `role="freeze"` and the original
+For a historical zero-rate group in `full_preload`, use `role="freeze"` and the original
 `train.freeze_params` pattern. Streaming and RL exclude frozen parameters
 before building the optimizer.
 
@@ -206,7 +219,7 @@ and `model_copy` require nested fields. Mixing the two layouts fails even if val
 | Archived key | Current path |
 |---|---|
 | `data_backend="grain"` | Ordinary training uses `train.data_loading="streaming"`. RL rejects this archive. |
-| `data_backend="in_memory"` or `"torchtitan"` | Ordinary training uses `train.data_loading="full_preload"`. For RL, omit the field and use the whole-recipe reader. |
+| `data_backend="in_memory"` or `"torchtitan"` | The archive reader preserves `train.data_loading="full_preload"` for old offline runs. Omit the field for new Grain recipes. Read archived RL runs with the whole-recipe reader. |
 | `optimizer_name`, `optimizer_implementation`, `optimizer_state_dtype` | `train.optimizer.name`, `train.optimizer.implementation`, `train.optimizer.state_dtype` |
 | `lr`, `beta1`, `beta2`, `eps`, `weight_decay`, `layer_lr_overrides` and applicable Muon fields | Same names under `train.optimizer` |
 | `lr_decay_type` | `train.scheduler.name` |
@@ -270,8 +283,9 @@ saved identity and committed task cursor for recovery.
 
 For ordinary training, check the digest first. Use `TrainConfig.from_manifest(fields["train"])`
 to recover historical Grain input as `"streaming"` and historical inline loading
-as `"full_preload"`. Reject mixed keys and incompatible settings. Keep the original
-data order, loader cursor and checkpoint identity. Use
+as `"full_preload"`. Reject mixed keys and incompatible settings. This reader
+restores configuration only. Preserve the original data order, cursor and checkpoint
+identity. See [recovery across input modes](data.md#choose-how-to-load-training-data). Use
 `ModelConfig.from_manifest(fields["model"], model_execution=run.get("model_execution"))`
 for the model. Three requests need evidence from the original
 trainer because earlier factories ignored them.
@@ -407,13 +421,50 @@ Both `logging.metrics` and `logging.diagnostics` default to `None`. Ordinary tra
 
 - `MetricsConfig.interval=10` controls scalar updates and maps to `log_interval`. `flush_interval_seconds=5.0` controls flushing where supported. Shorter flush intervals increase I/O without adding samples.
 - `PeriodicDiagnosticsConfig.interval=100` supplies the default period for `moe_health`, `sv_entropy` and `weight_norm`. All three inherit `ProbeConfig` settings of `enabled=False`, `interval=None` and `offset=0`. For enabled probes the rule is `step % effective_interval == offset`, with a positive interval and `0 ≤ offset < effective_interval`. An offset of 5 with interval 100 samples steps 5, 105 and 205. Stagger expensive probes away from saves.
-- `MoEHealthConfig.mode="sample"` counts sampled updates. `"window"` keeps collecting across the window. `ep_reduce_interval=0` disables global requests. A positive value requests reductions at its own multiples, independent of offset. Inkling reports rank-local data even with EP reduction requested and requires TP=CP=PP=1.
+- `MoEHealthConfig.mode="sample"` counts sampled updates. `"window"` accumulates committed updates and reports any partial window at the scheduled final update. `ep_reduce_interval=0` disables global requests. A positive interval requests reductions at its own multiples, independent of offset, and for the final partial window in window mode. Inkling reports rank-local data even with EP reduction requested and requires TP=CP=PP=1.
   - On Inkling Mini, MoE health reports `moe_local/loop_set_drift_0_1` and `moe_local/loop_set_drift_1_2` for the first and second transitions. Each compares the top eight experts at the same token and physical layer within one forward. Reordering scores zero and replacing two experts scores 0.25. Variation across passes is expected and does not establish a numerical mismatch between backends.
   - Each forward samples up to 64 positions at a fixed stride, then excludes padding. `moe_local/loop_sampled_tokens` counts valid sampled tokens in the reporting interval. Each valid token and recurrent layer pair has equal weight. All three metrics are omitted for an empty sample. Load metrics still cover every valid token.
 - `SVEntropyConfig.max_layers=4` limits sampled matrices. `asynchronous=False` selects synchronous calculation. Enabling it moves SVD to the CPU worker. Gathering and copying snapshots still cost time. Keep `max_pending=1` and `max_snapshot_bytes=268435456` (256 MiB) initially. `on_busy="skip"` is the only policy. Expect missing samples when busy, over budget or saving. Read delayed results against their source step.
 - `weight_norm` uses `ProbeConfig` directly. Computing whole-model norms touches weights across ranks. Scheduled norm, SV and MoE probes require PP=1 because pipeline stages own different model parts.
 
 `MoEHealthConfig.loop_drift` defaults on. For expert load alone on Mini, use `MoEHealthConfig(enabled=True, loop_drift=False)`. This skips adjacent-pass buffers and comparisons and keeps counts for every valid token.
+
+## Compare loss by stream
+
+For pretraining, CPT or SFT, set `train.logging.metrics` to
+`MetricsConfig(stream_loss=True, interval=10)`. Give each stream a distinct
+`stream_id` within its split, such as `books` or `code`. The default ID is
+the last component of `local`. Training and validation resolve independently.
+
+Use Grain with the standard main CE and `pp=tp=1`. Eligible fixed-shape
+dense text training can also use explicit `all_groups` or `per_group`
+replay. The graph returns per-stream counts and sums for each group.
+Only committed updates contribute to the window. Use eager execution
+for validation and weighted examples. This option excludes RL and the
+TorchTitan NPU path. Omission
+(`None`) skips single streams and enables only verified multi-stream paths.
+For now, opt in explicitly. Setting `stream_loss=False`, disabling metrics
+or disabling logging skips collection. Block diagnostics are independent.
+
+Enabled W&B, TensorBoard and Trackio writers use the optimizer step.
+Each training window pools successful updates across microbatches and
+distinct data and context shards. A final partial window is reported once.
+Only valid shifted main targets with positive supervision count. Ordinary
+text has unit weight. Auxiliary losses and draft predictions are excluded.
+
+| Key for stream `s` | How to read it |
+|---|---|
+| `loss_stream/{s}` | Mean unweighted cross-entropy over the stream’s valid targets. |
+| `tokens_stream/{s}` | Number of those targets in the window, including zero for an absent stream. |
+| `ratio_stream/{s}` | Share of valid targets across all streams. |
+| `input_ratio_stream/{s}` | Share of nonpadding inputs in the window. Includes prompt tokens masked from the loss. |
+| `data_epoch_stream/{s}` | Most recent committed progress through that stream, when known. See [how the loaders count passes](data.md#mixing-and-scheduling). |
+| `loss_contribution_stream/{s}` | Stream’s weighted CE sum divided by the sum of global main CE normalizers, counted once per update. |
+| `eval_loss_stream/{s}` | Unweighted mean CE on the held-out stream at validation. |
+
+Zero denominators omit the corresponding metric. Summing contributions
+reconstructs weighted main CE for that window. Compare it with a reference
+pooled over the same updates, since a single step can have a different mix.
 
 ## Bound host diagnostics
 

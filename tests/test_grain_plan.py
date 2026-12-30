@@ -33,6 +33,13 @@ def plan(streams, s, t, **kw):
     return Planner(streams, seq_len=s, target=t, **kw)
 
 
+def _mix_options(unit):
+    """Only historical metadata can select the retired supervision policy."""
+    if unit is None:
+        return {}
+    return {"saved_mix_unit": unit} if unit == "loss_tokens" else {"mix_unit": unit}
+
+
 def test_tail_and_prefix(tmp_path):
     a = stream(tmp_path, ["abcd", "abcd", "abc", "abcd"], choose=4, pack_strategy="no_pack")
     with pytest.raises(FiniteTail, match="reachable=3"):
@@ -98,7 +105,8 @@ def test_invalid(tmp_path, texts, ids, error):
         plan([stream(tmp_path, texts, ids=ids, choose=2, pack_strategy="no_pack")], 3, 2)
 
 
-def test_retry_and_restore(tmp_path):
+@pytest.mark.parametrize("mix_unit", ["row", "input_tokens", "loss_tokens"])
+def test_retry_and_restore(tmp_path, mix_unit):
     a = stream(tmp_path, ["abcdefghi"] * 50, proportion=0.4)
     b = stream(tmp_path, ["abcde"] * 50, "b", proportion=0.6)
     calls = []
@@ -110,7 +118,7 @@ def test_retry_and_restore(tmp_path):
         return st.probe(req, s)
 
     kw = dict(steps=8, mode="infinite", shuffle=True, seed=7)
-    p = plan([a, b], 4, 12, window=1, reader=read, **kw)
+    p = plan([a, b], 4, 12, window=1, reader=read, **_mix_options(mix_unit), **kw)
     before = p.snapshot()
     assert not calls
     with pytest.raises(OSError):
@@ -143,7 +151,7 @@ def test_epochs(tmp_path):
     assert [r.spans[0].occurrence.epoch for r in p.refs] == [0, 1]
     empty = stream(tmp_path, [""], "empty")
     p = plan([empty], 4, 4, steps=1, mode="infinite")
-    with pytest.raises(ValueError, match="empty epoch"):
+    with pytest.raises(ValueError, match=r"no admissible rows for empty epoch=0 exclusions=.*empty"):
         p.plan()
 
 
@@ -465,6 +473,14 @@ def test_future_oversized(tmp_path, caplog):
         assert q.snapshot() == restored.snapshot()
     assert any("overlength" in r.message and "index=1" in r.message for r in caplog.records)
 
+    active = replace(a, config=c.model_copy(update={"proportion": 1.0}))
+    mixed = plan([active], n, 2 * (n - 1), steps=1, saved_mix_unit="loss_tokens", lookahead=1)
+    step = mixed.advance()
+    assert [ref.spans[0].occurrence.index for ref in mixed.refs] == [0, 2]
+    counted = sum(int(active.materialize(ref, n, pad_id=0)[1].ne(-100).sum()) for ref in mixed.refs)
+    mixed.ack(step)
+    assert mixed.state["consumed"] == {"chat": counted} and mixed.audit["chat"] == {"overlength": 1}
+
     caplog.clear()
     finite = plan([replace(a, config=c.model_copy(update={"choose": 2}))], n, n - 1)
     assert [d.occurrence.index for d in finite.selection["chat"]] == [0, 2]
@@ -560,6 +576,9 @@ def test_config_drift(tmp_path, when):
 @pytest.mark.parametrize("quota", [dict(choose=5), dict(repeat=1.0)])
 def test_quota_override(tmp_path, quota):
     a = stream(tmp_path, ["abcd", "", "abcd", "abc", "abcd", "abc"], pack_strategy="no_pack", **quota)
+    for unit in ("input_tokens", "loss_tokens"):
+        with pytest.raises(ValueError, match="mix_unit"):
+            plan([a], 5, 8, mode="drop_last", mix_unit=unit)
     with pytest.raises(ValueError, match="override"):
         plan([a], 5, 8, mode="drop_last", steps=2)
     p = plan([a], 5, 8, mode="drop_last")
@@ -581,10 +600,11 @@ def test_quota_override(tmp_path, quota):
     ]
 
 
-def test_positive_stream_all_rejected(tmp_path):
+@pytest.mark.parametrize("mix_unit", ["row", "input_tokens", "loss_tokens"])
+def test_positive_stream_all_rejected(tmp_path, mix_unit):
     a = stream(tmp_path, ["abc"] * 8, proportion=0.5, pack_strategy="no_pack")
     b = stream(tmp_path, [""] * 3, name="bad", proportion=0.5, pack_strategy="no_pack")
-    p = plan([a, b], 2, 16, steps=1, window=1, lookahead=2)
+    p = plan([a, b], 2, 16, steps=1, window=1, lookahead=2, **_mix_options(mix_unit))
     with pytest.raises(ValueError, match="bad.*empty.*3"):
         p.advance()
 
@@ -592,7 +612,7 @@ def test_positive_stream_all_rejected(tmp_path):
 def test_restore_disabled_positive_stream(tmp_path):
     a = stream(tmp_path, ["abc"] * 32, proportion=0.5, pack_strategy="no_pack")
     b = stream(tmp_path, ["", "", ""], name="bad", proportion=0.5, pack_strategy="no_pack")
-    p = plan([a, b], 2, 16, steps=3)
+    p = plan([a, b], 2, 16, steps=3, mix_unit="row")
     with pytest.raises(ValueError, match="bad.*empty.*3"):
         p.advance()
     # Legacy planners committed the rejected draw and filled the step from a.
@@ -610,25 +630,94 @@ def test_restore_disabled_positive_stream(tmp_path):
 
 
 @pytest.mark.parametrize("weight", [0.0, 0.5])
-def test_restore_valid_disabled_stream(tmp_path, weight):
+@pytest.mark.parametrize("unit", ["row", None])
+def test_restore_valid_disabled_stream(tmp_path, weight, unit):
     a = stream(tmp_path, ["abc"] * 32, proportion=1 - weight, pack_strategy="no_pack")
     b = stream(tmp_path, ["", "abc", ""], name="b", proportion=weight, pack_strategy="no_pack")
-    p = plan([a, b], 2, 16, steps=3)
+    p = plan([a, b], 2, 16, steps=3, mix_unit=unit)
     for _ in range(2):
         p.ack(p.advance())
     assert p.state["weights"]["b"] == 0
     assert p.audit["b"] == ({"empty": 2} if weight else {})
     restored = plan([a, b], 2, 16, steps=3, snapshot=p.snapshot())
+    assert restored.mix_unit == p.mix_unit == (unit or "input_tokens")
     assert restored.advance() == p.advance()
 
 
-def test_cycle_tail(tmp_path):
+def test_proportional_rollover_charges_shifted_tokens_and_keeps_pass_boundaries(tmp_path):
+    streams = [
+        stream(tmp_path, ["", "abc", ""], "z", proportion=0.5, pack_strategy="full_sample"),
+        stream(tmp_path, ["abcde"] * 10, "a", proportion=0.5, pack_strategy="full_sample"),
+    ]
+    kwargs = dict(mode="infinite", steps=4, lookahead=1)
+    p = plan(streams, 6, 8, **kwargs)
+    assert p.snapshot()["rollover"] == "stream-v1"
+    for step in range(4):
+        before = p.snapshot()
+        update = p.advance()
+        assert p.snapshot() == before
+        assert [(r.stream_id, r.input_tokens) for r in update.rows] == [("z", 2), ("a", 4), ("z", 2)]
+        assert all(len(ref.spans) == 1 for ref in p.refs)
+        assert [ref.spans[0].occurrence.epoch for ref in p.refs] == [2 * step, 0, 2 * step + 1]
+        p.ack(update)
+        assert p.state["consumed"] == {"z": 4 * (step + 1), "a": 4 * (step + 1)}
+        assert p.state["weights"] == p.weights and not p.exhaustions
+        assert p.audit["z"] == {"empty": 4 * (step + 1) - 1}
+        saved = json.loads(json.dumps(p.snapshot(), sort_keys=True))
+        replay = plan(streams, 6, 8, snapshot=saved, window=1, **kwargs)
+        replay.advance(restoring=True)
+        assert replay.advance() == p.advance() and replay.refs == p.refs
+
+
+def test_proportional_rollover_rejects_empty_stream_transactionally(tmp_path):
+    streams = [
+        stream(tmp_path, [""] * 3, "bad", proportion=0.5, pack_strategy="no_pack"),
+        stream(tmp_path, ["abcdef"] * 8, "good", proportion=0.5, pack_strategy="no_pack"),
+    ]
+    p = plan(streams, 5, 5, mode="infinite", steps=1, window=1, lookahead=1)
+    initial = p.snapshot()
+    with pytest.raises(ValueError, match="bad.*epoch=0.*empty.*3"):
+        p.advance()
+    assert p.snapshot() == initial
+
+
+def test_infinite_legacy_global_epochs_stay_pinned(tmp_path):
+    from titaninfra.data.grain_packing import digest
+
+    streams = [
+        stream(tmp_path, ["abc"] * n, sid, proportion=0.5, pack_strategy="hard_truncate")
+        for sid, n in [("z", 1), ("a", 2)]
+    ]
+    kw = dict(mode="infinite", steps=3)
+    p = plan(streams, 2, 6, saved_rollover="legacy", **kw)
+    for epoch in range(3):
+        step = p.advance()
+        assert [r.stream_id for r in step.rows] == ["z", "a", "a"]
+        assert [ref.spans[0].occurrence.epoch for ref in p.refs] == [epoch] * 3
+        p.ack(step)
+        saved = json.loads(json.dumps(p.snapshot()))
+        assert "rollover" not in saved
+        p = plan(streams, 2, 6, snapshot=saved, **kw)
+
+    fresh = plan(streams, 2, 6, **kw)
+    assert fresh.key != p.key
+    fresh.ack(fresh.advance())
+    saved = fresh.snapshot()
+    with pytest.raises(ValueError, match="rollover"):
+        plan(streams, 2, 6, snapshot=saved, saved_rollover="legacy", **kw)
+    saved.pop("rollover")
+    saved.pop("checksum")
+    with pytest.raises(ValueError, match="snapshot drift"):
+        plan(streams, 2, 6, snapshot=dict(saved, checksum=digest(saved)), **kw)
+
+
+def test_infinite_single_text_crosses_passes_and_restarts(tmp_path):
     from titaninfra.data.elastic_plan import Crossing
 
     a = stream(tmp_path, ["abc", ""], pack_strategy="hard_truncate")
     with pytest.raises(Crossing):
-        plan([a], 7, 7, steps=2, mode="infinite").plan()
-    p = plan([a], 7, 7, steps=4, mode="cycle", lookahead=1)
+        plan([a], 7, 7, steps=2, mode="infinite", saved_rollover="legacy").plan()
+    p = plan([a], 7, 7, steps=4, mode="infinite", lookahead=1)
     initial = p.snapshot()
     first = p.advance()
     assert p.snapshot() == initial
@@ -640,7 +729,7 @@ def test_cycle_tail(tmp_path):
     p.ack(first)
     assert sum(p.audit["a"].values()) == 2
     for _ in range(3):
-        q = plan([a], 7, 7, steps=4, mode="cycle", window=1, snapshot=json.loads(json.dumps(p.snapshot())))
+        q = plan([a], 7, 7, steps=4, mode="infinite", window=1, snapshot=json.loads(json.dumps(p.snapshot())))
         u = p.advance()
         assert q.advance() == u and q.refs == p.refs
         p.ack(u)
@@ -649,33 +738,272 @@ def test_cycle_tail(tmp_path):
     assert sum(p.audit["a"].values()) == 10
 
 
-def test_cycle_streams(tmp_path):
-    a = stream(tmp_path, ["a", "b"], proportion=0.6, pack_strategy="hard_truncate")
-    b = stream(tmp_path, ["xyz" * 30], "b", proportion=0.4, pack_strategy="hard_truncate")
-    p = plan([a, b], 5, 20, mode="cycle", steps=6, shuffle=True, seed=42)
+@pytest.mark.parametrize("shares", [(0.6, 0.4), (None, None)])
+def test_infinite_text_rollover_fills_only_the_chosen_stream(tmp_path, shares):
+    a = stream(tmp_path, ["a", "b"], proportion=shares[0], pack_strategy="hard_truncate")
+    b = stream(tmp_path, ["xyz" * 30], "b", proportion=shares[1], pack_strategy="hard_truncate")
+    kwargs = dict(mode="infinite", steps=6, shuffle=True, seed=42)
+    p = plan([a, b], 5, 20, **kwargs)
     for _ in range(6):
+        saved = json.loads(json.dumps(p.snapshot()))
+        assert saved["rollover"] == "stream-v1"
+        assert p.mix_unit == ("row" if shares[0] is None else "input_tokens")
+        q = plan([a, b], 5, 20, snapshot=saved, window=1, **kwargs)
         u = p.advance()
+        assert q.advance() == u and q.refs == p.refs
         assert all(r.input_tokens == 5 for r in u.rows)
         for ref in p.refs:
             assert all(s.occurrence.stream_id == ref.row.stream_id for s in ref.spans)
         p.ack(u)
         assert p.state["weights"] == p.weights
+        assert len(p.cache) <= 2
     assert all(p.trained[k].input_tokens for k in ("a", "b"))
     assert p.state["positions"]["a"][0] > len(a.source)
 
 
-def test_cycle_invalid(tmp_path):
+def test_infinite_text_empty_and_zero_weight(tmp_path):
     a = stream(tmp_path, [""], proportion=1.0, pack_strategy="hard_truncate")
-    p = plan([a], 4, 4, steps=2, mode="cycle")
+    p = plan([a], 4, 4, steps=2, mode="infinite")
     with pytest.raises(ValueError, match="no admissible"):
         p.advance()
     assert p.kernel.cursor.step == 0
     b = stream(tmp_path, ["valid"], "b", proportion=1.0, pack_strategy="hard_truncate")
     zero = replace(a, config=a.config.model_copy(update={"proportion": 0.0}))
-    assert plan([zero, b], 4, 4, steps=2, mode="cycle").plan().rows[0].stream_id == "b"
+    assert plan([zero, b], 4, 4, steps=2, mode="infinite").plan().rows[0].stream_id == "b"
+
+
+def test_infinite_text_requires_whole_rows_and_rejects_removed_policy(tmp_path):
+    source = stream(tmp_path, ["valid"], pack_strategy="hard_truncate")
+    with pytest.raises(ValueError, match="whole"):
+        plan([source], 4, 5, steps=2, mode="infinite")
+    with pytest.raises(ValueError, match="steps"):
+        plan([source], 4, 4, mode="infinite")
+    with pytest.raises(ValueError, match="cycle"):
+        plan([source], 4, 4, steps=2, mode="cycle")
+    saved = plan([source], 4, 4, steps=2, mode="infinite").snapshot()
+    with pytest.raises(ValueError, match="cycle"):
+        plan([source], 4, 4, steps=2, mode="infinite", snapshot=dict(saved, mode="cycle"))
+
+
+def test_rollover_rejects_resealed_partial_offset_before_replay(tmp_path):
+    from titaninfra.data.grain_packing import digest
+
+    sources = [
+        stream(tmp_path, ["abcde"], sid, proportion=0.5, pack_strategy="hard_truncate")
+        for sid in ("z", "a")
+    ]
+    p = plan(sources, 2, 2, mode="infinite", steps=3)
+    for _ in range(2):
+        p.ack(p.advance())
+    saved = p.snapshot()
+    anchor = saved["anchor"]
+    assert saved["state"]["positions"]["z"] == [0, 3]
+    for point in (saved, anchor["previous"]):
+        point["state"]["positions"]["z"][1] = 99
+    anchor["binding"] = digest((anchor["previous"], anchor["step_digest"]))
+    saved.pop("checksum")
+    saved["checksum"] = digest(saved)
+    with pytest.raises(ValueError, match="position drift"):
+        plan(sources, 2, 2, mode="infinite", steps=3, snapshot=saved)
+
+
+def test_legacy_row_order_and_grain_v2_snapshot(tmp_path):
+    from titaninfra.data.grain_packing import digest
+
+    sources = [stream(tmp_path, ["abc"] * 10, sid, proportion=0.5, pack_strategy="no_pack") for sid in "za"]
+    assert plan(sources, 2, 8, steps=3).mix_unit == "input_tokens"
+    original = plan(sources, 2, 8, steps=3, mix_unit="row")
+    identities = [(a.identity, 0.5) for a in sources]
+    assert original.key == digest(("grain-v2", identities, 2, 8, "strict", 0, False, 0, 3, {}))
+    first = original.advance()
+    original.ack(first)
+    saved = json.loads(json.dumps(original.snapshot(), sort_keys=True))
+    assert set(saved["state"]) == {"weights", "positions", "epoch", "draw", "audit"}
+    assert "mix_unit" not in saved
+    resumed = plan(sources, 2, 8, steps=3, snapshot=saved)
+    assert resumed.mix_unit == "row"
+    with pytest.raises(ValueError, match="mix_unit.*fresh cursor"):
+        plan(sources, 2, 8, steps=3, mix_unit="input_tokens", snapshot=saved)
+    order = [row.stream_id for row in first.rows]
+    while step := original.advance():
+        other = resumed.advance()
+        assert other == step and resumed.refs == original.refs
+        order.extend(row.stream_id for row in step.rows)
+        original.ack(step)
+        resumed.ack(other)
+    assert "".join(order) == "azzazzaazzaa"  # Seed zero, mix-v1, configuration order z then a.
+    assert resumed.snapshot() == original.snapshot()
+
+
+@pytest.mark.parametrize("unit", ["input_tokens", "loss_tokens"])
+def test_token_exhaustion_rebases_on_survivors_at_commit(tmp_path, caplog, unit):
+    from titaninfra.data.grain_packing import digest
+    from titaninfra.data.grain_plan import ProbeLimit
+
+    sources = [
+        stream(tmp_path, ["abc"] * n, sid, proportion=w, pack_strategy="no_pack")
+        for sid, n, w in [("z", 1, 0.5), ("b", 12, 0.375), ("c", 12, 0.125), ("off", 1, 0.0)]
+    ]
+    p = plan(sources, 2, 16, steps=2, window=1, lookahead=1, **_mix_options(unit))
+    before = p.snapshot()
+    with pytest.raises(ProbeLimit):
+        p.plan()
+    step = p.advance()
+    # The fourth attempt is short by one token. Only b and c remain, with relative weights 3:1.
+    assert "".join(row.stream_id for row in step.rows) == "zbcbbbcb"
     with pytest.raises(ValueError):
-        plan([a], 4, 5, steps=2, mode="cycle")
-    with pytest.raises(ValueError):
-        plan([a], 4, 4, mode="cycle")
-    with pytest.raises(ValueError):
-        plan([a], 4, 4, steps=2, mode="cycle", budget_policy="cumulative")
+        p.ack(replace(step))
+    assert p.snapshot() == before and p.exhaustions == () and "Grain stream exhausted" not in caplog.text
+    assert p.plan() is step
+    p.ack(step)
+    assert p.state["consumed"] == {"z": 2, "b": 10, "c": 4, "off": 0}
+    assert p.exhaustions == (dict(stream_id="z", epoch=0, draw=4, deficit=1, mix_unit=unit),)
+    assert caplog.text.count("Grain stream exhausted") == 1
+    saved = json.loads(json.dumps(p.snapshot(), sort_keys=True))
+    assert saved["mix_unit"] == unit
+    resumed = plan(sources, 2, 16, steps=2, snapshot=saved)
+    assert resumed.mix_unit == unit
+    assert resumed.advance() == p.advance() and resumed.refs == p.refs
+    assert caplog.text.count("Grain stream exhausted") == 1
+    assert {r.row.stream_id for r in p.refs} == {"b", "c"}
+    # A valid outer checksum cannot justify debt inconsistent with the accepted row spans.
+    saved["state"]["consumed"].update(b=8, c=6)
+    saved.pop("checksum")
+    saved["checksum"] = digest(saved)
+    with pytest.raises(ValueError, match="drift"):
+        plan(sources, 2, 16, steps=2, snapshot=saved)
+
+
+def test_historical_loss_tokens_keep_global_epoch_scope(tmp_path):
+    sources = [
+        stream(tmp_path, ["abc"] * n, sid, proportion=0.5, pack_strategy="hard_truncate")
+        for sid, n in [("z", 1), ("a", 2)]
+    ]
+    kwargs = dict(steps=2, saved_mix_unit="loss_tokens")
+    strict = plan(sources, 2, 8, **kwargs)
+    before = strict.snapshot()
+    with pytest.raises(ValueError, match=r"horizon shortfall target=8 reachable=6.*exhausted=.*stream_id"):
+        strict.advance()
+    assert strict.snapshot() == before
+    p = plan(sources, 2, 6, mode="infinite", **kwargs)
+    first = p.advance()
+    spans = [ref.spans[0].occurrence for ref in p.refs]
+    p.ack(first)
+    resumed = plan(sources, 2, 6, mode="infinite", snapshot=p.snapshot(), steps=2)
+    assert resumed.advance() == p.advance() and resumed.refs == p.refs
+    spans.extend(ref.spans[0].occurrence for ref in resumed.refs)
+    assert "".join(o.stream_id for o in spans) == "zaazaa"
+    assert [o.epoch for o in spans] == [0, 0, 0, 1, 1, 1]
+    assert len({(o.stream_id, o.epoch, o.index) for o in spans}) == 6
+
+
+@pytest.mark.parametrize(
+    "quota,indices",
+    [({"choose": 2}, [0, 2]), ({"repeat": 1.5}, [0, 2, 3, 4, 6, 0, 2, 3])],
+)
+def test_shared_metadata_concurrent_runs_keep_full_audit(tmp_path, monkeypatch, quota, indices):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from titaninfra.data.grain_packing import Stream
+
+    a = stream(tmp_path, ["ABC", "", "DEF", "GHI", "JKL", "", "MNO", ""], pack_strategy="no_pack", **quota)
+    reference = plan([a], 2, 2, window=2)
+    assert [d.business_id for d in reference.selection["a"]] == indices
+    assert [(d.business_id, d.reason) for d in reference.exclusions["a"]] == [(i, "empty") for i in (1, 5, 7)]
+
+    def trace(planner):
+        assert planner.key == reference.key
+        assert planner.selection == reference.selection and planner.exclusions == reference.exclusions
+        assert planner.final_summary == reference.final_summary
+        draws = []
+        while step := planner.advance():
+            refs = planner.refs
+            planner.ack(step)
+            draws.append((step.digest, refs, planner.snapshot()))
+        return draws
+
+    expected = trace(reference)
+    assert len(expected) == len(indices)
+    start = Barrier(2)
+    probes = []
+    read = Stream._read
+
+    def observe(source, req, *args, **kwargs):
+        probes.extend((item.epoch, item.index) for item in req)
+        return read(source, req, *args, **kwargs)
+
+    monkeypatch.setattr(Stream, "_read", observe)
+
+    def build(run):
+        # Each experiment owns its source handle, local cache and window.
+        other = replace(a, source=IndexedSource.from_stream(a.config), tokenizer=Text())
+        if run < 3:
+            start.wait(timeout=30)
+        return plan(
+            [other], 2, 2, window=run, metadata_dir=tmp_path / f"run-{run}", shared_metadata_dir=tmp_path / "shared"
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for planner in pool.map(build, (1, 2)):
+            assert trace(planner) == expected
+    assert [i for epoch, i in probes if epoch == 0] == list(range(8))
+    assert [i for epoch, i in probes if epoch == 1] == indices[5:]
+    # A third experiment must reuse the complete transcript, including the
+    # unused tail. Source verification may read bytes but must not re-encode.
+    probes.clear()
+    assert trace(build(3)) == expected
+    assert not probes
+
+
+def test_shared_metadata_rechecks_ids_beyond_choose_and_rejects_stale_resume(tmp_path):
+    texts = ["ABC", "DEF", "GHI", "JKL", ""]
+
+    def build(run, ids, snapshot=None):
+        a = stream(tmp_path, texts, ids=ids, choose=2, pack_strategy="no_pack")
+        return plan(
+            [a],
+            2,
+            2,
+            window=2,
+            snapshot=snapshot,
+            metadata_dir=tmp_path / run,
+            shared_metadata_dir=tmp_path / "shared",
+        )
+
+    old = build("cold", [0, 1, 2, 3, 4])
+    old.ack(old.advance())
+    saved = old.snapshot()
+    # The first window already fills choose=2. The last row is itself
+    # excluded, but its ID must still participate in the full snapshot audit.
+    with pytest.raises(ValueError, match="duplicate business ID"):
+        build("duplicate", [0, 1, 2, 3, 0])
+    with pytest.raises(ValueError, match="snapshot drift"):
+        build("changed", [0, 1, 2, 3, 5], saved)
+
+
+def test_shared_metadata_proportion_report_does_not_scan(tmp_path, monkeypatch):
+    from titaninfra.data.grain_exposure import grain_exposure
+    from titaninfra.data.stream_exposure import exposure_report
+
+    sources = [stream(tmp_path, ["ABC"] * 100, sid, proportion=0.5, pack_strategy="no_pack") for sid in "za"]
+    reads = []
+    take = IndexedSource.take
+
+    def observe(source, indices, **kwargs):
+        reads.extend(indices)
+        return take(source, indices, **kwargs)
+
+    monkeypatch.setattr(IndexedSource, "take", observe)
+    planner = plan(
+        sources, 2, 4, steps=2, window=1, metadata_dir=tmp_path / "local", shared_metadata_dir=tmp_path / "shared"
+    )
+    initial = planner.snapshot()
+    exposure_report(grain_exposure(planner), steps=2, completed_steps=0)
+    assert planner.snapshot() == initial and not reads
+    step = planner.advance()
+    assert step.rows and 0 < len(reads) < 100
+    planner.ack(step)
+    before = reads.copy()
+    exposure_report(grain_exposure(planner), steps=2, completed_steps=1)
+    assert reads == before

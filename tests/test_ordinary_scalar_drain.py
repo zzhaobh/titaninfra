@@ -19,6 +19,7 @@ from titaninfra.data.grain_documents import _document
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.data.loss import WeightedCELoss
 from titaninfra.engine import grain
+from titaninfra.engine.train_step import OfflineTrainer
 from titaninfra.monitoring.ordinary import OrdinaryRunOutput
 from titaninfra.monitoring.update_dispatch import install_dispatch
 from titaninfra.utils.wandb import build_metrics_config
@@ -89,16 +90,24 @@ def _observe(monkeypatch, engine, *, packed):
         def observed(value, original=method, key=name):
             if isinstance(value, torch.Tensor):
                 counts[key, value.dtype] += 1
+                loss = getattr(engine, "reported_loss", None)
+                if key == "_copy_to_host" and loss is not None and value.is_set_to(loss):
+                    counts["staged_loss"] += 1
             return original(value)
 
         monkeypatch.setattr(metrics, name, observed)
     evaluate = grain.eval_loss
-    cpu, scalar = torch.Tensor.cpu, torch.Tensor.__float__
+    cpu, scalar, item = torch.Tensor.cpu, torch.Tensor.__float__, torch.Tensor.item
 
     def read_loss(tensor):
-        if tensor is getattr(engine, "loss", None):
+        if tensor is getattr(engine, "reported_loss", None):
             counts["reported_loss"] += 1
         return scalar(tensor)
+
+    def read_item(tensor):
+        if tensor is getattr(engine, "reported_loss", None):
+            counts["loss_item"] += 1
+        return item(tensor)
 
     def validate(*args):
         def copied(tensor):
@@ -119,15 +128,18 @@ def _observe(monkeypatch, engine, *, packed):
         return scalar(tensor)
 
     monkeypatch.setattr(torch.Tensor, "__float__", read_loss)
+    monkeypatch.setattr(torch.Tensor, "item", read_item)
     monkeypatch.setattr(grain, "eval_loss", validate)
     return counts
 
 
 @pytest.mark.parametrize("name", ["qwen3/0.6B", "inkling2_loop/Mini"])
-@pytest.mark.parametrize("mode", ["off", "cpu", "packed", "packed-save-error"])
+@pytest.mark.parametrize("mode", ["off", "cpu", "packed", "packed-save-error", "distinct-loss"])
 def test_ordinary_scalar_drain(tmp_path, monkeypatch, name, mode):
     enabled = mode != "off"
     failing = mode == "packed-save-error"
+    packed = mode.startswith("packed")
+    distinct = mode == "distinct-loss"
     cfg, width, valid, weight = _messages(tmp_path, name.split("/")[0])
     train = make_test_train_config(
         dump_folder=str(tmp_path),
@@ -178,7 +190,7 @@ def test_ordinary_scalar_drain(tmp_path, monkeypatch, name, mode):
         parallelism_context=context,
         gradient_clipper=NS(clip_grad_norm_=lambda p, n, **kw: torch.nn.utils.clip_grad_norm_(p, n)),
     )
-    counts = _observe(monkeypatch, engine, packed=mode.startswith("packed"))
+    counts = _observe(monkeypatch, engine, packed=packed)
 
     def forward(*, microbatch_groups, global_loss_token_counts, **kwargs):
         ((batch,),) = microbatch_groups
@@ -188,10 +200,12 @@ def test_ordinary_scalar_drain(tmp_path, monkeypatch, name, mode):
         loss, _ = loss_fn(model(x), y, global_loss_token_counts, **kw)
         loss.backward()
         engine.loss = loss.detach()
-        return NS(loss=engine.loss, num_flops=32)
+        # Only the exact scalar checked before the update qualifies for delayed reporting.
+        engine.reported_loss = engine.loss.clone() if distinct else engine.loss
+        return NS(loss=engine.reported_loss, num_flops=32)
 
     engine.forward_backward = forward
-    trainer = object.__new__(grain.TitanInfraTrainer)
+    trainer = object.__new__(OfflineTrainer)
     trainer.engine, trainer.metrics_processor = engine, processor
     trainer.config = NS(
         training=NS(steps=2, num_tokens_per_microbatch_per_dp_rank=width),
@@ -228,6 +242,8 @@ def test_ordinary_scalar_drain(tmp_path, monkeypatch, name, mode):
             if enabled:
                 assert processor._pending.step == 2
                 assert not any(k[0] == "_read" for k in counts)
+                assert counts["reported_loss"] == int(distinct)
+                assert counts["staged_loss"] == (0 if distinct else 2)
             if failing:
                 raise OSError("injected save failure")
 
@@ -261,20 +277,35 @@ def test_ordinary_scalar_drain(tmp_path, monkeypatch, name, mode):
         assert not counts and not output.paths.metrics.exists()
         return
 
-    expected = Counter({"reported_loss": 1, ("validation", () if mode == "cpu" else (2,)): 4 if mode == "cpu" else 2})
+    expected = Counter({("validation", (2,) if packed else ()): 2 if packed else 4})
+    if distinct:
+        expected["reported_loss"] = 1
+    else:
+        expected["staged_loss"] = 2
     for op in ("_copy_to_host", "_read"):
-        expected[op, torch.float64] = 2  # Host average and maximum.
-        expected[op, torch.float32] = 1  # Norm.
+        # The single-rank path stages the same FP32 loss for average and maximum.
+        # The fallback reads one loss and queues both host statistics as FP64.
+        if distinct:
+            expected[op, torch.float64] = 2
+        expected[op, torch.float32] = 1 if distinct else 3  # Always includes the norm.
         expected[op, torch.int64] = 1  # Valid-token trace.
     assert counts == expected
+    # The rank-local trace and ordinary logger must publish the same host
+    # observations, including the final flush on a failed checkpoint save.
+    trace = metrics.sl.log_trace_scalar.call_args
+    assert trace.kwargs["step"] == 2
     events = [json.loads(line) for line in output.paths.metrics.read_text().splitlines()]
     assert [e["event"] for e in events] == ["train_metrics", "grain_throughput", "train_metrics"]
-    validation, _, last = events
+    validation, throughput, last = events
+    for key in ("grain/local_data_wait_p50_ms", "grain/local_data_wait_p95_ms"):
+        assert trace.args[0][key] == throughput["scalars"][key] == last["scalars"][key]
     assert [validation["trainer/step"], last["trainer/step"]] == [1, 2]
     assert validation["scalars"]["validation_metrics/weight_sum"] == 2 * weight
+    assert validation["scalars"]["validation_metrics/throughput(tps)"] > 0
     reference = math.log1p(math.exp(-bias1)) * weight / valid
     assert validation["scalars"]["validation_metrics/loss"] == pytest.approx(reference)
     assert last["scalars"]["loss_metrics/global_avg_loss"] == pytest.approx(reference)
+    assert last["scalars"]["loss_metrics/global_max_loss"] == pytest.approx(reference)
     assert last["scalars"]["grad_norm"] == pytest.approx(grad2)
 
 

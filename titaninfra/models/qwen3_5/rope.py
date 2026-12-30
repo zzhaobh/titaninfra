@@ -5,9 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 from torchtitan.models.common.rope import CosSinRoPE, _maybe_check_max_pos
+
+if TYPE_CHECKING:
+    from torchtitan.models.common.decoder import Decoder
 
 
 class MRoPE(CosSinRoPE):
@@ -16,8 +20,9 @@ class MRoPE(CosSinRoPE):
     Standard per-layer RoPE: each full-attention layer owns an ``MRoPE`` and
     applies it through ``RoPE.forward`` -> ``_reshape_cache`` -> ``apply_rotary_emb``.
     The only override is ``_reshape_cache``: for 2D ``(num_tokens, 3)`` MRoPE
-    positions it builds an interleaved cos/sin cache; for 1D ``(num_tokens,)``
-    text positions it falls back to the plain ``CosSinRoPE`` per-token lookup.
+    positions it builds an interleaved cos/sin cache; for 1D
+    ``(num_tokens,)`` text
+    positions it falls back to the plain ``CosSinRoPE`` per-token lookup.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -70,6 +75,8 @@ class MRoPE(CosSinRoPE):
             ``(num_tokens, 1, dim * 2)`` cache, broadcastable to the
             ``(num_tokens, n_heads, rotary_dim)`` query/key in
             ``apply_rotary_emb``.
+
+        The scatter runs on plain local tensors carrying SPMD annotations.
         """
         cfg = self.config
         assert isinstance(cfg, MRoPE.Config)
@@ -84,7 +91,8 @@ class MRoPE(CosSinRoPE):
 
         # Start from temporal positions for all dimensions, then overwrite the
         # height/width interleaved sections with their own position IDs.
-        # ``pos`` is (num_tokens, 3); the last axis selects T/H/W.
+        # ``pos`` is (num_tokens, 3); the last axis selects
+        # temporal/height/width.
         t_pos = pos[..., 0].long()
         mrope_cos = cos_cache[t_pos]
         mrope_sin = sin_cache[t_pos]
@@ -99,3 +107,9 @@ class MRoPE(CosSinRoPE):
             mrope_sin[..., col_indices] = sin_cache[:, col_indices][dim_pos]
 
         return torch.cat([mrope_cos, mrope_sin], dim=-1).unsqueeze(1)
+
+
+def get_mrope_config(model_config: "Decoder.Config") -> MRoPE.Config | None:
+    """Return the 3D position config for TorchTitan's multimodal collator."""
+    rope = getattr(model_config.first_full_attention, "rope", None)
+    return rope if isinstance(rope, MRoPE.Config) else None

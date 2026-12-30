@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/rl-settings.md) · [RL walkthrough](rl.md) · [Training settings](config.md) · [GRPO recipe](../../README.md#grpo) · [PPO recipe](../../README.md#ppo)
 
-Start with the [Kimi-VL 16B MoE controller](../assets/kimi_vl/train_grpo.py). Use one Python process. Run two trainer ranks and one vLLM replica for GRPO, or two plus two for the PPO example. Import the configuration classes below from `titaninfra.config` and the controller from `titaninfra.rl`. `!` marks required constructor arguments. Defaults describe an individual object. The assembled recipe can infer values or reject combinations.
+Start with the [Kimi-VL 16B MoE controller](../assets/kimi_vl/train_grpo.py). Use one Python process. Run two trainer ranks and one vLLM replica for GRPO, or two plus two for the PPO example. Import the configuration classes below from `titaninfra.config` and `RLTrainer` from `titaninfra`. `!` marks required constructor arguments. Defaults describe an individual object. The assembled recipe can infer values or reject combinations.
 
 [1. Recipe](#1-recipe) · [2. Tasks](#2-tasks) · [3. Objectives](#3-objectives) · [4. Sampling](#4-sampling) · [5. Placement](#5-placement) · [6. Scheduling](#6-scheduling) · [7. Checks](#7-checks) · [8. Recovery](#8-recovery)
 
@@ -42,7 +42,6 @@ Insert this check after constructing `config` in the linked script. Increasing t
 # Inspect the validated recipe before creating workers.
 assert "data_loading" not in config.model_dump(mode="json")["train"]
 assert config.train.receives_rollouts and not config.train.uses_grain
-assert config.train.num_workers == 0
 draw = config.algorithm.num_prompts_per_step * config.algorithm.group_size
 assert draw == config.train.global_batch_size  # Count replies before filtering.
 window = config.rollout.max_prompt_tokens + config.rollout.max_response_tokens
@@ -56,19 +55,23 @@ print(config.algorithm.expert_replay.enabled)  # Inspect the resolved MoE defaul
 
 | Settings and defaults | How to choose |
 |---|---|
-| `model!` · `train!` | Use `ModelConfig` and `TrainConfig` from [configuration](config.md). Keep TP=1. Omit `train.data_loading`. Either explicit value raises `ValidationError`. Rollouts deliver batches directly with zero ordinary loader workers. |
+| `model!` · `train!` | Use `ModelConfig` and `TrainConfig` from [configuration](config.md). Keep TP=1. Omit `train.data_loading`. An explicit value raises `ValidationError`. Rollouts deliver batches directly without starting Grain workers. |
 | `environment!` · `rubric!` · `renderer=RendererConfig()` · `task_pair=None` | Read questions, score answers and render messages. A bound `ToolTaskPair` verifies dataset, factory, rubric, tool and dataset seed together. Use the trusted task module’s binding. |
 | `algorithm!` · `rollout!` · `generator!` | Choose the update rule and response budget. Set vLLM sampling and context in [`RLGeneratorConfig`](#rlgeneratorconfig). Match the trainer distribution. |
 | `resources!` · `schedule!` · `weights!` | Choose [shared or separate GPUs](#5-placement), a [schedule](#6-scheduling) and a publication method. All three are required even for synchronous training. |
 | `stability!` · `rollout_test=None` · `evaluation=None` | Separate consistency limits, startup sampling and held-out evaluation. |
 | `max_num_documents=None` · `packed_trim_alignment=None` · `balance_packed_rows=False` | Cap documents per local row, trim shared right padding or rebalance rows. Balancing requires GRPO without TIS, two explicit HSDP replicas covering all trainer ranks and PP=CP=1. See [trimming constraints](#mini-grpo). |
 | `flex_attention_autotune=False` | Keep FlexAttention compiled and skip kernel searches when packed widths change. Set `True` for a long run only after measuring a benefit on recurring shapes. Requires `model.attn_backend="flex"` and `deterministic_training=False`. Independent of `model.compile` and vLLM. For `varlen`, omit this setting and `packed_trim_alignment`. |
-| `deterministic_training=False` · `deterministic_flex_dynamic=False` · `inkling2_pre_w2=False` · `mtp=None` | Leave these Mini options off for Kimi. Check the [Mini GRPO combinations](#mini-grpo) before enabling one. |
+| `deterministic_training=False` · `deterministic_flex_dynamic=False` · `inkling2_pre_w2=False` · `speculative=None` | Leave these Mini options off for Kimi. Check the [Mini GRPO combinations](#mini-grpo) before enabling one. |
 
 When adapting an ordinary training recipe, omit `model.moe_aux_loss_coeff`
 and `train.moe_bias_schedule`. RL rejects even a zero auxiliary weight.
 See [MoE options](config.md#moe-model-options) for family restrictions and
 [full DCP compatibility](training-settings.md#full-dcp-compatibility) for restarts.
+
+For full training omit [`model.lora`](config.md#lora). Before using `LoRAConfig` in RL,
+check that the selected path can publish the effective weights, serve the new policy
+and restore the adapter state.
 
 Configure RL evaluation with `RLConfig.evaluation`. Omit `train.val_streams`,
 `train.eval_freq` and `train.eval_steps` when moving a recipe to RL.
@@ -76,16 +79,13 @@ Omit `train.shuffle` and `train.shuffle_seed` as well. Choose the sample
 order in the environment dataset, using its seed option if available.
 With `train.optimizer=MuonAdamWConfig(...)`, leave `algorithm.critic.lr_multiplier`
 unset. Use AdamW for a separate value-head learning rate.
-For `train.optimizer=DistMuonConfig(...)`, Kimi K3 requires `model.tp=1`.
-Omit `train.optimizer.dist_muon_compile_ns` for K3. For [Mini text GRPO](#mini-distmuon),
-set it explicitly to select eager or compiled Newton–Schulz for the chosen layout.
+`DistMuonConfig` supports GRPO on the [Kimi-VL](config.md#kimi-vl-distmuon) and [Mini](#mini-distmuon) trainer layouts. K3 DistMuon cannot consume RL batches. Keep `train.data_loading` unset for RL.
 
 ### Mini GRPO
 
 The [Mini script](../../recipes/inkling2_mini/grpo.py) sets
 `model.ep_backend="standard"`. Keep it for [DistMuon](#mini-distmuon).
-To select DeepEP v2 with the default optimizer, change that one field to
-`"deepep"` in `ModelConfig`. For a frozen `RLConfig`, use
+To try DeepEP v2 in the [MuonAdamW text recipe](../../recipes/inkling2_mini/grpo_muon_adamw.py), set `ep_backend="deepep"` in `ModelConfig`. For a frozen `RLConfig`, use
 [`config.model_copy(update=...)`](rl.md#mini-grpo). Keep the `inkling2_loop`
 renderer, synchronous GRPO, TP=CP=PP=1 and `weights.backend="nccl"`.
 The backend controls expert communication on trainer ranks. Publication and
@@ -98,7 +98,7 @@ vLLM sampling have their own settings.
 | `RLConfig.deterministic_training=True` | For synchronous Mini GRPO, set `train.seed` and `model.compile=False`. Leave `train.deterministic_training` off. That nested switch controls ordinary Grain training. |
 | `RLConfig.deterministic_flex_dynamic=False` | The default lets the compiler infer dynamic shapes. Set `True` to compile projected FlexAttention with dynamic shapes from the first call. Requires deterministic training, `model.attn_backend="flex"` and `cp=pp=1`. Preserve the setting on resume. |
 | `packed_trim_alignment=128` | Standard EP and Mini DeepEP can trim shared right padding. Use block-causal FlexAttention, TP=CP=PP=1, `train.local_batch_size=1` and synchronous token-mean GRPO. Disable TIS, MTP and Muon QK-Clip. The alignment must divide `train.seq_len` and be a multiple of `algorithm.num_loss_chunks`. Training and serving budgets stay fixed. |
-| `mtp=Inkling2MTPConfig(...)` | Configure the [detached draft learner](#inkling2mtpconfig) independently of backend selection. Leave `packed_trim_alignment=None`. DeepEP still requires ordered replay. |
+| `speculative=DSparkConfig(raw_model_path=...)` | Configure the [detached draft learner](#mtpconfig) independently of backend selection. Leave `packed_trim_alignment=None`. DeepEP still requires ordered replay. |
 | `inkling2_pre_w2=True` | This separate profile exchanges scores using standard all-to-all routing metadata. It requires standard EP8 on one eight-rank shard group, deterministic single-turn AdamW training, BF16 with FP32 parameters, full activation checkpointing, FlexAttention, frozen expert bias and a trainable router. Disable R3, TIS and MTP. Keep full checkpoint state. |
 
 These are configuration requirements. Check the DeepEP v2 installation and
@@ -116,24 +116,19 @@ different kernel when the first width changes.
 
 ### Mini DistMuon
 
-The [Mini GRPO recipe](../../recipes/inkling2_mini/grpo.py) defaults to `MuonAdamW`.
-For new distributed Muon runs on the layouts below, prefer **DistMuon**.
-The [OpenMath example](../../examples/rl/inkling2_mini_grpo.py) shows how to enable whole-matrix updates.
-Choose a positive `muon_lr` explicitly. The value below illustrates the scaling.
+The [Mini text GRPO recipe](../../recipes/inkling2_mini/grpo.py) uses `DistMuonConfig` with `muon_lr=5e-6` and `lr=1e-6`. From the repository root, inspect its resolved settings before launch.
 
 ```python
-from examples.rl.inkling2_mini_grpo import build_config
+from recipes.inkling2_mini.grpo import config
 
-config = build_config(saturated=True, dist_muon_compile_ns=False, muon_lr=5e-6)
 assert config.train.optimizer.name == "DistMuon"
+assert config.train.optimizer.dist_muon_ns_backend == "titaninfra"
 assert config.resources.trainer_gpus == 8
 ```
 
-For text-only GRPO, omit `train.data_loading`. Set `model.ep_backend="standard"`
-and `train.freeze_params=["vision_encoder"]`. Keep parameters on GPU and
-disable LoRA and image inputs. Use [EP8 on 1 × 8 or EP4 on 2 × 4](config.md#mini-distmuon).
-The example defaults to TitanInfra Newton–Schulz. For an eager BF16 reference,
-pass `dist_muon_ns_backend="torchtitan"` in a separate fresh run.
+Keep `model.ep_backend="standard"`, `train.freeze_params=["vision_encoder"]` and GPU-resident parameters. Disable LoRA. Text GRPO accepts [EP8 on 1 × 8 or EP4 on 2 × 4](config.md#mini-distmuon). The experimental [Base image recipe](rl.md#mini-base-image-grpo) requires EP8, ordered R3 and screened training IDs.
+
+Omit `dist_muon_compile_ns` or set it to `False` for eager execution. Only Mini EP4 with `"titaninfra"` permits `True`. For a separate text reference run, choose `dist_muon_ns_backend="torchtitan"` with eager BF16 in `DistMuonConfig`.
 
 For a complete `m × n` matrix, multiply the scheduled Muon group rate by
 `0.2 × √max(m, n)`. For `1152 × 2304`, the factor is `9.6`. At a schedule
@@ -547,6 +542,31 @@ The five objectives below run synchronously. They inherit the shared fields list
 |---|---|
 | `family='kimi_vl'` · `reasoning_effort=None` · `system_instruction=None` · `image_budget=None` | Use `kimi_vl` with the matching tokenizer. Changing the system instruction changes the prompt. Effort is Mini-only. `image_budget` and `image_prompt_limit()` are reserved for controlled renderer probes. RL training rejects image budgeting. |
 
+### Single-turn text for built-in prediction heads
+
+Choose the exact model family in `RendererConfig`. For example, pass
+`renderer=RendererConfig(family="deepseek_v3")` for DeepSeek V3.
+Use the same renderer for the control run without `RLConfig.speculative`.
+Omit `generator.stop_token_ids` to use the verified tokenizer policy,
+or supply the exact ordered IDs.
+
+| Model | `renderer.family` | Stop IDs |
+|---|---|---|
+| DeepSeek V3 | `"deepseek_v3"` | `(1,)` |
+| DeepSeek V4 | `"deepseek_v4"` | `(1,)` |
+| Qwen3.5 dense and MoE | `"qwen3_5"` | `(248046, 248044)` |
+
+Use a single-turn `FunctionEnvConfig`. Each prompt contains an optional
+system message and one user message, both with nonempty text. Put the
+system message in the sample. Leave other renderer options unset and
+omit images, tools, chat history and message masks.
+
+Qwen3.5 text RL keeps vision weights out of policy publication. Omit
+`train.freeze_params` to resolve it to `["vision_encoder"]` before planning
+and optimizer construction. An explicit value must match exactly, including
+in the control run without MTP. DeepSeek V3 and V4 have no vision encoder.
+Omit vision freeze rules for them.
+
 ### Qwen3 chat GRPO
 
 Use the **chat** checkpoint `Qwen/Qwen3-0.6B` with its original tokenizer,
@@ -619,8 +639,9 @@ assert trial.rollout.max_prompt_tokens == config.rollout.max_prompt_tokens
 | `max_num_seqs=None` · `max_num_batched_tokens=None` | Reserve capacity for the KV cache. At minimum allow one scheduled token per effective sequence. Increase concurrency only while monitoring KV pressure and throughput. |
 | `enforce_eager=True` · `async_scheduling=False` · `enable_prefix_caching=False` · `cache_salt=None` | R3 enables prefix caching when omitted. Explicit `False` conflicts with R3. A shared `cache_salt` conflicts with Mini R3 cache isolation. Tune eager execution and vLLM scheduling independently. |
 | `enable_flashinfer_autotune=None` | Leave this unset to follow the vLLM optimization level. Set `False` to skip FlashInfer kernel search during managed server startup or `True` to request it on supported hardware. Compare startup time, steady-state tokens per second and action logprobs before changing a recipe. |
-| `image_inputs=False` · `structured_outputs=None` | Image training requires Kimi message GRPO with CP=1, no compaction or R3. Training rejects constrained decoding. |
-| `inkling2_dspark=None` · `inkling2_dspark_verify_cap=None` · `inkling2_joint_verification=False` · `inkling2_warm_target_pair_sha256=None` | Mini-only draft controls. `factory` uses a fixed draft. `online` requires MTP and full verification. Joint verification and warm target pairing are online options. |
+| `image_inputs=False` · `structured_outputs=None` | Image GRPO requires CP=1 and no compaction. Kimi disables R3. The experimental [Mini Base recipe](rl.md#mini-base-image-grpo) requires ordered R3 and DistMuon. Training rejects constrained decoding. |
+| [`speculative=None`](#choose-the-draft-used-for-generation) | Decode with the target alone by default. On supported Mini workers, select a static or online draft independently. |
+| `inkling2_dspark=None` · `inkling2_dspark_verify_cap=None` · `inkling2_joint_verification=False` · `inkling2_warm_target_pair_sha256=None` | Legacy fields. `factory` maps to `source="static"` and `online` to `source="online"`. Omit all four when setting `speculative`. |
 | `inkling2_single_decode_split=False` · `inkling2_r3_cache_isolation=False` | Single-turn Mini enables isolation when the recipe infers R3, the isolation switch is omitted and `cache_salt=None`. With explicit `enabled=True`, set isolation explicitly if needed. Isolation requires single-turn Mini replay without compaction. |
 
 For timeouts inspect `control_timeout_seconds` and `abort_timeout_seconds`. Control uses the first configured timeout in request, weight, then 30-second fallback order. With no generation deadline, abort waits at most 30 seconds.
@@ -715,7 +736,7 @@ generator gets 2.
 | `rollout_workers=1` · `max_concurrent_rollouts=8` · `max_concurrent_rollout_groups=1` · `global_rollout_pool=False` | Two concurrent groups of four replies need eight independent slots. Two generators then get four slots each. A global pool requires one worker and per-replica `max_num_seqs` at least the request cap divided by replicas, rounded up. |
 | `trainer_cache_release_free_fraction=None` · `trainer_tail_cache_release_free_fraction=None` | After policy version zero, check free memory before the update or before the last of several microbatches (synchronous GRPO, PP=1). All free-memory thresholds lie strictly between zero and one. Releasing blocks can synchronize the affected rank. |
 | `startup_timeout_seconds=600.0` · `shutdown_timeout_seconds=120.0` | Budget time for model load and teardown. |
-| `checkpoint_hash_workers=4` · `checkpoint_prefetch_depth=0` | Use 1–16 hash readers with a bound task pair, independent MTP or DistMuon with `dist_muon_compile_ns` explicitly set. Depth is an integer from 0 to 4. Zero uses sequential reads within each shard. Positive depths prefetch 8 MiB blocks per active shard. Other RL recipes must leave both settings at their defaults. |
+| `checkpoint_hash_workers=4` · `checkpoint_prefetch_depth=0` | Use 1–16 hash readers with a bound task pair, MTP or DistMuon. Depth is an integer from 0 to 4. Zero uses sequential reads within each shard. Positive depths prefetch 8 MiB blocks per active shard. Other RL recipes must leave both settings at their defaults. |
 
 Inspect `resources.is_colocated`, `resources.allocated_gpu_count` and
 `resources.gpu_memory_for_replica(index)` before launching. Replica indices
@@ -810,6 +831,41 @@ GRPO and dense NCCL. Other model and objective limits still apply.
 | `PipelinedConfig(max_policy_age=0, overlap="dcp_save")` | Yes | Yes | Rollout with the preceding checkpoint save only |
 | `PipelinedConfig(max_policy_age=1, overlap="train")` | No | Yes | One lookahead batch during training |
 | `AsyncConfig()` | No | Yes | Bounded FIFO rollout. Drain in-flight requests before synchronous publication |
+
+### GRPO scheduling and packing
+
+For ordinary single-turn GRPO, start with the recipe's prompt count,
+replies per prompt and context length. Use `SyncConfig()` and leave
+`max_candidate_groups=None`. **A completed draw with training signal
+produces one update even when the last packed row has space left.**
+
+Suppose four prompts each have four replies, giving 16 rollout slots.
+Within each of the first three groups all rewards are identical. The last
+group has one truncated reply and three replies with rewards 1, 0 and 1.
+With length penalties off, exclude the truncated reply before computing
+group advantages. Only those three remaining replies train in this draw.
+For `token_mean`, the denominator counts all eligible action tokens in
+those replies. Prompts and images use input capacity. Padding and dummy
+rows contribute no loss.
+
+| Observation | What to check first |
+|---|---|
+| Few usable replies | Compare attempted prompts, eligible groups, truncation and rewards by source. For a single-turn function environment that meets the [refill requirements](#grpoconfig), try one bounded refill and charge the extra generation time. |
+| Short replies and excessive padding | On supported block-causal FlexAttention recipes, `max_num_documents=None` allows trajectories to share a row and `1` isolates each one. Replay the same actions to test packing and [right trimming](#mini-grpo) independently. `packed_trim_alignment` defaults to `None`. Try `128` where supported. Trimming disables fixed trainer graphs. |
+| A few slow prompts delay training | On compatible text recipes with separate GPUs, compare [async group scheduling](#asyncconfig) and [stream training](#streamtrainingconfig). The former can limit how far newer groups bypass a slow one. The latter can accumulate gradients on ready groups early. Track policy age and discarded work. |
+
+The current Geometry3K image message recipe excludes refill, async group
+mode and stream training. Compare layouts on the same actions within each
+update. Test rollout concurrency separately with the same prompt order
+and sampling budget. For online throughput divide committed eligible
+action tokens by wall time including generation, empty draws, rejected
+work and publication. Compare GPU-seconds per effective update and
+accuracy on the same validation set.
+
+Before starting workers, inspect `plan.explain(rl=config)`.
+`rl_batch.update_target` gives the update rule, `rl_execution.denominator`
+gives the loss normalization and `compilation.aligned_widths` lists
+possible widths. Read actual widths and eligible token counts from the run.
 
 ### `SyncConfig`
 
@@ -983,15 +1039,21 @@ On `TrainConfig.logging` use `LoggingConfig(rl=RLDiagnosticsConfig(...))`. `Logg
 |---|---|
 | `block_metrics=False` · `metric_queue=None` | Enable block token counts on the RL recipe. A `MetricQueueConfig` queue moves scalar exports off the controller thread while the local journal stays synchronous. Configure `max_items=64`, `max_bytes=1048576`, `timeout_seconds=10.0` per sink when enabled. |
 | `record_rollouts=False` · `rollout_parquet=False` · `rollout_parquet_prompt_mode='full'` · `rollout_parquet_queue_size=8` | Raw JSONL and Parquet are independent. `delta` stores prompt differences. Bound pending batches and verify delivery after shutdown. Treat prompts and completions as sensitive data. |
-| `spec_decode_metrics=False` | Request draft acceptance counters for each recorded DSpark completion. With logging enabled, requires `generator.inkling2_dspark` and either `record_rollouts` or `rollout_parquet`. |
+| `rollout_lance=False` · `rollout_lance_queue_size=8` | Save draws, images and actual training masks independently of JSONL and Parquet. Expert replay (R3) is incompatible. Allow at least one pending draw. A full queue records a gap and training continues. |
+| `spec_decode_metrics=False` | Request draft acceptance counters for each recorded DSpark completion. With logging enabled, requires DSpark through `generator.speculative` and either `record_rollouts` or `rollout_parquet`. |
 | `parity=RolloutParityConfig()` · `logprob_ulp=False` · `weight_ulp_sample_size=1024` · `record_gae_evidence=False` | Distinguish a blocking token parity check, log-probability diagnostics and sampled served weights. GAE evidence writes per-rank value targets only on the critic path. |
 | `packed_extent_shadow=False` | Observe potential padding savings on GRPO without TIS, TP=CP=PP=1. Shadow observation alone does not shorten training rows. |
 | `inkling2_forward_probe=False` · `inkling2_router_probe=False` · `inkling2_mix_probe=False` | Deterministic Mini MTP with R3 only. Enable forward, then router, then mix. Device copies and synchronization distort timing. |
 | `inkling2_mtp_loss_probe=False` · `inkling2_muon_runtime_probe=False` · `inkling2_muon_expert_probe=False` | Mini acceptance probes. MTP recomputes CE. The runtime probe requires DP8/EP8 and nondeterministic Muon NS compilation settings. The expert probe requires the forward probe. |
 
-`needs_rollout_groups` is true when either raw export is enabled. Under `logging.diagnostics.resources`, `enabled=False` leaves sampling off. If enabled, start with `interval_seconds=5.0`, `queue_capacity=32`, `training_memory=False` and `vllm_scrape=False`. Bound optional scrapes with `scrape_timeout_seconds=0.5` and `scrape_max_bytes=262144`.
+Restrict access to the attempt's `rollout-lance/` directory, which contains
+raw inputs and images. Training can commit even if recording fails. After
+shutdown, check `complete`, `lost_steps` and `errors` under `rollout_lance`
+in `manifest.json`. Replay only complete archives.
 
-With `resources.global_rollout_pool=True`, enabling either rollout export or
+`needs_rollout_groups` is true when any of the three rollout exports is enabled. Under `logging.diagnostics.resources`, `enabled=False` leaves sampling off. If enabled, start with `interval_seconds=5.0`, `queue_capacity=32`, `training_memory=False` and `vllm_scrape=False`. Bound optional scrapes with `scrape_timeout_seconds=0.5` and `scrape_max_bytes=262144`.
+
+With `resources.global_rollout_pool=True`, enabling any rollout export or
 `vllm_scrape` also records when each request reaches the pool, is admitted
 and returns. The worker uses a single monotonic clock. The wait excludes
 environment setup and group scheduling. `train.logging.enabled=False`
@@ -1007,39 +1069,106 @@ before changing `resources.checkpoint_hash_workers`, `resources.checkpoint_prefe
 
 | Settings and defaults | How to choose |
 |---|---|
-| `mode='off'` · `max_ulp=1073741824.0` · `max_mean_abs_diff=0.05` | `native` checks maximum ULP distance and mean absolute gap before the optimizer step. `bitwise` rejects any mismatch. Compare at equal policy versions first. |
+| `mode='off'` · `max_ulp=1073741824.0` · `max_mean_abs_diff=0.05` | `native` checks maximum ULP distance and mean absolute gap before the optimizer step. `bitwise` rejects any mismatch. Compare at equal policy versions first. Use `report` to record these limits while still rejecting invalid masks, counts and nonfinite values. |
 | `abs_tolerance=0.1` · `max_exceed_fraction=0.1` | In native mode, also cap the fraction of tokens whose absolute difference exceeds the tolerance. Check observed token counts against the packed denominator. |
 
-### `Inkling2MTPConfig`
+### `MTPConfig`
 
-For Kimi leave `mtp=None`. The detached Mini learner accepts standard EP or
-DeepEP with ordered R3. Use BF16, `train.local_batch_size=1`, TP=CP=PP=1,
-synchronous single-turn token-mean GRPO and `train.async_checkpoint="disabled"`.
-Set `model.compile=False` and disable embedded MTP, TIS, message weighting and trimming.
+In RL, set the top-level `RLConfig.speculative` for auxiliary training.
+Omit it or pass `None` to disable that training. Leave the nested
+`TrainConfig.speculative` and legacy `TrainConfig.mtp` unset. Choose the
+[generation draft](#choose-the-draft-used-for-generation) separately.
+Older recipes can still use `RLConfig.mtp` and
+`MTPConfig(raw_model_path=...)` for a detached draft. Keep the original
+spelling on resume. Setting both `mtp` and `speculative` on one object
+is rejected even when one is `None`.
+
+To try a [built-in head](config.md#multi-token-prediction), set
+`speculative=MTPConfig()` and `algorithm.expert_replay=ExpertReplayConfig(enabled=False)`.
+The auxiliary loss shares the policy's backward pass and optimizer.
+Choose the [matching text renderer](#single-turn-text-for-built-in-prediction-heads).
+Use a finite positive loss scale (default `mtp_scale=0.3`). The checkpoint
+digest binds that value, the model, renderer, local snapshot files and
+function recipe. It does not scan the input stream. Keep the dataset and
+function implementations fixed on resume.
+Serving and weight transfer need separate verification.
+
+Both paths require synchronous single-turn token-mean GRPO, TP=CP=PP=1
+and `model.compile=False`. Omit TIS, message weighting and packed trimming.
+
+For a separate Inkling-2-Mini draft, set
+`speculative=DSparkConfig(raw_model_path="/models/mini")`. The absolute
+directory must contain the original `config.json` and `mtp.safetensors`
+on every trainer. The draft uses detached target features, so its loss
+updates only the draft. The policy still trains. Keep `draft_only=False`.
+RL rejects `draft_only=True`. Only offline Grain training can freeze the entire target.
+Use BF16, `train.local_batch_size=1`, `train.async_checkpoint="disabled"`
+and standard EP or DeepEP with ordered R3. The table below covers Mini.
+
+The detached draft follows the main optimizer family. With DistMuon, the
+replicated draft synchronizes gradients once and updates complete matrices
+locally. AdamW handles auxiliary parameters. Both groups start from
+`speculative.lr` before native scaling. Empty global supervision leaves the draft
+step unchanged. Resume keeps the stored optimizer, including older AdamW
+drafts. To change optimizers, warm-start from verified decoder weights
+with a fresh state. See [training settings](config.md#multi-token-prediction).
+
+For Mini Base image GRPO the current training path accepts a separate
+draft with target-only generation. Keep `generator.speculative=None`
+and `packed_trim_alignment=None`. The raw Base snapshot has no factory
+draft. Supply the verified draft directory separately and keep Base
+weights, image inputs and EOS 199999 on the policy side. The image
+path has CPU fixture coverage. Live training and serving remain unverified.
 
 | Settings and defaults | How to choose |
 |---|---|
-| `raw_model_path!` · `warm_start_path=None` · `warm_start_manifest_sha256=None` | Supply the raw snapshot. Set both warm-start inputs together and verify the digest. |
+| `raw_model_path` · `draft_only=False` · `warm_start_path=None` · `warm_start_manifest_sha256=None` | `DSparkConfig` requires the original draft directory. For a warm start, supply the absolute `export/draft` path and the trusted 64-character lowercase hex digest of its manifest together. |
 | `mtp_scale=0.3` · `lr=1e-05` · `beta1=0.9` · `beta2=0.999` · `eps=1e-08` · `weight_decay=0.0` · `max_grad_norm=1.0` | The scale weights the draft objective. These optimizer and clipping controls affect the draft only. |
 | `anchors_per_microbatch=4` · `anchors_per_document=None` · `anchor_chunk_size=1` | Bound selected positions and memory per chunk. Each document cap and chunk size must fit the microbatch cap. Check the document budget against `max_num_documents`. |
 
 #### Choose the draft used for generation
 
-`RLConfig.mtp` trains the draft. `generator.inkling2_dspark` selects what
-the service uses to propose tokens. Set it to `None` for target-only
-decoding, `"factory"` for the original fixed draft or `"online"` to
-publish the trained draft with the target.
+Import `SpeculativeDecodingConfig` from `titaninfra.config` and pass it
+to `generator.speculative`. This choice is separate from draft training.
 
-Both DSpark modes require Mini, TP=1, synchronous GRPO, expert replay
-(R3), colocated sleep and NCCL weight transfer. Online mode also needs
-`mtp` and `weights.verification_mode="full"`. For an online SFT warm start,
-set `generator.inkling2_warm_target_pair_sha256` to the digest of the
-matching target pair. Omit it for a cold start.
+- **Target only.** Omit the request or set `generator.speculative=None`.
+  Mini Base image GRPO requires this default.
+- **Static draft.** `SpeculativeDecodingConfig(method="dspark", source="static")`
+  uses the verified factory BF16 draft. Training a draft is optional.
+  If you train one separately, generation still uses the original draft.
+- **Online draft.** `SpeculativeDecodingConfig(method="dspark", source="online")`
+  requires `DSparkConfig` on the top-level `RLConfig.speculative` and
+  `weights.verification_mode="full"`. Each commit publishes the updated
+  draft together with the target.
+
+`SpeculativeDecodingConfig()` enables a static draft. Omitting `method`
+selects only the verified Mini DSpark path. The generator rejects
+`method="mtp"`. Leave `verify_cap=None` to verify up to seven draft tokens
+per request, or set `verify_cap` to 1 through 7. The seven training
+depths and the target's standard rejection sampler stay unchanged.
+
+Both modes require Mini, TP=1, synchronous GRPO, ordered expert replay (R3),
+colocated sleep and NCCL weight transfer. Use `generator.enforce_eager=True`,
+`generator.async_scheduling=False`, `generator.enable_prefix_caching=True`
+and `resources.sleep_level=1`. The framework enables sleep on each replica.
+Only a static draft can use `resources.sleep_level=2` with full verification
+and `resources.sleep_preserve_parameter_names=["visual.*", "draft.*"]`.
+
+For an online SFT warm start, also set
+`generator.speculative.warm_target_pair_sha256` to the digest pairing the
+converted HF target snapshot with the full worker weight inventory at
+startup. The training field `warm_start_manifest_sha256` verifies the draft
+manifest. Omit the target pair digest for a cold start or a static draft.
+
+Older recipes can keep `inkling2_dspark` set to `factory` or `online`.
+The other three legacy fields map to `verify_cap`, `joint_verification`
+and `warm_target_pair_sha256` in table order. Setting any of the four
+alongside `generator.speculative` is rejected even for matching values or `None`.
 
 For online DSpark, [`weights.full_checksum_mode`](#vllmweightconfig) applies
 to ordinary full target scans. By default, draft installation and rechecks
 use a separate `stock` target scan even with `paired`. Set
-`generator.inkling2_joint_verification=True` to run one target scan in the
+`generator.speculative.joint_verification=True` to run one target scan in the
 selected mode on each paused worker before installing the draft at SFT warm
 start or online publication. A scan failure stops the draft write. Both paths
 still verify the resident draft and every replica's receipt.
@@ -1067,7 +1196,7 @@ intervals that cross a counter reset.
 
 ## 8. Recovery
 
-For a bound task pair, independent MTP or Mini DistMuon, an explicit `train.resume_from`
+For a bound task pair, MTP or DistMuon, an explicit `train.resume_from`
 ending in `step-2` selects that step even if `step-10` exists beside it.
 Keep `train.logging.run_id` and `train.wandb_run_id` unset to inherit the IDs
 from the selected checkpoint. With no explicit path, these recipes look for the

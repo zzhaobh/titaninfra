@@ -48,16 +48,15 @@ W = pp × dp_replicate × edp_shard × ep
 
 ## 第三步，启动文本继续预训练
 
-本例从已有权重继续训练。由于只使用 `text` 流，`Trainer` 返回的 `result.stage` 为 `"pretrain"`。混合使用 `text` 和 `messages` 流时，阶段才是 `"cpt"`。
+本例从已有权重继续训练。由于只使用 `text` 流，`OfflineTrainer.run()` 返回的 `result.stage` 为 `"pretrain"`。混合使用 `text` 和 `messages` 流时，阶段才是 `"cpt"`。
 
-将代码保存为仓库根目录下的 `train_kimi.py`。准备带权重和分词器的可信 [Thinking 快照](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking)、每行包含 `text` 字段的 JSONL 文件以及新的输出目录。模型通过 TorchTitan 的 `kimi_k2_7` 注册表加载，数据流用 `kimi_vl` 选择分词方式。这里使用 `data_loading="full_preload"`，加载进程数设为 0。
+将代码保存为仓库根目录下的 `train_kimi.py`。准备带权重和分词器的可信 [Thinking 快照](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking)、每行包含 `text` 字段的 JSONL 文件以及新的输出目录。模型通过 TorchTitan 的 `kimi_k2_7` 注册表加载，数据流用 `kimi_vl` 选择分词方式。省略 `train.data_loading` 使用 Grain。加载进程由 Grain 自动分配。扩大训练前先在实际资源上验证 AdamW 布局。
 
 计算精度和存储精度可以分开选。支持混合精度的算子使用 BF16，可减少计算时的显存占用。主权重保留 FP32，避免小幅更新舍入后消失。AdamW 还要用 FP32 存储一阶矩和二阶矩。分片前，每个可训练参数的主权重和两个矩合计约占 12 字节，梯度、激活和临时缓冲区另计。
 
 加长序列后如果显存不足，可以减小本地批量、增加梯度累积次数，保持全局批量不变。本例本地批量已经是 1，因此使用选择性激活重计算，在反向传播时重做部分前向计算，减少需要保留的激活。这不会缩小 AdamW 状态。需要为不同层设置学习率时，参见[配置指南](config.md)。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 hf = "/models/Kimi-VL-A3B-Thinking"
@@ -83,13 +82,12 @@ stream = StreamConfig(
     data_type="text",
     family="kimi_vl",  # Use Kimi's native message and text conventions.
     tokenizer_name="kimi_vl",
-    proportion=1.0,  # Sampling weight per packed row.
+    proportion=1.0,  # One stream with an explicit step budget.
     pack_strategy=PackStrategy.HARD_TRUNCATE,
     add_bos_eos=True,
 )
 train = TrainConfig(
     # Keep tokenizer_path and hf_ckpt_path on the same snapshot.
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     tokenizer_path=hf,
     # Preserve global batch for a fixed row budget. Here we accumulate twice.
     local_batch_size=1,  # Rows per data rank per microbatch.
@@ -115,12 +113,13 @@ train = TrainConfig(
     ckpt_subdir="ckpt",
     log_interval=1,
     ckpt_interval=10,
-    num_workers=0,  # Packing runs in this process.
     enable_wandb=False,
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=[stream], hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=[stream], hf_ckpt_path=hf).run()
     print(result)
 ```
 

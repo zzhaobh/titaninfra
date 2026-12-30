@@ -90,7 +90,7 @@ def test_value_and_policy_drains_are_independent_without_fabricated_zeroes(compa
 )
 def test_audit_request_is_local_to_service_and_preserves_recipe(tmp_path, logging, audit, compare):
     from tests.rl.test_expert_replay_engine import _FakeBatcher, _replay_config, _run, _ServiceFakeEngine
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
 
     class Replay(ExpertReplayEngineMixin, _ServiceFakeEngine):
         pass
@@ -103,7 +103,7 @@ def test_audit_request_is_local_to_service_and_preserves_recipe(tmp_path, loggin
     )
     archived = config.model_dump_json()
     engine = Replay(expert_replay_expected_layers=(1,), with_drain=False)
-    service = TrainerService(
+    service = RLTrainerService(
         config,
         str(tmp_path),
         require_native_route_audit=audit,

@@ -18,7 +18,7 @@ TorchTitan-NPU 的[官方安装指南](https://github.com/cann-framework/torchti
 | TorchTitan | `3f967b10` 加 [HCCL 指标归约补丁](../assets/ascend/torchtitan.patch) |
 | TorchTitan-NPU | `2d82a1d7` 加 [接口兼容补丁](../assets/ascend/torchtitan-npu.patch) |
 
-冒烟测试设置 `data_loading="streaming"` 和 `num_workers=0`。Grain 在训练进程内读取 `data.jsonl`，使用本地 2048 词的 WordLevel 分词器。仅此双卡 Kimi 调试布局允许该 RoPE override。CPU/Gloo 已验证两步输入提交和 TorchTitan 配置构造，Grain 的 NPU 训练与断点生成仍待硬件验收。
+冒烟测试使用 Grain 读取 `data.jsonl`，采用本地 2048 词的 WordLevel 分词器。仅此双卡 Kimi 调试布局允许该 RoPE override。CPU/Gloo 已验证两步输入提交和 TorchTitan 配置构造，Grain 的 NPU 训练与断点生成仍待硬件验收。
 
 纯文本 FULL 断点保留模型声明且已整体冻结的 `vision_encoder` 权重，优化器参数组必须排除这些参数。Grain 纯文本 AdamW 在 PP=TP=CP=EP=1 时可用 `freeze_params=["vision_encoder"]` 在构造优化器前冻结已声明的模块。CPU 测试覆盖此优化器接点。
 

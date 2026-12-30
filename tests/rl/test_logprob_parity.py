@@ -15,12 +15,27 @@ def test_default_off_skips_all_work():
     assert check("off", None, None, None) == {}
 
 
-@pytest.mark.parametrize("mode", ["native", "bitwise"])
+@pytest.mark.parametrize("mode", ["native", "bitwise", "report"])
 def test_exact_and_masked(mode):
     x = torch.tensor([float("nan"), -1.0])
     result = check(mode, x, x, torch.tensor([False, True]))
     assert result["count"] == 1 and result["ulp"]["max"] == 0
     assert result["parity"]["mismatches"] == 0
+
+
+def test_report_preserves_native_findings_and_rejects_invalid_data():
+    x = torch.tensor([-1.0, -1.0])
+    mask = torch.tensor([True, False])
+    result = check("report", x, x, mask)
+    assert result["parity"]["native_limit_failures"] == []
+    result = check("report", x, x - 0.125, mask)
+    assert result["parity"]["native_limit_failures"] == ["max_mean_abs_diff", "max_exceed_fraction"]
+    assert result["abs_diff"]["over_0_1_count"] == result["count"] == 1
+    assert result["abs_diff"]["over_0_1_excess_sum"] == pytest.approx(0.025)
+    with pytest.raises(ValueError, match="non-finite"):
+        check("report", x, x * torch.nan, mask)
+    with pytest.raises(ValueError, match="empty"):
+        check("report", x, x, torch.zeros_like(mask))
 
 
 def test_one_ulp_boundary_and_positions():

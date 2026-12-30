@@ -181,7 +181,7 @@ def qwen3_export_scope(
         or model.name != "qwen3/0.6B"
         or model.dtype != "bf16"
         or model.param_dtype != "fp32"
-        or model.lora_rank is not None
+        or model.lora is not None
         or model.dp_shard not in (-1, 1)
         or not model.dp_replicate == model.tp == model.pp == model.ep == model.cp == 1
         or len(model_parts) != 1

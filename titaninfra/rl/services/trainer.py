@@ -1,7 +1,7 @@
 """Standalone RL trainer service (P2 synchronous Monarch RL MVP, plan Task 5).
 
-``TrainerService`` owns the real training path for the synchronous controller:
-it constructs a ``TitanInfraTrainingEngine`` on the pretrain model-spec path
+``RLTrainerService`` owns the real training path for the synchronous controller:
+it constructs a ``TrainingEngine`` on the pretrain model-spec path
 (model spec / FSDP/EP/QK-Clip preserved, no root ``Trainer.train`` loop, no RL
 dataloader, no external RL framework, no TorchStore), drives upstream ``Batcher``
 (``rdma_min_tensor_bytes=None``: in-process microbatches) and the configured
@@ -12,7 +12,7 @@ through the official vLLM 0.33.1 trainer-side weight transfer
 
 Public surface (contract pinned by ``tests/rl/test_trainer_service.py``):
 
-* ``TrainerService(config, hf_ckpt_path, *, engine_factory, batcher_factory,
+* ``RLTrainerService(config, hf_ckpt_path, *, engine_factory, batcher_factory,
   weight_client_factory, transfer_factory, group_bridge)`` — the five factories
   are keyword-only seams for CPU fakes; the defaults are the real builders and
   import torch/torchtitan/vLLM lazily inside the function body.
@@ -64,9 +64,7 @@ Design invariants:
   on the weight-sync client before each publish, the adapter forwards exactly
   that label and consumes it, and the receipt only exists after
   ``send_weights`` returns without raising.
-* Explicit freeze: pretrain interprets ``TrainConfig.freeze_params`` as lr=0
-  optimizer groups; the RL service instead applies the real gradient stop —
-  ``requires_grad_(False)`` with the same regex search over names — at the
+* Explicit freeze: the RL service sets ``requires_grad_(False)`` at the
   model-build hook, before the upstream optimizer claims parameters (it skips
   ``requires_grad=False``). When model parts already exist at ``initialize``
   time they are frozen before ``engine.initialize`` instead. Each rule must
@@ -158,6 +156,8 @@ from titaninfra.config.rl import _validate_rl_vision_training
 from titaninfra.config.schedule import resolve_schedule
 from titaninfra.config.train import compile_freeze_patterns
 from titaninfra.monitoring.resources import observed, phase
+from titaninfra.planning.inputs import microbatch_token_capacity
+from titaninfra.planning.ownership import RL_VISION_ROOTS, match_freeze_rules, resolve_parameter_ownership
 from titaninfra.rl.diagnostics.train_metrics import (
     NONFINITE_KEYS_METRIC,
     PER_MICROBATCH_KEYS_METRIC,
@@ -179,13 +179,15 @@ from titaninfra.rl.types import RolloutGroup
 from titaninfra.utils.distributed import worker_world_size
 
 if TYPE_CHECKING:
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.planning.shapes import ShapeReport
     from titaninfra.rl.services.group_packing import PackedRankBatch
     from titaninfra.rl.weights.hf_source import ExportScope as HFExportScope
+    from titaninfra.speculative.binding import DraftOptimizerBinding
 
 __all__ = [
     "StaleVersionError",
-    "TrainerService",
+    "RLTrainerService",
     "TrainerStateError",
     "TrainStepResult",
     "VLLMWeightSyncClientAdapter",
@@ -213,13 +215,7 @@ def _export_prefixes(family):
     return _LM_TRAINABLE_PREFIXES, _VISION_FROZEN_PREFIXES
 
 
-_TRAIN_SIDE_VISION_PREFIXES = (
-    "vision_tower.",
-    "projector.",
-    "vision_encoder.",
-    "mm_projector.",
-    "multi_modal_projector.",
-)
+_TRAIN_SIDE_VISION_PREFIXES = tuple(f"{root}." for root in RL_VISION_ROOTS)
 """Train-side FQN prefixes of the frozen vision/multimodal subtrees, read from
 the actual training model's ``named_parameters()`` — NOT the HF names. The
 titaninfra ``kimi_vl`` family uses ``vision_tower.*``/``projector.*`` (bare
@@ -230,41 +226,17 @@ configuration does not cover it and initialization fails loudly."""
 
 def _explicit_freeze_targets(model_parts: Any, patterns: tuple[str, ...] | list[str]) -> list[tuple[str, Any]]:
     """Validate the complete RL policy (PP=1) before changing any gradient flags."""
-    regexes = compile_freeze_patterns(patterns)
-    targets = []
-    missing = set(patterns)
-    roots = {prefix.removesuffix(".") for prefix in _TRAIN_SIDE_VISION_PREFIXES}
-    matched_vision_root = False
-    for model_part in model_parts:
-        for fqn, param in model_part.named_parameters():
-            matches = {regex.pattern for regex in regexes if regex.search(fqn)}
-            if matches:
-                targets.append((fqn, param))
-                missing.difference_update(matches)
-                if fqn.startswith(_TRAIN_SIDE_VISION_PREFIXES) and matches & roots:
-                    matched_vision_root = True
-    # Shared recipes name both vision_tower/projector and vision_encoder.
-    # At least one literal root must match. All actual vision parameters
-    # are checked independently by _assert_frozen_vision_parameters.
-    if matched_vision_root:
-        missing.difference_update(roots)
-    if missing:
-        raise TrainerStateError(
-            f"freeze_params patterns {sorted(missing)!r} matched no training parameter. "
-            "Check the train-side parameter names or remove the unmatched patterns."
-        )
-    return targets
+    named = [(name, param) for part in model_parts for name, param in part.named_parameters()]
+    try:
+        hits = match_freeze_rules((name for name, _ in named), patterns, vision_roots=RL_VISION_ROOTS)
+    except ValueError as exc:
+        raise TrainerStateError(str(exc)) from exc
+    selected = set().union(*hits.values())
+    return [(name, param) for name, param in named if name in selected]
 
 
 def _apply_explicit_freeze(model_parts: Any, patterns: tuple[str, ...] | list[str]) -> None:
-    """Set ``requires_grad=False`` on every parameter matching a freeze pattern.
-
-    ``TrainConfig.freeze_params`` today only produces lr=0 optimizer groups:
-    those parameters still sit in the optimizer and still receive gradients.
-    The RL text-first phase needs the real gradient stop so frozen parameters
-    are excluded when the optimizer claims parameters (upstream
-    ``OptimizersContainer._build_param_group`` skips ``requires_grad=False``).
-    """
+    """Freeze an already materialized policy supplied by a custom engine."""
     for _, param in _explicit_freeze_targets(model_parts, patterns):
         param.requires_grad_(False)
 
@@ -442,11 +414,12 @@ class TrainStepResult:
     known aggregation rule keep their per-microbatch values as a list and are
     listed under ``"per_microbatch_keys"`` — never a fabricated global.
     Signals the engine/batcher cannot serve carry no fabricated keys. Built by
-    ``TrainerService.train_with_metrics``.
+    ``RLTrainerService.train_with_metrics``.
     """
 
     policy_version: int
     metrics: Mapping[str, Any]
+    lance_columns: tuple[dict, ...] | None = dataclasses.field(default=None, kw_only=True, repr=False)
 
 
 class VLLMWeightSyncClientAdapter:
@@ -466,7 +439,7 @@ class VLLMWeightSyncClientAdapter:
 
     Version label: vLLM 0.33.1's NCCL engine ends its round with a bare
     ``finish_weight_update()`` — no label — so the server-side weight version
-    would stay unwritten. ``TrainerService`` stages ``pending_weight_version``
+    would stay unwritten. ``RLTrainerService`` stages ``pending_weight_version``
     before every publish; a no-arg finish forwards exactly that staged label
     and consumes it, so a failed round or the next round never inherits a
     stale label. An explicit ``finish_weight_update(label)`` always wins.
@@ -843,7 +816,9 @@ _RENDERER_EFFORT_KEY = "renderer_effort"
 
 def _checkpoint_renderer_effort(config: RLConfig) -> dict[str, Any] | None:
     renderer = getattr(config, "renderer", None)
-    if getattr(renderer, "family", None) != "inkling2_loop":
+    if getattr(renderer, "family", None) != "inkling2_loop" or getattr(
+        getattr(config, "generator", None), "image_inputs", False
+    ):
         return None
     level = renderer.reasoning_effort
     # The native Inkling encoder uses 0.9 when no intent was supplied.
@@ -1067,6 +1042,13 @@ def _trainer_rank() -> int:
     if dist.is_available() and dist.is_initialized():
         return dist.get_rank()
     return int(os.environ.get("RANK", "0"))
+
+
+def _require_engine(engine: TrainingEngine | None) -> TrainingEngine:
+    """Only operations that touch model state need a bound engine."""
+    if engine is None:
+        raise TrainerStateError("trainer engine is not initialized")
+    return engine
 
 
 def _dp_degree(engine: Any) -> int:
@@ -1402,7 +1384,9 @@ def _build_training_sample_group(
     return TrainingSampleGroup(group_id=group_index, training_samples=samples, metrics=[])
 
 
-def _default_loss_config(algorithm: Any, *, global_vocab_size: int, collect_metrics: bool = True) -> Any:
+def _default_loss_config(
+    algorithm: Any, *, global_vocab_size: int, collect_metrics: bool = True, rollout_slots: int | None = None
+) -> Any:
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
@@ -1427,10 +1411,12 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int, collect_metr
     if isinstance(algorithm, DrGRPOConfig):
         from titaninfra.rl.algorithms.dr_grpo import DrGRPOLoss
 
+        if type(rollout_slots) is not int or rollout_slots <= 0:
+            raise ValueError("DrGRPO requires the resolved train.global_batch_size")
         loss = DrGRPOLoss.Config(
             clip_eps=algorithm.clip_epsilon,
             global_vocab_size=global_vocab_size,
-            global_token_budget=algorithm.group_size * algorithm.num_prompts_per_step * algorithm.token_normalizer,
+            global_token_budget=rollout_slots * algorithm.token_normalizer,
         )
     elif isinstance(algorithm, DAPOConfig):
         from torchtitan.rl.trainer.losses.dapo import DAPOLoss
@@ -1501,7 +1487,7 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int, collect_metr
     )
 
 
-def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[str, Any]]:
+def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[type[TrainingEngine], dict[str, Any]]:
     """Select the training-engine base class (and extra constructor kwargs).
 
     Actor-critic (gae): the ``ActorCriticTrainingEngine`` attaches the shared
@@ -1528,7 +1514,7 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     activates its own ``ReplayState`` over the identical packed routes per
     microbatch, with the value/train observations drained under separate
     keys. Disabled replay + no critic returns the legacy
-    ``TitanInfraTrainingEngine`` base with no extra kwargs, so the disabled
+    ``TrainingEngine`` base with no extra kwargs, so the disabled
     engine/Batcher/kwargs stay exactly as before.
     """
     from titaninfra.config import GSPOConfig
@@ -1549,10 +1535,10 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     if isinstance(config.algorithm, GSPOConfig):
         if getattr(model_spec, "mtp_layers", None):
             raise ValueError("GSPO requires empty model_spec.mtp_layers")
-        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+        from titaninfra.engine.train_step import TrainingEngine
         from titaninfra.rl.backends.gspo import GSPOPositionMixin
 
-        class GSPOEngine(GSPOPositionMixin, TitanInfraTrainingEngine):
+        class GSPOEngine(GSPOPositionMixin, TrainingEngine):
             pass
 
         return GSPOEngine, {}
@@ -1615,6 +1601,7 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
         from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform
 
         expected_layers = apply_expert_replay_transform(model_spec, spec)
+        spec.verify_binding(config.model, layer_count=len(model_spec.layers), routed_slots=expected_layers)
         logger.info(
             "RL expert replay enabled: %d MoE layers (global indices %d..%d) will replay "
             "recorded rollout routes",
@@ -1632,9 +1619,9 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
                 pass
 
             return TISExpertReplayEngine, {"expert_replay_expected_layers": expected_layers}
-        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+        from titaninfra.engine.train_step import TrainingEngine
 
-        class TISEngine(OldPolicyMixin, TitanInfraTrainingEngine):
+        class TISEngine(OldPolicyMixin, TrainingEngine):
             pass
 
         return TISEngine, {}
@@ -1656,9 +1643,9 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
         from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
 
         return ExpertReplayTrainingEngine, {"expert_replay_expected_layers": expected_layers}
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
 
-    return TitanInfraTrainingEngine, {}
+    return TrainingEngine, {}
 
 
 def _rl_param_groups(train_config: TrainConfig, critic: CriticConfig | None, adamw_shared: dict) -> list:
@@ -1700,46 +1687,35 @@ def _rl_param_groups(train_config: TrainConfig, critic: CriticConfig | None, ada
 
 def _default_engine_factory(
     config: RLConfig, hf_ckpt_path: str, *, checkpoint_step: int | None = None, deterministic: bool = False
-) -> Any:
-    """Construct the uninitialized ``TitanInfraTrainingEngine`` on the pretrain
+) -> TrainingEngine:
+    """Construct the uninitialized ``TrainingEngine`` on the pretrain
     model-spec path (no root Trainer, no dataloader, no external RL
     framework/TorchStore)."""
-    from titaninfra.rl.numerics import verify_qwen3_worker
+    from titaninfra.rl.numerics import verify_worker_numerics
 
     validate_rl_kernel_overrides(config)
-    verify_qwen3_worker(config)
+    numerics = verify_worker_numerics(config)
     if isinstance(config, RLConfig):
         validate_rl_mesh(config, worker_world_size=worker_world_size())
     _validate_rl_vision_training(config.model, config.train)
     from torchtitan.components.optim.optim import Optim
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.validation import validate_model_training_config
-    from torchtitan.training_engine import TrainingEngine
+    from torchtitan.training_engine import TrainingEngine as TorchTitanTrainingEngine
 
     from titaninfra.checkpointing import TitanInfraCheckpointManager
-    from titaninfra.config._regions import apply_model_regions
     from titaninfra.config.train import resolve_lr_schedule
     from titaninfra.engine._pretrain_helpers import (
         _adamw_shared_kwargs,
+        _build_lora_checkpoint_type_map,
         _build_optimizer_config,
         _resolve_training_execution,
         validate_initial_checkpoint,
     )
-    from titaninfra.engine.pretrain import (
-        _apply_attn_backend,
-        _apply_context_parallel_transform,
-        _apply_converters,
-        _apply_lora_transform,
-        _apply_moe_comm_backend,
-        _apply_moe_config,
-        _build_quantization_config,
-        _is_hf_path,
-        _load_model_spec,
-    )
+    from titaninfra.engine.pretrain import _apply_lora_transform, _is_hf_path, _training_base_spec, build_model_spec
     from titaninfra.engine.train_step import (
         install_torch_dist_set_timeout_compat,
     )
-    from titaninfra.models.moe_balance import resolve_balance
     from titaninfra.optimizers.resume import LRSchedulersContainer
     from titaninfra.profiling import build_profiler_config
     from titaninfra.utils.optim_load_compat import (
@@ -1757,14 +1733,7 @@ def _default_engine_factory(
     checkpoint = monitoring.checkpoint
 
     family, flavor = model_config.parse_name()
-    model_spec = _load_model_spec(
-        family,
-        flavor,
-        parallelism=model_config.to_torchtitan_parallelism_config(),
-        seq_len=train_config.seq_len,
-        attn_backend=model_config.attn_backend,
-        enable_compile=model_config.compile,
-    )
+    model_spec = _training_base_spec(model_config, train_config)
     validate_pipeline_stages(model_config, model_spec)
     if getattr(config, _PRE_W2_KEY, False):
         from titaninfra.models.inkling2_loop.expert_weight_placement import configure_mini_pre_w2
@@ -1773,40 +1742,9 @@ def _default_engine_factory(
     from titaninfra.recipes.action.assets import bind_override
 
     vocab_plan = bind_override(model_spec, family, hf_ckpt_path)
-    model_spec.max_context_length = train_config.seq_len
-
-    transforms = _build_quantization_config(model_config)
-    if transforms:
-        model_spec = _apply_converters(model_spec, transforms)
-    model_spec = _apply_attn_backend(model_spec, model_config.attn_backend)
-    if model_config.cp > 1:
-        model_spec = _apply_context_parallel_transform(model_spec)
-    balance_spec = resolve_balance(family, model_config)
-    if (
-        balance_spec.bias_gamma is not None or model_config.moe_top_k is not None
-        or model_config.freeze_expert_bias or model_config.freeze_router
-    ):
-        model_spec = _apply_moe_config(
-            model_spec,
-            balance_spec.bias_gamma,
-            model_config.moe_top_k,
-            freeze_expert_bias=model_config.freeze_expert_bias,
-            freeze_router=model_config.freeze_router,
-        )
-    if model_config.ep > 1:
-        model_spec = _apply_moe_comm_backend(
-            model_spec,
-            model_config.ep_backend,
-            ep=model_config.ep,
-            local_batch_size=train_config.local_batch_size,
-            seq_len=train_config.seq_len,
-            cp=model_config.cp,
-            tp=model_config.tp,
-        )
-    if model_config.lora_rank is not None:
-        model_spec = _apply_lora_transform(model_spec, model_config)
-
-    apply_model_regions(model_config, model_spec, stage="rl")
+    model_spec = build_model_spec(
+        model_config, train_config, stage="rl", rl_mtp=getattr(config, "mtp", None), base_spec=model_spec
+    )
     if model_config.attn_backend == "flex" and not (config.deterministic_training or deterministic):
         if not config.flex_attention_autotune:
             from titaninfra.rl.services.flex_attention import RLFlexCompileConfig
@@ -1817,6 +1755,10 @@ def _default_engine_factory(
         from titaninfra.rl.services.kernel_binding import bind_trainer_kernels
 
         model_spec = bind_trainer_kernels(config, model_spec)
+    if model_config.lora is not None:
+        if _gae_critic(config.algorithm) is not None:
+            raise ValueError("LoRA cannot classify a separately attached critic value_head for checkpointing")
+        model_spec = _apply_lora_transform(model_spec, model_config)
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from if checkpoint_step is None else None,
         save_weights=checkpoint.enabled,
@@ -1835,7 +1777,7 @@ def _default_engine_factory(
     validate_initial_checkpoint(ckpt_setup)
     _check_pre_w2_initial_load(config, ckpt_setup)
 
-    model_param_checkpoint_type_map = None
+    model_param_checkpoint_type_map = _build_lora_checkpoint_type_map(model_config)
     if _gae_critic(config.algorithm) is not None:
         from torchtitan.config.function import CallableFunction
 
@@ -1847,15 +1789,14 @@ def _default_engine_factory(
     _adamw_shared = _adamw_shared_kwargs(train_config)
     critic = _gae_critic(config.algorithm)
     param_groups = _rl_param_groups(train_config, critic, _adamw_shared)
-    from titaninfra.rl.numerics import trainer_precision
 
-    # Upstream split: TrainingEngine.Config has NO precision field (a real
+    # Upstream split: TorchTitanTrainingEngine.Config has NO precision field (a real
     # TypeError otherwise); the constructor takes precision independently.
-    precision_config = PrecisionConfig(**trainer_precision(config))
+    precision_config = PrecisionConfig(**numerics.trainer_precision)
     execution = _resolve_training_execution(model_config, train_config, model_spec, rl=config)
-    engine_config = TrainingEngine.Config(
+    engine_config = TorchTitanTrainingEngine.Config(
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=train_config.local_batch_size * train_config.seq_len,
+            num_tokens_per_microbatch_per_dp_rank=microbatch_token_capacity(train_config),
             # The controller closes the update. Packing supplies the actual loss token counts.
             num_tokens_per_train_step=-1,
             steps=train_config.steps,
@@ -1866,12 +1807,13 @@ def _default_engine_factory(
         parallelism=model_config.to_torchtitan_parallelism_config(),
         loss=_default_loss_config(
             config.algorithm,
+            rollout_slots=train_config.global_batch_size,
             global_vocab_size=vocab_plan["output"] if vocab_plan else model_spec.vocab_size,
             collect_metrics=monitoring.metrics.enabled,
         ),
         optim=Optim.Config(
             optimizer=_build_optimizer_config(
-                train_config, param_groups, model_config, model_spec=model_spec, stage="rl"
+                train_config, param_groups, model_config, model_spec=model_spec, stage="rl", rl_mtp=config.mtp
             ),
             lr_scheduler=LRSchedulersContainer.Config(**schedule_settings),
             max_norm=train_config.max_grad_norm,
@@ -1895,11 +1837,8 @@ def _default_engine_factory(
             last_save_in_hf=train_config.last_save_in_hf,
             export_dtype=train_config.export_dtype,
             enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
-            # Critic arm: value_head.* is DCP NEW (fresh starts keep the zero
-            # init — the HF base carries no value head — and resumes read the
-            # step checkpoint; an old critic-free checkpoint misses the NEW
-            # keys and fails loudly). Every other parameter stays CHECKPOINT,
-            # the pre-Task-3 behavior. Critic-free arms keep the legacy None.
+            # The critic and adapter paths each own a distinct checkpoint schema.
+            # Ordinary actor training retains TorchTitan's default classification.
             model_param_checkpoint_type_map=model_param_checkpoint_type_map,
         ),
         # TrainingEngine initializes its distributed runtime inside __init__.
@@ -1930,7 +1869,7 @@ def _default_engine_factory(
         ckpt_setup.ckpt_subdir,
     )
     engine_base_cls, engine_extra_kwargs = _select_engine_base(config, model_spec)
-    engine_cls: Any = engine_base_cls
+    engine_cls: type[TrainingEngine] = engine_base_cls
     freeze_patterns = tuple(config.train.freeze_params or ())
     vision_options = getattr(config.train, "vision_training", None)
     if freeze_patterns or vision_options is not None:
@@ -1941,7 +1880,7 @@ def _default_engine_factory(
         # gradient. The service-side pre-initialize freeze covers engines
         # whose model parts already exist. The base is
         # ExpertReplayTrainingEngine when expert replay is enabled and
-        # TitanInfraTrainingEngine otherwise; the freeze hook composes with
+        # TrainingEngine otherwise; the freeze hook composes with
         # either base unchanged.
         class _RLExplicitFreezeEngine(engine_base_cls):
             def _initialize_model(self, *, hf_assets_path, create_seed_checkpoint=False):
@@ -1951,8 +1890,13 @@ def _default_engine_factory(
                 )
                 if vision_options is not None:
                     _apply_rl_vision_freeze(self.model_parts, vision_options, freeze_patterns)
-                if freeze_patterns:
-                    _apply_explicit_freeze(self.model_parts, freeze_patterns)
+                try:
+                    self.parameter_ownership = resolve_parameter_ownership(
+                        self.model_parts, freeze_params=freeze_patterns, vision_roots=RL_VISION_ROOTS
+                    )
+                    self.parameter_ownership.apply(self.model_parts)
+                except ValueError as exc:
+                    raise TrainerStateError(str(exc)) from exc
 
         engine_cls = _RLExplicitFreezeEngine
     return engine_cls(
@@ -1967,7 +1911,7 @@ def _default_engine_factory(
 
 def _batcher_layout(model: ModelConfig, train: TrainConfig, engine: Any) -> dict[str, int]:
     """Bind the packer's rectangular grid to the initialized engine."""
-    slots = train.local_batch_size * train.seq_len
+    slots = microbatch_token_capacity(train)
     count = model.num_pp_microbatches
     config = getattr(engine, "config", None)
     parallelism = getattr(config, "parallelism", None)
@@ -2077,6 +2021,81 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
         pad_id=pad_id,
         **kwargs,
     )
+
+
+def _mini_base_image_batcher(
+    hf_ckpt_path: str | Path, *, supervision_format: str, assets: Mapping[str, str]
+) -> Callable[..., Any]:
+    """Bind the Mini Base image batcher to its already verified B export.
+
+    The caller verifies the full export and binds it and the ordered selection
+    to task_pair_digest. The tokenizer profile alone cannot identify the SFT
+    generation boundary. Base has a real pad distinct from its supervised EOS.
+    """
+    import hashlib
+
+    from titaninfra.config._inkling2 import MODEL_FLAVORS
+
+    root = Path(hf_ckpt_path).resolve(strict=True)
+    if supervision_format != "inkling2-base/geometry3k-shared-v3" or any(
+        (root / name).exists()
+        for name in ("chat_template.jinja", "chat_templates", "vocab_override.json", "hf_quant_config.json")
+    ):
+        raise ValueError("expected a floating Mini Base shared-v3 export without Chat or Action overrides")
+    files = (
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "special_tokens_map.json",
+        "processor_config.json",
+    )
+    for name in files:
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing or linked Mini Base asset: {name}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != assets.get(name):
+                raise ValueError(f"Mini Base asset differs from the B inventory: {name}")
+    model, generation, tokenizer = (json.loads((root / name).read_bytes()) for name in files[:3])
+    pad_id, eos_id = 199998, 199999
+    if (
+        model.get("model_type") != "inkling2_loop"
+        or "quantization_config" in model
+        or tokenizer.get("message_recipe") != "inkling2-base/geometry3k-v1"
+        or tokenizer.get("chat_template")
+        or (tokenizer.get("pad_token"), tokenizer.get("eos_token")) != ("<|unused|>", "<|endoftext|>")
+        or any(
+            (cfg.get("pad_token_id"), cfg.get("eos_token_id")) != (pad_id, eos_id)
+            for cfg in (model, model.get("text_config", {}), generation)
+        )
+    ):
+        raise ValueError("wrong Mini Base profile, PAD or EOS")
+
+    def build(**kwargs: Any) -> Any:
+        if (
+            Path(kwargs["hf_assets_path"]).resolve(strict=True) != root
+            or kwargs.get("pad_id") not in (None, pad_id)
+            or kwargs.get("image_inputs", True) is not True
+            or kwargs.get("image_family", "inkling2_loop") != "inkling2_loop"
+            or kwargs.get("actor_critic") is not None
+        ):
+            raise ValueError("Mini Base image batcher requires the bound B path, PAD and image family")
+        spec = kwargs.get("expert_replay")
+        shape = MODEL_FLAVORS["Mini"]
+        if (
+            spec is None
+            or not spec.enabled
+            or (spec.num_hidden_layers, spec.num_experts, spec.top_k)
+            != (shape.num_layers, shape.num_experts, shape.top_k)
+            or (spec.loop_start, spec.loop_end, spec.loop_passes)
+            != (shape.loop.start, shape.loop.end, shape.loop.passes)
+        ):
+            raise ValueError("Mini Base image batcher requires ordered Mini expert replay")
+        kwargs.update(pad_id=pad_id, image_inputs=True, image_family="inkling2_loop")
+        return _default_batcher_factory(**kwargs)
+
+    return build
 
 
 def _default_weight_client_factory(generator_config: Any) -> VLLMWeightSyncClientAdapter:
@@ -2213,7 +2232,7 @@ def _check_stream_behavior_version(group_id: str, version: int, expected_version
         raise TrainerStateError(f"stream group {group_id!r} exceeds maximum policy age")
 
 
-class TrainerService:
+class RLTrainerService:
     """Owns the RL trainer engine lifecycle for the synchronous controller.
 
     Args:
@@ -2222,7 +2241,7 @@ class TrainerService:
         hf_ckpt_path: resolved path to the pinned HF snapshot; doubles as the
             export-scope revision evidence and the hf assets path.
         engine_factory: ``(config, hf_ckpt_path) -> uninitialized engine``;
-            the default builds ``TitanInfraTrainingEngine`` on the pretrain
+            the default builds ``TrainingEngine`` on the pretrain
             spec path and lazily imports torchtitan.
         batcher_factory: ``(**kwargs) -> upstream Batcher``; the default
             builds it in-process (``rdma_min_tensor_bytes=None``).
@@ -2241,7 +2260,7 @@ class TrainerService:
         config: RLConfig,
         hf_ckpt_path: str,
         *,
-        engine_factory: Any = None,
+        engine_factory: Callable[[RLConfig, str], TrainingEngine] | None = None,
         batcher_factory: Any = None,
         weight_client_factory: Any = None,
         transfer_factory: Any = None,
@@ -2252,6 +2271,7 @@ class TrainerService:
         task_pair_digest: str | None = None,
         checkpoint_step: int | None = None,
         draft_binding: Any = None,
+        draft_optimizer: DraftOptimizerBinding | None = None,
         require_native_route_audit: bool = False,
     ) -> None:
         if not isinstance(hf_ckpt_path, str) or not hf_ckpt_path:
@@ -2267,15 +2287,28 @@ class TrainerService:
 
         self._hf_ckpt_path = hf_ckpt_path
         self._vocab_override = read_override(hf_ckpt_path)
-        if config.mtp is not None and self._vocab_override is not None:
+        if config.mtp is not None and config.mtp.detached and self._vocab_override is not None:
             raise ValueError("mtp requires the original Inkling-2-Mini vocabulary without overrides")
         self._engine_factory = engine_factory
         self._batcher_factory = batcher_factory or _default_batcher_factory
+        self._mini_base_images = config.generator.image_inputs and config.renderer.family == "inkling2_loop"
+        if self._mini_base_images:
+            from titaninfra.rl.weights.inkling_base import verified_assets
+
+            if not task_pair_digest or batcher_factory is not None:
+                raise TrainerStateError("Mini Base needs a bound task pair and the native image replay batcher")
+            self._batcher_factory = _mini_base_image_batcher(
+                hf_ckpt_path,
+                supervision_format="inkling2-base/geometry3k-shared-v3",
+                assets=verified_assets(hf_ckpt_path),
+            )
+            self._compare_native_routes = True
         self._weight_client_factory = weight_client_factory or _default_weight_client_factory
         self._transfer_factory = transfer_factory or _default_transfer_factory
         self._group_bridge = group_bridge if group_bridge is not None else self._default_group_bridge
         self._task_pair_digest = task_pair_digest
         self._draft_binding = draft_binding
+        self._draft_optimizer = draft_optimizer
         if (config.generator.inkling2_dspark == "online") != (draft_binding is not None):
             raise ValueError("online draft publication requires the controller's attempt binding")
         self._checkpoint_step = checkpoint_step
@@ -2290,9 +2323,9 @@ class TrainerService:
                 generator_configs = (config.generator_for_replica(),)
         self._generator_configs = tuple(generator_configs)
         if not self._generator_configs:
-            raise ValueError("TrainerService requires at least one generator config")
+            raise ValueError("RLTrainerService requires at least one generator config")
 
-        self._engine: Any = None
+        self._engine: TrainingEngine | None = None
         self._mtp: Any = None
         self._muon_expert_probe: Any = None
         self._batcher: Any = None
@@ -2328,10 +2361,10 @@ class TrainerService:
         if self._initialized:
             raise TrainerStateError("trainer service is already initialized")
         # Validate before mesh setup, checkpoint reads or invoking a custom engine factory.
-        from titaninfra.rl.numerics import verify_qwen3_worker
+        from titaninfra.rl.numerics import verify_worker_numerics
 
         validate_rl_kernel_overrides(self._config)
-        verify_qwen3_worker(self._config)
+        numerics = verify_worker_numerics(self._config, self._generator_configs)
         if self._config.renderer.family == "qwen3":
             from titaninfra.rl.numerics import resolve_generator_replica, verify_replica_fields
 
@@ -2389,17 +2422,23 @@ class TrainerService:
         if freeze_patterns and hasattr(engine, "model_parts"):
             _apply_explicit_freeze(engine.model_parts, freeze_patterns)
         extra_states: dict[str, Any] = {"resume": self._resume_state}
-        if getattr(self._config, "mtp", None) is not None:
+        mtp = getattr(self._config, "mtp", None)
+        if mtp is not None and mtp.detached:
             from titaninfra.rl.services.inkling2_mtp import OnlineDraft
+            from titaninfra.speculative.binding import bind_draft_optimizer
 
+            private = self._draft_optimizer or bind_draft_optimizer(mtp, self._config.train.optimizer)
             self._mtp = OnlineDraft(
                 self._config.mtp,
+                optimizer=private.optimizer,
                 audit_gradients=self._config.deterministic_training,
                 probe_forward=self._plan.rl.inkling2_forward_probe,
                 probe_loss=self._plan.rl.inkling2_mtp_loss_probe,
                 probe_router=self._plan.rl.inkling2_router_probe,
                 probe_mix=self._plan.rl.inkling2_mix_probe,
             )
+            if self._mtp.identity != private.recipe_sha256:
+                raise ValueError("Draft optimizer differs from the controller's preflight")
             extra_states["inkling2_mtp"] = self._mtp
         if _gae_critic(self._config.algorithm) is not None:
             # RNG continuity across resume for the actor-critic arm, through
@@ -2420,8 +2459,11 @@ class TrainerService:
             assert_configured_mini_pre_w2(model)
             if getattr(engine, "_moe_aux_plugin", None) is not None:
                 raise TrainerStateError(f"{_PRE_W2_KEY} does not support an additive MoE auxiliary objective")
+        ownership = getattr(engine, "parameter_ownership", None)
+        if ownership is not None:
+            ownership.bind_optimizer(engine.model_parts, engine.optim)
         if vision_options is not None:
-            _assert_rl_vision_freeze(engine, vision_options, freeze_patterns, exclude_from_clip=True)
+            _assert_rl_vision_freeze(engine, vision_options, freeze_patterns, exclude_from_clip=ownership is None)
         if self._config.deterministic_training:
             from titaninfra.models.inkling2_loop.attention import bind_deterministic_flex
 
@@ -2436,6 +2478,14 @@ class TrainerService:
 
             bind_execution(engine, self._config.model)
         output = getattr(self, 'monitoring_output', None)
+        if self._config.model.lora is not None:
+            from titaninfra.lora import audit_lora_engine
+
+            adapter_receipt = audit_lora_engine(
+                engine, self._config.model.lora, freeze_params=self._config.train.freeze_params
+            )
+            if output is not None:
+                output.state["lora"] = adapter_receipt
         if device_ids is not None and device_rank is not None:
             placement = _verify_trainer_placement(self._config, engine.parallelism_context, device_ids, device_rank)
             logger.info("RL trainer placement %s", json.dumps(placement, sort_keys=True))
@@ -2464,7 +2514,7 @@ class TrainerService:
                     validate_trainer_performance,
                 )
 
-                # Precision is a constructor argument separate from TrainingEngine.Config.
+                # Precision is a constructor argument separate from TorchTitanTrainingEngine.Config.
                 bound = SimpleNamespace(
                     training=engine.config.training,
                     parallelism=engine.config.parallelism,
@@ -2476,12 +2526,13 @@ class TrainerService:
                 record_model_execution(receipt, self._config.model, getattr(engine, "model_config", None))
                 output.state["trainer_performance"] = validate_trainer_performance(self._config, receipt)
             bind_engine_evidence(output, engine)
-            if self._config.model.name == "kimi_k2_7/Kimi-VL-A3B" and isinstance(
-                self._config.train.optimizer, DistMuonConfig
-            ):
-                from titaninfra.rl.services.kimi_execution import optimizer_receipt
+            if isinstance(self._config.train.optimizer, DistMuonConfig):
+                from titaninfra.config._dist_muon import resolve_dist_muon
 
-                output.state["kimi_optimizer"] = optimizer_receipt(engine.optim.optimizers)
+                if resolve_dist_muon(self._config.train, self._config.model).layout == "kimi_vl":
+                    from titaninfra.rl.services.kimi_execution import optimizer_receipt
+
+                    output.state["kimi_optimizer"] = optimizer_receipt(engine.optim.optimizers)
         if self._checkpoint_step is not None and (self._checkpoint_step or self._config.train.resume_from):
             engine.config.checkpointer.load_step = self._checkpoint_step
         if self._mtp is not None:
@@ -2506,11 +2557,15 @@ class TrainerService:
                 output.persist()
         if self._checkpoint_step is not None and self._checkpoint_step != engine.num_completed_steps:
             raise TrainerStateError("engine restored a different step from the selected RL checkpoint")
+        if self._mini_base_images:
+            from titaninfra.rl.weights.inkling_base import verify_trainer_origin
+
+            verify_trainer_origin(engine, self._hf_ckpt_path, loaded=loaded)
         if self._mtp is not None and self._config.mtp.warm_start_path is not None:
             self._mtp.maybe_warm_start(
                 engine, loaded=loaded, hf_path=self._hf_ckpt_path, checkpoint_step=self._checkpoint_step,
                 restored_state=self._resume_state.loaded, resume_from=self._config.train.resume_from,
-                monitoring_output=output,
+                monitoring_output=output, base_image=self._config.generator.image_inputs,
             )
             if self._draft_binding is not None and engine.num_completed_steps == 0:
                 warm = self._mtp.sft_warm_start_receipt
@@ -2536,9 +2591,11 @@ class TrainerService:
             from titaninfra.rl.weights.inkling_readback import write_fresh_readback
 
             write_fresh_readback(engine, output, self._hf_ckpt_path, self._vocab_override, loaded=loaded)
-        if freeze_patterns:
+        if ownership is not None:
+            ownership.verify(engine.model_parts, engine.optim.optimizers, clipping=engine.optim.parameters)
+        elif freeze_patterns:
             _assert_freeze_params_applied(engine, freeze_patterns)
-        if self._config.model.name == "qwen3/0.6B":
+        if numerics.weight_export == "qwen3_chat":
             from titaninfra.rl.backends.qwen3_weights import qwen3_export_scope
 
             if loaded is not True:
@@ -2551,11 +2608,25 @@ class TrainerService:
             # A tied, text-only model needs a complete parameter and HF inventory
             # before training. Keep only names and scope so publication reads live weights.
             self._text_export = qwen3_export_scope(self._config.model, engine.model_parts, self._hf_ckpt_path)
+        elif getattr(self._config.model, "family", None) in ("deepseek_v3", "deepseek_v4", "qwen3_5"):
+            if loaded is not True:
+                raise TrainerStateError("Text GRPO requires a loaded policy checkpoint")
+            if self._config.model.family == "qwen3_5" or any(
+                name.startswith(_TRAIN_SIDE_VISION_PREFIXES)
+                for part in engine.model_parts for name, _ in part.named_parameters()
+            ):
+                _assert_frozen_vision_parameters(engine)
         else:
             _assert_frozen_vision_parameters(engine)
         if vision_options is not None:
             _assert_rl_vision_freeze(engine, vision_options, freeze_patterns)
         self._logprob_observer = self._maybe_wrap_logprob_ulp(engine)
+        if mtp is not None and not mtp.detached:
+            from titaninfra.config.mtp import validate_prediction_updates
+            from titaninfra.rl.algorithms.mtp import bind_grpo_mtp
+
+            validate_prediction_updates(self._config.train, engine.model_parts[0], rl=True)
+            bind_grpo_mtp(engine, mtp_scale=mtp.mtp_scale, collect_metrics=self._plan.metrics.enabled)
         # QK-Clip parity with pretrain's setup_training_hooks (needs the
         # optimizer and model_parts, so it lands after engine.initialize).
         optimizer = self._config.train.optimizer
@@ -2793,7 +2864,12 @@ class TrainerService:
                 f"train accepts at most num_prompts_per_step={num_prompts} groups, "
                 f"got {len(groups)}; a surplus would be silently dropped"
             )
+        engine = _require_engine(self._engine)
         batcher = self._batcher_for_group_count(len(groups))
+        columns = None
+        record_lance = getattr(self._plan.rl, "rollout_lance", False) and hasattr(batcher, "record_lance")
+        if record_lance:
+            batcher.record_lance = True
         batch = None
         metrics: dict[str, Any] = {}
         nonfinite: list[str] = []
@@ -2807,6 +2883,18 @@ class TrainerService:
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in column_groups
             ]
+            if record_lance and self._config.algorithm.name == "grpo" and self._config.algorithm.tis is None:
+                try:
+                    from titaninfra.rl.diagnostics.lance_records import capture_column
+
+                    indices = {g.group_id: self._group_indices[g.group_id] for g in groups}
+                    columns = (capture_column(
+                        dp_rank, self._batcher_kwargs["dp_degree"], indices, microbatch_groups,
+                        batch.global_loss_token_counts,
+                    ),)
+                except Exception as exc:
+                    # Delivery will reject the missing column independently of training.
+                    logger.warning("Lance column unavailable (%s)", type(exc).__name__)
             # Actor-critic (gae) arm: the no-grad value pre-pass runs over the
             # EXACT microbatch objects the training forward consumes, then the
             # per-sample GAE write-back overwrites the packed
@@ -2830,7 +2918,7 @@ class TrainerService:
                 from titaninfra.rl.services.old_policy import run_tis_correction_writeback
 
                 batch, correction = run_tis_correction_writeback(
-                    self._engine,
+                    engine,
                     microbatch_groups,
                     batch,
                     self._config.algorithm.tis,
@@ -2851,7 +2939,7 @@ class TrainerService:
                 raise TrainerStateError("zero supervised tokens: refusing optimizer step; check rollout.message_mask")
             compute_start = time.monotonic()
             capture = (
-                self._mtp.capture(self._engine.model_parts[0], groups, expected_version)
+                self._mtp.capture(engine.model_parts[0], groups, expected_version)
                 if self._mtp is not None else contextlib.nullcontext()
             )
             microbatch_count = sum(map(len, microbatch_groups))
@@ -2859,14 +2947,14 @@ class TrainerService:
                 capture as draft_taps,
                 phase("trainer.forward_backward", policy_version=expected_version, microbatch_count=microbatch_count),
                 _tail_cache_guard(
-                    self._engine,
+                    engine,
                     self._config.resources.trainer_tail_cache_release_free_fraction,
                     expected_version,
                     microbatch_count,
                     metrics,
                 ),
             ):
-                fb_result = self._engine.forward_backward(
+                fb_result = engine.forward_backward(
                     microbatch_groups=microbatch_groups,
                     global_loss_token_counts=batch.global_loss_token_counts,
                     global_routing_token_counts=batch.global_routing_token_counts,
@@ -2914,6 +3002,8 @@ class TrainerService:
                 nonfinite.extend(nonfinite_keys)
                 if per_microbatch_keys:
                     metrics[PER_MICROBATCH_KEYS_METRIC] = per_microbatch_keys
+                if getattr(engine, "builtin_mtp_metrics", None):
+                    metrics.update(engine.builtin_mtp_metrics)
             self._extract_batch_metrics(batch, metrics, nonfinite)
             age_tokens = policy_age_loss_tokens(
                 loss_by_version,
@@ -2942,15 +3032,14 @@ class TrainerService:
                 draft_start = time.monotonic()
                 with phase("trainer.mtp", policy_version=expected_version):
                     metrics.update(self._mtp.update(
-                        self._engine.model_parts[0], microbatch_groups, draft_taps, expected_version
+                        engine.model_parts[0], microbatch_groups, draft_taps, expected_version
                     ))
                 metrics["compute/mtp_s"] = time.monotonic() - draft_start
-            ns_runtime = self._optim_step(expected_version, metrics, nonfinite)
+            ns_runtime = self._optim_step(engine, expected_version, metrics, nonfinite)
             metrics[NONFINITE_KEYS_METRIC] = sorted(set(nonfinite))
         finally:
             if batch is not None:
                 await batcher.maybe_release_oldest_batch()
-        self._version = self._engine.num_completed_steps
         self._extract_post_optimizer_metrics(ns_runtime, metrics)
         if self._logprob_observer is not None and self._plan.enabled:
             output = getattr(self, "monitoring_output", None)
@@ -2966,7 +3055,7 @@ class TrainerService:
             # so a step-{N} record always belongs to a real optimizer update.
             self._persist_gae_evidence(self._version, gae_evidence)
         self._release_post_optimizer_cache(expected_version, metrics)
-        return TrainStepResult(policy_version=self._version, metrics=metrics)
+        return TrainStepResult(policy_version=self._version, metrics=metrics, lance_columns=columns)
 
     async def train_stream_with_metrics(
         self,
@@ -3008,10 +3097,10 @@ class TrainerService:
             raise TrainerStateError("stream training requires an open update with no active dispatch")
         return update
 
-    def _agree_stream_dispatch(
-        self, receipt: tuple[Any, ...], error: Exception | None = None,
+    def _agree_trainer_receipt(
+        self, receipt: tuple[Any, ...], error: Exception | None = None, *, stage: str = "stream",
     ) -> None:
-        """Fail all ranks before backward or optimizer if a receipt disagrees."""
+        """Fail all trainer ranks together before the next collective or weight transfer."""
         import torch.distributed as dist
 
         error_text = None if error is None else f"{type(error).__name__}: {error}"
@@ -3020,9 +3109,9 @@ class TrainerService:
             dist.all_gather_object(received, (receipt, error_text))
             failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(received) if item[1]]
             if failures:
-                raise TrainerStateError(f"stream receipt failed: {'; '.join(failures)}") from error
+                raise TrainerStateError(f"{stage} receipt failed: {'; '.join(failures)}") from error
             if any(item[0] != receipt for item in received):
-                raise TrainerStateError("trainer ranks disagree on the stream receipt")
+                raise TrainerStateError(f"trainer ranks disagree on the {stage} receipt")
         if error is not None:
             raise error
 
@@ -3044,11 +3133,11 @@ class TrainerService:
         denominator = self._config.train.seq_len
         error = None
         try:
-            self._engine.begin_update(denominator)
+            _require_engine(self._engine).begin_update(denominator)
         except Exception as exc:
             error = exc
         try:
-            self._agree_stream_dispatch(("begin", expected_version, denominator), error)
+            self._agree_trainer_receipt(("begin", expected_version, denominator), error)
         except BaseException:
             self._discard_stream()
             raise
@@ -3136,6 +3225,7 @@ class TrainerService:
         packed: PackedRankBatch | None = None,
     ) -> dict[str, Any]:
         update = self._active_stream(expected_version)
+        engine = _require_engine(self._engine)
         update.busy = True
         batcher = batch = None
         try:
@@ -3198,7 +3288,7 @@ class TrainerService:
                 metrics.get(LOSS_TOKENS_BY_POLICY_AGE),
                 packed_manifest,
             )
-            self._agree_stream_dispatch(receipt, error)
+            self._agree_trainer_receipt(receipt, error)
             started = time.monotonic()
             microbatch_count = sum(map(len, microbatch_groups))
             try:
@@ -3209,14 +3299,14 @@ class TrainerService:
                         microbatch_count=microbatch_count,
                     ),
                     _tail_cache_guard(
-                        self._engine,
+                        engine,
                         self._config.resources.trainer_tail_cache_release_free_fraction,
                         expected_version,
                         microbatch_count,
                         metrics,
                     ),
                 ):
-                    result = self._engine.accumulate(
+                    result = engine.accumulate(
                         microbatch_groups=microbatch_groups,
                         global_routing_token_counts=batch.global_routing_token_counts,
                     )
@@ -3243,7 +3333,7 @@ class TrainerService:
                 except Exception as exc:
                     if error is None:
                         error = exc
-            self._agree_stream_dispatch(("backward", *receipt), error)
+            self._agree_trainer_receipt(("backward", *receipt), error)
             metrics["stream/group_ids"] = group_ids
             metrics["stream/behavior_versions"] = behavior_versions
             update.group_ids.extend(group_ids)
@@ -3272,13 +3362,14 @@ class TrainerService:
     async def finalize_stream(self, expected_version: int) -> TrainStepResult:
         """Check every rank, normalize gradients and commit the open update."""
         update = self._active_stream(expected_version)
+        engine = _require_engine(self._engine)
         error = None
         nonfinite = list(update.nonfinite_keys)
         try:
             if not update.group_ids or update.loss_token_count <= 0:
                 raise TrainerStateError("cannot commit an empty stream update")
             metrics = update.merge_metrics()
-            replay_drain = getattr(self._engine, "drain_expert_replay_metrics", None)
+            replay_drain = getattr(engine, "drain_expert_replay_metrics", None)
             if callable(replay_drain):
                 replay = replay_drain()
                 if not replay:
@@ -3290,26 +3381,26 @@ class TrainerService:
                 metrics[key] = coerce_scalar(value)
                 if metrics[key] is None:
                     nonfinite.append(key)
-            self._engine.finalize_gradients(update.loss_token_count)
+            engine.finalize_gradients(update.loss_token_count)
         except Exception as exc:
             error = exc
         try:
-            self._agree_stream_dispatch(
+            self._agree_trainer_receipt(
                 ("finalize", expected_version, tuple(update.group_ids), update.loss_token_count), error,
             )
         except BaseException:
             self._discard_stream()
             raise
         try:
-            ns_runtime = self._optim_step(expected_version, metrics, nonfinite)
+            ns_runtime = self._optim_step(engine, expected_version, metrics, nonfinite)
         except BaseException:
             if self._version != expected_version:
-                self._engine.finish_update()
+                engine.finish_update()
                 self._stream_update = None
             else:
                 self._stream_failed = True
             raise
-        self._engine.finish_update()
+        engine.finish_update()
         self._stream_update = None
         self._extract_post_optimizer_metrics(ns_runtime, metrics)
         self._release_post_optimizer_cache(expected_version, metrics)
@@ -3318,7 +3409,7 @@ class TrainerService:
 
     def _discard_stream(self) -> None:
         try:
-            self._engine.abort_update()
+            _require_engine(self._engine).abort_update()
         except BaseException:
             self._stream_failed = True
             raise
@@ -3515,7 +3606,7 @@ class TrainerService:
         return dp_rank, column_groups
 
     def _optim_step(
-        self, expected_version: int, metrics: dict[str, Any], nonfinite: list[str],
+        self, engine: TrainingEngine, expected_version: int, metrics: dict[str, Any], nonfinite: list[str],
     ) -> Any:
         """Run the single optimizer update for either training path."""
         optimizer_start = time.monotonic()
@@ -3530,26 +3621,27 @@ class TrainerService:
             probe.observe() if probe is not None else contextlib.nullcontext(),
             runtime_scope as ns_runtime,
         ):
-            grad_norm_raw = self._engine.optim_step()
+            grad_norm_raw = engine.optim_step()
         metrics["compute/optimizer_s"] = time.monotonic() - optimizer_start
         compute_seconds = (
             metrics["compute/forward_backward_s"] + metrics["compute/optimizer_s"] + metrics.get("compute/mtp_s", 0)
         )
         if compute_seconds and metrics.get("batch/num_routing_tokens"):
             metrics["compute/tokens_per_second"] = metrics["batch/num_routing_tokens"] / compute_seconds
-        if self._engine.num_completed_steps != expected_version + 1:
+        completed = engine.num_completed_steps
+        if completed != expected_version + 1:
             raise TrainerStateError(
-                f"engine completed {self._engine.num_completed_steps} steps, expected "
+                f"engine completed {completed} steps, expected "
                 f"{expected_version + 1}; the optimizer-step contract is violated"
             )
-        self._version = self._engine.num_completed_steps
         if self._mtp is not None:
-            metrics["mtp/version"] = self._mtp.commit(self._version)
+            metrics["mtp/version"] = self._mtp.commit(completed)
+        self._version = completed
         try:
             grad_norm = coerce_scalar(grad_norm_raw)
         except TypeError as exc:
             raise TrainerStateError(
-                f"optimizer step committed policy_version {self._engine.num_completed_steps} but the "
+                f"optimizer step committed policy_version {engine.num_completed_steps} but the "
                 f"grad norm could not be converted to a JSON-safe scalar: {exc}"
             ) from exc
         metrics["grad_norm"] = grad_norm
@@ -3994,8 +4086,8 @@ class TrainerService:
         """Mirror every commit and return whether this version has a durable barrier.
 
         All ranks save full training state on due updates. Rank zero writes
-        the sidecar after DCP succeeds. Empty steps refresh only existing
-        checkpoints, so an unsaved version remains entirely in memory.
+        the sidecar after DCP succeeds. A forced final empty draw also
+        persists the last published policy if its DCP is still outstanding.
         """
         self._ensure_initialized()
         self._require_no_open_stream()
@@ -4092,12 +4184,13 @@ class TrainerService:
             raise ValueError(
                 f"committed-barrier state must be JSON-serializable: {exc}"
             ) from exc
+        engine = _require_engine(self._engine)
         policy_version = payload["policy_version"]
-        if policy_version != self._version or policy_version != self._engine.num_completed_steps:
+        if policy_version != self._version or policy_version != engine.num_completed_steps:
             raise TrainerStateError(
                 f"committed-barrier policy_version={policy_version} does not match the "
                 f"committed version {self._version} (engine steps "
-                f"{self._engine.num_completed_steps})"
+                f"{engine.num_completed_steps})"
             )
         bound = self._task_pair_digest is not None or self._mtp is not None
         verify_files = bound or any(key in payload for key in DIST_MUON_KEYS)
@@ -4124,10 +4217,18 @@ class TrainerService:
             raise TrainerStateError("online draft receipt requires online serving")
         step_dir = _checkpoint_root(self._config) / f"step-{policy_version}"
         sidecar = step_dir / _SIDECAR_NAME
+        # The last finite draw may carry no update. Preserve its cursor together
+        # with the previous publication, without inventing another optimizer step.
+        flush_previous = (
+            force and not optimizer_updated and policy_version > 0 and not sidecar.is_file()
+        )
+        if flush_previous and step_dir.exists():
+            raise TrainerStateError("cannot finalize an incomplete checkpoint on an empty draw")
+        write_dcp = optimizer_updated or flush_previous
         if not save_weights:
             durable = False
-        elif optimizer_updated:
-            manager = getattr(self._engine, "checkpointer", None)
+        elif write_dcp:
+            manager = getattr(engine, "checkpointer", None)
             due = policy_version % self._config.train.ckpt_interval == 0 or (
                 policy_version == 1 and getattr(manager, "enable_first_step_checkpoint", False)
             )
@@ -4142,7 +4243,7 @@ class TrainerService:
             if reference is None:
                 raise TrainerStateError("synchronous checkpoint requires a previous committed state")
             _check_plain_sync_cursor(self._config, payload, reference, physical_step=policy_version)
-            if durable and not optimizer_updated:
+            if durable and not write_dcp:
                 physical = self._plain_sync_durable_state
                 if physical is None:
                     raise TrainerStateError("synchronous checkpoint refresh lacks a committed physical mirror")
@@ -4168,7 +4269,7 @@ class TrainerService:
             if renderer_effort is not None:
                 on_disk_bound = _check_renderer_effort_on_disk(self._config, sidecar)
                 if (
-                    not optimizer_updated
+                    not write_dcp
                     and previous_state is not None
                     and previous_state.get("policy_version") == policy_version
                     and on_disk_bound != (_RENDERER_EFFORT_KEY in previous_state)
@@ -4179,7 +4280,7 @@ class TrainerService:
         keep_effort = on_disk_bound if durable else (
             previous_state is not None and _RENDERER_EFFORT_KEY in previous_state
         )
-        if renderer_effort is not None and (optimizer_updated or keep_effort):
+        if renderer_effort is not None and (write_dcp or keep_effort):
             payload[_RENDERER_EFFORT_KEY] = renderer_effort
         else:
             payload.pop(_RENDERER_EFFORT_KEY, None)
@@ -4245,7 +4346,7 @@ class TrainerService:
                 pass
 
         try:
-            if optimizer_updated:
+            if write_dcp:
                 # TorchTitan checks its interval again. Its last-step path can
                 # export weights only, so force a regular synchronous DCP save.
                 interval = getattr(manager, "interval", None)
@@ -4266,7 +4367,7 @@ class TrainerService:
                             if stream is not None:
                                 stack.enter_context(torch.cuda.device(stream.device))
                                 stack.enter_context(torch.cuda.stream(stream))
-                            return self._engine.save_checkpoint(last_step=False)
+                            return engine.save_checkpoint(last_step=False)
 
                     emit_checkpoint_stage("dcp_save_started", flush=True)
                     with measure("dcp_save"):
@@ -4286,14 +4387,14 @@ class TrainerService:
                     from titaninfra.recipes.action.assets import copy_override, read_override
 
                     with measure("vocabulary_assets"):
-                        if optimizer_updated:
+                        if write_dcp:
                             copy_override(self._hf_ckpt_path, step_dir, self._vocab_override)
                         elif read_override(step_dir) != self._vocab_override:
                             raise TrainerStateError("checkpoint vocabulary changed on an empty step")
                 if verify_files:
                     from titaninfra.rl.checkpoint_integrity import CHECKPOINT_INTEGRITY_KEY, build_checkpoint_integrity
 
-                    if optimizer_updated:
+                    if write_dcp:
                         import torch.distributed as dist
 
                         writers = dist.get_world_size() if dist.is_initialized() else 1
@@ -4376,7 +4477,7 @@ class TrainerService:
                 except BaseException:
                     # A telemetry failure cannot change the checkpoint result or conceal the primary exception.
                     pass
-        if optimizer_updated and check_cursor:
+        if write_dcp and check_cursor:
             self._plain_sync_durable_state = _sync_cursor_snapshot(payload)
         return True
 
@@ -4540,7 +4641,7 @@ class TrainerService:
         self._ensure_initialized()
         self._require_no_open_stream()
         if self._config.resources.is_colocated:
-            for part in self._engine.model_parts:
+            for part in _require_engine(self._engine).model_parts:
                 part.zero_grad(set_to_none=True)
         stats = await asyncio.to_thread(_release_unused_cuda_memory)
         logger.info(
@@ -4556,6 +4657,34 @@ class TrainerService:
 
     # -- weight publish ------------------------------------------------------
 
+    def _check_publish_state(self, version: int) -> None:
+        """Check the joint commit even when the generator receives only target weights."""
+        draft = self._mtp
+        receipt = None
+        error = None
+        try:
+            if version != self._version:
+                raise StaleVersionError(
+                    f"publish version={version} but the committed policy version is "
+                    f"{self._version}; refusing to publish weights that were never trained"
+                )
+            if self._publish_incomplete:
+                raise TrainerStateError("Incomplete native weight publish; restore a verified barrier before retry")
+            if draft is None:
+                return
+            if self._engine is None or self._engine.num_completed_steps != version:
+                raise TrainerStateError(f"engine step does not match draft publication version {version}")
+            receipt = draft.receipt(version)
+            if self._draft_binding is not None and receipt["recipe_sha256"] != self._draft_binding.recipe_sha256:
+                raise TrainerStateError("online draft recipe differs from the controller")
+        except Exception as exc:
+            if draft is None:
+                raise
+            error = exc
+        # A failed commit may have advanced only some ranks. Include local
+        # errors so peers cannot start sending or hang waiting for this rank.
+        self._agree_trainer_receipt((version, receipt), error, stage="draft publication")
+
     async def publish_weights(self, version: int) -> WeightPublishReceipt:
         """Gather once for one or more native dense vLLM NCCL channels.
 
@@ -4566,15 +4695,14 @@ class TrainerService:
 
         self._ensure_initialized()
         self._require_no_open_stream()
-        if version != self._version:
-            raise StaleVersionError(
-                f"publish version={version} but the committed policy version is "
-                f"{self._version}; refusing to publish weights that were never trained"
-            )
+        self._check_publish_state(version)
         from contextlib import nullcontext
 
+        from titaninfra.config._rl_numerics import resolve_renderer_family
         from titaninfra.rl.weights.channel_plan import channel_agreement, preflight_channels, read_channel_workers
 
+        # Engine-only restore probes can read legacy recipes. Publication needs a real renderer.
+        resolve_renderer_family(self._config)
         native = self._transfer_factory is _default_transfer_factory and self._config.weights.backend == "nccl"
         channel_workers = ()
 
@@ -4586,8 +4714,6 @@ class TrainerService:
                 previous=previous,
             )
 
-        if self._publish_incomplete:
-            raise TrainerStateError("Incomplete native weight publish; restore a verified barrier before retry")
         # Clear only after a complete receipt. A failed attempt may have changed
         # a subset of workers, even when the last finish RPC did not return.
         if self._muon_expert_probe is not None:
@@ -4821,7 +4947,7 @@ class TrainerService:
         )
 
         source_cls, export_scope_cls = _hf_source_classes()
-        engine = self._engine
+        engine = _require_engine(self._engine)
         state_dict = {
             name: tensor
             for model_part in engine.model_parts
@@ -4831,6 +4957,15 @@ class TrainerService:
         adapter = engine.state_dict_adapter
         if self._text_export is not None:
             scope, expected = self._text_export
+        elif self._config.model.family in ("deepseek_v3", "deepseek_v4", "qwen3_5"):
+            from titaninfra.rl.weights.policy import policy_export
+
+            mtp = getattr(self._config, "mtp", None)
+            state_dict, adapter, scope, expected = policy_export(
+                self._config.model.family, state_dict, adapter,
+                _expected_hf_keys(self._hf_ckpt_path), self._hf_ckpt_path,
+                expected_enabled=mtp is not None and not mtp.detached,
+            )
         else:
             trainable, frozen = _export_prefixes(self._config.model.family)
             expected = _expected_hf_keys(self._hf_ckpt_path)

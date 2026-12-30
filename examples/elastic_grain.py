@@ -34,7 +34,7 @@ def prepare(data: Path) -> None:
 
 
 def train(data: Path, tokenizer: Path, output: Path) -> None:
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, StreamConfig, TrainConfig
 
     model = ModelConfig(
@@ -55,7 +55,6 @@ def train(data: Path, tokenizer: Path, output: Path) -> None:
         repeat=2.0,
     )
     config = TrainConfig(
-        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=str(tokenizer.resolve()),
         dump_folder=str(output.resolve()),
@@ -63,7 +62,6 @@ def train(data: Path, tokenizer: Path, output: Path) -> None:
         local_batch_size=1,
         global_batch_size=3,
         shuffle=False,
-        num_workers=0,
         seed=9176,
         optimizer=AdamWConfig(
             state_dtype="fp32",
@@ -81,7 +79,7 @@ def train(data: Path, tokenizer: Path, output: Path) -> None:
         log_interval=2,
         ckpt_interval=4,
     )
-    result = Trainer(model, config, [stream])
+    result = OfflineTrainer(model, config, [stream]).run()
     print(result)
 
 

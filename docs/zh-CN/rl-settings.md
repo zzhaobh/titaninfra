@@ -2,7 +2,7 @@
 
 [English](../en/rl-settings.md) · [RL 流程](rl.md) · [训练配置](config.md) · [GRPO 配方](../../README.zh-CN.md#grpo) · [PPO 配方](../../README.zh-CN.md#ppo)
 
-先读 [Kimi-VL 16B MoE 控制器](../assets/kimi_vl/train_grpo.py)。用一个 Python 进程启动。GRPO 示例用两张训练卡和一张 vLLM 卡，PPO 示例各用两张。下表中的配置类从 `titaninfra.config` 导入，控制器从 `titaninfra.rl` 导入。`!` 表示构造时必填。默认值针对单独构造的对象，组装配方时还会推导参数并检查冲突。
+先读 [Kimi-VL 16B MoE 控制器](../assets/kimi_vl/train_grpo.py)。用一个 Python 进程启动。GRPO 示例用两张训练卡和一张 vLLM 卡，PPO 示例各用两张。下表中的配置类从 `titaninfra.config` 导入，控制器 `RLTrainer` 从 `titaninfra` 导入。`!` 表示构造时必填。默认值针对单独构造的对象，组装配方时还会推导参数并检查冲突。
 
 [1. 配方](#1-配方) · [2. 任务](#2-任务) · [3. 目标函数](#3-目标函数) · [4. 采样](#4-采样) · [5. 资源](#5-资源) · [6. 调度](#6-调度) · [7. 核验](#7-核验) · [8. 恢复](#8-恢复)
 
@@ -39,7 +39,6 @@
 # Inspect the validated recipe before creating workers.
 assert "data_loading" not in config.model_dump(mode="json")["train"]
 assert config.train.receives_rollouts and not config.train.uses_grain
-assert config.train.num_workers == 0
 draw = config.algorithm.num_prompts_per_step * config.algorithm.group_size
 assert draw == config.train.global_batch_size  # Count replies before filtering.
 window = config.rollout.max_prompt_tokens + config.rollout.max_response_tokens
@@ -53,33 +52,33 @@ print(config.algorithm.expert_replay.enabled)  # Inspect the resolved MoE defaul
 
 | 参数与默认值 | 如何选择 |
 |---|---|
-| `model!` · `train!` | 见[配置指南](config.md)中的 `ModelConfig` 和 `TrainConfig`。保持 TP=1。省略 `train.data_loading`，显式填写任一值都会引发 `ValidationError`。训练器直接接收 rollout 批次，普通加载进程数为 0。 |
+| `model!` · `train!` | 见[配置指南](config.md)中的 `ModelConfig` 和 `TrainConfig`。保持 TP=1。省略 `train.data_loading`，显式填写该字段都会引发 `ValidationError`。训练器直接接收 rollout 批次，不启动 Grain 加载进程。 |
 | `environment!` · `rubric!` · `renderer=RendererConfig()` · `task_pair=None` | 分别负责读题、评分和渲染。使用可信任务模块提供的 `ToolTaskPair`，配对校验数据集、工厂、评分函数、工具和数据种子。 |
 | `algorithm!` · `rollout!` · `generator!` | 选择更新规则和每条回复的预算。使用 [`RLGeneratorConfig`](#rlgeneratorconfig) 指定 vLLM 的采样和上下文，保持与训练端重算分布一致。 |
 | `resources!` · `schedule!` · `weights!` | 选择[同卡或分卡](#5-资源)、[调度](#6-调度)与权重发布方式。同步训练也须填写这三项。 |
 | `stability!` · `rollout_test=None` · `evaluation=None` | 分别配置一致性阈值、启动预检和留出集评测。 |
 | `max_num_documents=None` · `packed_trim_alignment=None` · `balance_packed_rows=False` | 分别限制每行文档数、裁剪公共右填充和均衡行分布。行均衡要求使用覆盖全部训练卡的两个显式 HSDP 副本，PP=CP=1，采用 GRPO 并关闭 TIS。见[裁剪条件](#mini-grpo)。 |
 | `flex_attention_autotune=False` | 默认保留 FlexAttention 编译，跳过不同打包宽度的内核搜索。长跑中若常用宽度反复出现，可实测后设为 `True`。开启要求 `model.attn_backend="flex"` 且 `deterministic_training=False`。此项独立于 `model.compile` 和 vLLM。使用 `varlen` 时请省略此项和 `packed_trim_alignment`。 |
-| `deterministic_training=False` · `deterministic_flex_dynamic=False` · `inkling2_pre_w2=False` · `mtp=None` | Kimi 保持这组 Mini 专用项关闭。启用前请核对 [Mini GRPO 组合条件](#mini-grpo)。 |
+| `deterministic_training=False` · `deterministic_flex_dynamic=False` · `inkling2_pre_w2=False` · `speculative=None` | Kimi 保持这组 Mini 专用项关闭。启用前请核对 [Mini GRPO 组合条件](#mini-grpo)。 |
 
 把普通训练配方改为 RL 时，请省略 `model.moe_aux_loss_coeff` 和 `train.moe_bias_schedule`。
 RL 即使显式设置辅助损失权重为零也会报错。模型家族限制见 [MoE 模型选项](config.md#moe-模型选项)，
 续训前请核对[完整 DCP 恢复条件](training-settings.md#完整-dcp-恢复条件)。
 
+全量训练时省略 [`model.lora`](config.md#lora)。在 RL 中使用 `LoRAConfig` 前，
+请确认所选路径能发布适配后的实际权重、用新策略生成回复并恢复适配器状态。
+
 用 `RLConfig.evaluation` 配置 RL 评估。从普通训练迁移时，请省略 `train.val_streams`、
 `train.eval_freq`、`train.eval_steps`、`train.shuffle` 和 `train.shuffle_seed`。
 在环境数据集里设置样本顺序，数据集支持种子时可指定种子。
 使用 `train.optimizer=MuonAdamWConfig(...)` 时，请省略 `algorithm.critic.lr_multiplier`。
-若需为价值头单独设置学习率，请用 AdamW。Kimi K3 使用 `train.optimizer=DistMuonConfig(...)`
-时要求 `model.tp=1`，并省略 `train.optimizer.dist_muon_compile_ns`。
-[Mini 纯文本 GRPO](#mini-distmuon) 需要显式指定 `train.optimizer.dist_muon_compile_ns`。
+若需为价值头单独设置学习率，请用 AdamW。`DistMuonConfig` 支持 [Kimi-VL](config.md#kimi-vl-distmuon) 和 [Mini](#mini-distmuon) 训练布局上的 GRPO。K3 DistMuon 不能接收 RL 批次。RL 应省略 `train.data_loading`。
 
 ### Mini GRPO
 
 [Mini 脚本](../../recipes/inkling2_mini/grpo.py) 默认设置
 `model.ep_backend="standard"`。使用 [DistMuon](#mini-distmuon) 时须保留此设置。
-用默认优化器试用 DeepEP v2 时，只改 `ModelConfig` 中的
-`ep_backend="deepep"`。已有冻结的 `RLConfig` 可用
+要在 [MuonAdamW 文本配方](../../recipes/inkling2_mini/grpo_muon_adamw.py)上试用 DeepEP v2，可在 `ModelConfig` 中设置 `ep_backend="deepep"`。已有冻结的 `RLConfig` 可用
 [`config.model_copy(update=...)`](rl.md#mini-grpo) 更新。保留 `inkling2_loop`
 渲染器、同步 GRPO、TP=CP=PP=1 和 `weights.backend="nccl"`。
 后端选择控制训练端的专家通信，策略发布和 vLLM 采样有各自的配置。
@@ -91,7 +90,7 @@ RL 即使显式设置辅助损失权重为零也会报错。模型家族限制�
 | `RLConfig.deterministic_training=True` | Mini 同步 GRPO 要显式设置 `train.seed` 和 `model.compile=False`。保留 `train.deterministic_training=False`，该嵌套选项用于普通 Grain 训练。 |
 | `RLConfig.deterministic_flex_dynamic=False` | 默认由编译器推断动态形状。设为 `True` 后，投影后的 FlexAttention 从首次调用起按动态形状编译。要求启用确定性训练、`model.attn_backend="flex"` 且 `cp=pp=1`。恢复时保持该值不变。 |
 | `packed_trim_alignment=128` | 标准 EP 和 Mini DeepEP 都可裁剪公共右填充。使用块因果 FlexAttention、TP=CP=PP=1、`train.local_batch_size=1` 和同步、按 token 取均值的 GRPO。关闭 TIS、MTP 和 Muon QK-Clip。对齐量必须整除 `train.seq_len`，并且是 `algorithm.num_loss_chunks` 的倍数。裁剪保留训练和推理窗口预算。 |
-| `mtp=Inkling2MTPConfig(...)` | [独立草稿训练](#inkling2mtpconfig) 可以单独选择，保持 `packed_trim_alignment=None`。DeepEP 仍要求有序回放。 |
+| `speculative=DSparkConfig(raw_model_path=...)` | [独立草稿训练](#mtpconfig) 可以单独选择，保持 `packed_trim_alignment=None`。DeepEP 仍要求有序回放。 |
 | `inkling2_pre_w2=True` | 该独立配置依赖标准 all-to-all 的路由元数据交换分数。使用单组 8 卡、标准 EP8、单轮确定性训练、AdamW、BF16 计算和 FP32 参数、全量激活重计算及 FlexAttention。冻结专家偏置，保留路由器训练。关闭 R3、TIS 和 MTP，保存完整检查点状态。 |
 
 以上是配置约束。对比运行前还需要在训练节点上核对 DeepEP v2 安装和设备支持。
@@ -105,24 +104,19 @@ RL 即使显式设置辅助损失权重为零也会报错。模型家族限制�
 
 ### Mini DistMuon
 
-[Mini GRPO 配方](../../recipes/inkling2_mini/grpo.py) 默认使用 `MuonAdamW`。
-新建分布式 Muon 任务时，在以下布局上优先选择 **DistMuon**。
-[OpenMath 示例](../../examples/rl/inkling2_mini_grpo.py) 展示了如何启用完整矩阵更新。
-须显式指定正数 `muon_lr`。下例的数值仅用于演示缩放计算。
+[Mini 文本 GRPO 配方](../../recipes/inkling2_mini/grpo.py) 使用 `DistMuonConfig`，设置 `muon_lr=5e-6` 和 `lr=1e-6`。启动前可在仓库根目录检查实际配置。
 
 ```python
-from examples.rl.inkling2_mini_grpo import build_config
+from recipes.inkling2_mini.grpo import config
 
-config = build_config(saturated=True, dist_muon_compile_ns=False, muon_lr=5e-6)
 assert config.train.optimizer.name == "DistMuon"
+assert config.train.optimizer.dist_muon_ns_backend == "titaninfra"
 assert config.resources.trainer_gpus == 8
 ```
 
-仅使用纯文本 GRPO，省略 `train.data_loading`。设置 `model.ep_backend="standard"`
-和 `train.freeze_params=["vision_encoder"]`。参数保留在 GPU 上，关闭 LoRA 和图像输入。
-使用 [1 × 8 的 EP8 或 2 × 4 的 EP4](config.md#mini-distmuon)。
-示例默认使用 TitanInfra 的 Newton–Schulz 实现。如需即时执行的 BF16 参照组，
-另开一次训练，传入 `dist_muon_ns_backend="torchtitan"`。
+保持 `model.ep_backend="standard"` 和 `train.freeze_params=["vision_encoder"]`。参数保留在 GPU 上，关闭 LoRA。文本 GRPO 支持 [1 × 8 的 EP8 或 2 × 4 的 EP4](config.md#mini-distmuon)。实验性 [Base 图文配方](rl.md#mini-base-图文-grpo) 要求 EP8、有序 R3 和筛选后的训练题 ID。
+
+`dist_muon_compile_ns` 省略或设为 `False` 时即时执行。只有 Mini EP4 搭配 `"titaninfra"` 后端时才可设为 `True`。另开文本参照组时，可在 `DistMuonConfig` 中选择 `dist_muon_ns_backend="torchtitan"`，即时执行 BF16。
 
 对于形状为 `m × n` 的完整矩阵，将调度后的 Muon 参数组学习率乘以
 `0.2 × √max(m, n)`。当矩阵形状为 `1152 × 2304` 时，缩放系数为 `9.6`。
@@ -515,6 +509,27 @@ token 数，再决定是否值得增加生成开销。
 |---|---|
 | `family='kimi_vl'` · `reasoning_effort=None` · `system_instruction=None` · `image_budget=None` | `kimi_vl` 要配套使用对应分词器。系统指令会改变提示内容。推理强度限 Mini。`image_budget` 和 `image_prompt_limit()` 仅供受控渲染探针使用，RL 训练拒绝图像预算。 |
 
+### 内置预测头的单轮文本渲染
+
+在 `RendererConfig` 中指定与模型完全一致的家族。例如 DeepSeek V3 设置
+`renderer=RendererConfig(family="deepseek_v3")`。关闭 `RLConfig.speculative` 的对照组
+也用同一渲染器。省略 `generator.stop_token_ids` 时使用已核对的分词器停止规则，
+显式指定时须与下表的顺序和值一致。
+
+| 模型 | `renderer.family` | 停止 ID |
+|---|---|---|
+| DeepSeek V3 | `"deepseek_v3"` | `(1,)` |
+| DeepSeek V4 | `"deepseek_v4"` | `(1,)` |
+| Qwen3.5 稠密和 MoE | `"qwen3_5"` | `(248046, 248044)` |
+
+使用单轮 `FunctionEnvConfig`。每条样本可有一条系统消息，随后必须有一条用户消息，
+内容均为非空文本。系统消息写在样本中，省略其他渲染选项，不使用图片、工具、
+历史对话或消息掩码。
+
+Qwen3.5 纯文本 RL 不发布视觉权重。省略 `train.freeze_params` 时，会在规划和构建
+优化器之前将它设为 `["vision_encoder"]`。显式设置时必须完全一致，关闭 MTP 的
+对照组也适用。DeepSeek V3 和 V4 没有视觉编码器，请省略视觉冻结规则。
+
 ### Qwen3 对话 GRPO
 
 使用 **对话版** `Qwen/Qwen3-0.6B` 的原始分词器、模板、生成配置和单个 BF16
@@ -582,8 +597,9 @@ assert trial.rollout.max_prompt_tokens == config.rollout.max_prompt_tokens
 | `max_num_seqs=None` · `max_num_batched_tokens=None` | 预留 KV 缓存空间。调度 token 总数至少覆盖每个有效序列一个 token。提高并发时同时观察缓存压力和吞吐量。 |
 | `enforce_eager=True` · `async_scheduling=False` · `enable_prefix_caching=False` · `cache_salt=None` | 开启 R3 时省略前缀缓存开关会自动启用缓存，显式设置为 `False` 会冲突。共享 `cache_salt` 与 Mini R3 缓存隔离互斥。分别调整即时执行和 vLLM 调度。 |
 | `enable_flashinfer_autotune=None` | 省略时沿用 vLLM 的优化级别。设为 `False` 可在托管服务启动时跳过 FlashInfer 内核调优，设为 `True` 可在支持的硬件上启用。修改配方前，分别比较启动耗时、稳态生成吞吐和动作 token 的对数概率。 |
-| `image_inputs=False` · `structured_outputs=None` | 图像训练要求 Kimi 消息 GRPO、CP=1，关闭压缩和 R3。训练不接受受限解码。 |
-| `inkling2_dspark=None` · `inkling2_dspark_verify_cap=None` · `inkling2_joint_verification=False` · `inkling2_warm_target_pair_sha256=None` | Mini 专用草稿设置。`factory` 使用固定草稿，`online` 要求 MTP 和完整校验。联合校验和热启动目标配对限在线模式。 |
+| `image_inputs=False` · `structured_outputs=None` | 图文 GRPO 要求 CP=1 且关闭压缩。Kimi 关闭 R3，实验性 [Mini Base 配方](rl.md#mini-base-图文-grpo) 要求有序 R3 和 DistMuon。训练不接受受限解码。 |
+| [`speculative=None`](#选择推理时使用的草稿) | 默认只用目标模型。已支持的 Mini 生成服务可单独选择固定或在线草稿。 |
+| `inkling2_dspark=None` · `inkling2_dspark_verify_cap=None` · `inkling2_joint_verification=False` · `inkling2_warm_target_pair_sha256=None` | 旧写法。`factory` 对应 `source="static"`，`online` 对应 `source="online"`。不要和 `speculative` 同时填写。 |
 | `inkling2_single_decode_split=False` · `inkling2_r3_cache_isolation=False` | 单轮 Mini 自动推导出 R3 时，若省略隔离开关且 `cache_salt=None`，配方会开启缓存隔离。显式传入 `enabled=True` 时如需隔离，请同时显式启用隔离。隔离要求单轮 Mini 回放且关闭压缩。 |
 
 排查超时时查看 `control_timeout_seconds` 和 `abort_timeout_seconds`。控制请求依次取请求超时、权重超时，最后回退到 30 秒。生成未设时限时，中止最多等待 30 秒。
@@ -675,7 +691,7 @@ assert restored.resources.trainer_gpus == 2 and restored.resources.is_colocated
 | `rollout_workers=1` · `max_concurrent_rollouts=8` · `max_concurrent_rollout_groups=1` · `global_rollout_pool=False` | 两组并发、每组 4 条回复，需要 8 个独立请求槽位。若有两个生成副本，每个副本分得 4 个槽位。全局请求池要求一个 worker，每副本的 `max_num_seqs` 至少等于请求上限除以副本数后向上取整。 |
 | `trainer_cache_release_free_fraction=None` · `trainer_tail_cache_release_free_fraction=None` | 输入策略版本大于零时，在更新前或多个微批中的最后一个微批前检查可用显存，后者限同步 GRPO、PP=1。所有可用显存阈值必须严格介于 0 和 1 之间。释放缓存可能让对应 rank 同步等待。 |
 | `startup_timeout_seconds=600.0` · `shutdown_timeout_seconds=120.0` | 为加载模型和关闭进程预留时间。 |
-| `checkpoint_hash_workers=4` · `checkpoint_prefetch_depth=0` | 在绑定任务对、启用独立 MTP 或为 DistMuon 显式设置 `dist_muon_compile_ns` 时，可设置 1–16 个校验线程。预取深度为 0–4 的整数。深度为 0 时在每个分片内顺序读取。正值启用每个活动分片的 8 MiB 块预取。其他 RL 配方须保留这两项的默认值。 |
+| `checkpoint_hash_workers=4` · `checkpoint_prefetch_depth=0` | 在绑定任务对、启用 MTP 或使用 DistMuon 时，可设置 1–16 个校验线程。预取深度为 0–4 的整数。深度为 0 时在每个分片内顺序读取。正值启用每个活动分片的 8 MiB 块预取。其他 RL 配方须保留这两项的默认值。 |
 
 启动前查看 `resources.is_colocated`、`resources.allocated_gpu_count` 和
 `resources.gpu_memory_for_replica(index)`。副本下标从 0 开始。
@@ -757,6 +773,34 @@ RL 中采样和训练的重叠方式与模型流水线并行度 `model.pp` 独�
 | `PipelinedConfig(max_policy_age=0, overlap="dcp_save")` | 可以 | 可以 | 采样仅与上一次检查点写入重叠 |
 | `PipelinedConfig(max_policy_age=1, overlap="train")` | 拒绝 | 可以 | 训练时提前采样一批 |
 | `AsyncConfig()` | 拒绝 | 可以 | 有界 FIFO 采样，同步发布前等待进行中的请求结束 |
+
+### GRPO 调度与打包
+
+常规单轮 GRPO 先用配方的题数、每题回答数和上下文长度，选择
+`SyncConfig()`，保持 `max_candidate_groups=None`。在这种配置下，
+**每轮采样结束后，有训练信号就更新一次，最后一行没装满也能训练。**
+
+例如，每轮 4 题、每题 4 答，共 16 个采样槽位。假设前三题的回答在各自组内
+奖励都相同，第四题有一条截断，另外三条的奖励为 1、0、1。关闭长度惩罚时，
+先排除截断回答，再计算组内优势。这轮只用第四题的三条回答更新。
+`token_mean` 的分母是三条回答中实际参与损失计算的动作 token 总数。
+提示和图像占用输入容量，填充和空行不贡献损失。
+
+| 观察到的现象 | 优先检查 |
+|---|---|
+| 有效回答很少 | 按来源看抽题数、有效组数、截断率和奖励分布。单轮函数环境满足[补采条件](#grpoconfig)时，可对照一次有上限的补采，把额外生成时间计入成本。 |
+| 回答短，填充多 | 在支持的块因果 FlexAttention 配方中，`max_num_documents=None` 允许多条轨迹共用一行，`1` 限制为一条。固定同一批动作，分别测试合并打包和[裁剪右侧填充](#mini-grpo)。`packed_trim_alignment` 默认是 `None`，兼容时可试 `128`。裁剪会关闭固定训练图。 |
+| 少数慢题拖住训练 | 兼容的分卡文本配方可比较[异步分组](#asyncconfig)与[流式反传](#streamtrainingconfig)。前者限制慢组能被后续组超越的范围，后者允许就绪组提前累积梯度。检查策略版本差和丢弃量。 |
+
+当前 Geometry3K 图像消息配方不支持上述补采、异步分组或流式反传。
+优先保持题序、采样预算和每次更新的轨迹不变，分别比较打包布局和采样并发。
+在线吞吐用已提交的有效动作 token 总数除以包含生成、空轮、拒收和发布的
+实际耗时，同时比较每次有效更新的 GPU 秒数和同一验证集的正确率。
+
+启动前用 `plan.explain(rl=config)` 核对配置。`rl_batch.update_target`
+说明何时更新，`rl_execution.denominator` 说明损失如何归一化，
+`compilation.aligned_widths` 列出允许的执行宽度。实际宽度和有效 token 数
+要从运行记录读取。
 
 ### `SyncConfig`
 
@@ -911,11 +955,16 @@ RL 采样预检和在线评估时，任一轮以 `finish_reason="length"` 结束
 |---|---|
 | `block_metrics=False` · `metric_queue=None` | 在 RL 配方启用分块计数。配置 `MetricQueueConfig` 可将标量导出移出控制线程，本地日志仍同步写入。每个目标默认 `max_items=64`、`max_bytes=1048576`、`timeout_seconds=10.0`。 |
 | `record_rollouts=False` · `rollout_parquet=False` · `rollout_parquet_prompt_mode='full'` · `rollout_parquet_queue_size=8` | 原始 JSONL 与 Parquet 独立开关。`delta` 记录提示差量。限制等待写入的批次，并在关闭后核对交付。提示和回答按敏感数据处理。 |
-| `spec_decode_metrics=False` | 为每条记录的 DSpark 生成请求采集草稿接受计数。开启日志时，须设置 `generator.inkling2_dspark`，并启用 `record_rollouts` 或 `rollout_parquet`。 |
+| `rollout_lance=False` · `rollout_lance_queue_size=8` | 独立记录采样轮次、图像和实际训练掩码，不依赖 JSONL 或 Parquet。启用专家回放（R3）时拒绝开启。队列至少容纳一轮。队列满时记录缺口，训练继续。 |
+| `spec_decode_metrics=False` | 为每条记录的 DSpark 生成请求采集草稿接受计数。开启日志时，须设置 `generator.speculative` 启用 DSpark，并启用 `record_rollouts` 或 `rollout_parquet`。 |
 | `parity=RolloutParityConfig()` · `logprob_ulp=False` · `weight_ulp_sample_size=1024` · `record_gae_evidence=False` | 区分阻断更新的 token 一致性检查、对数概率诊断和服务权重抽样。GAE 证据只在 critic 路径逐 rank 写入价值目标。 |
 | `packed_extent_shadow=False` | GRPO 关闭 TIS、TP=CP=PP=1 后可估算填充开销。仅观察时不会缩短训练行。 |
 | `inkling2_forward_probe=False` · `inkling2_router_probe=False` · `inkling2_mix_probe=False` | 限确定性 Mini MTP 和 R3。按前向、路由、混合顺序启用。设备复制和同步会干扰计时。 |
 | `inkling2_mtp_loss_probe=False` · `inkling2_muon_runtime_probe=False` · `inkling2_muon_expert_probe=False` | Mini 验收探针。MTP 独立重算交叉熵。运行时探针要求 DP8/EP8 且 `muon_ns_inductor_deterministic=False`。专家探针依赖前向探针。 |
+
+Lance 将原始输入和图片保存在当次运行的 `rollout-lance/` 下，请限制访问权限。
+训练提交后仍可能写入失败。退出后检查 `manifest.json` 中 `rollout_lance` 的
+`complete`、`lost_steps` 和 `errors`，只回放交付完整的记录。
 
 任一原始轨迹导出开启时 `needs_rollout_groups` 为真。`logging.diagnostics.resources` 下 `enabled=False` 默认不采样。开启后先保留 `interval_seconds=5.0`、`queue_capacity=32`、`training_memory=False` 和 `vllm_scrape=False`。抓取服务指标时用 `scrape_timeout_seconds=0.5` 和 `scrape_max_bytes=262144` 设置上限。
 
@@ -933,34 +982,84 @@ RL 使用 `ResourceMonitorConfig` 观测资源，`RLConfig.resources` 单独分�
 
 | 参数与默认值 | 如何选择 |
 |---|---|
-| `mode='off'` · `max_ulp=1073741824.0` · `max_mean_abs_diff=0.05` | `native` 在优化器更新前检查最大 ULP 距离和平均绝对差。`bitwise` 拒绝任何不一致。先做同策略版本比较。 |
+| `mode='off'` · `max_ulp=1073741824.0` · `max_mean_abs_diff=0.05` | `native` 在优化器更新前检查最大 ULP 距离和平均绝对差。`bitwise` 拒绝任何不一致。先做同策略版本比较。 选用 `report` 时记录上述阈值的检查结果，仍拒绝错误掩码、计数和非有限值。 |
 | `abs_tolerance=0.1` · `max_exceed_fraction=0.1` | 原生模式还限制绝对差超过容差的 token 占比。将观测 token 数与打包后的损失分母核对。 |
 
-### `Inkling2MTPConfig`
+### `MTPConfig`
 
-Kimi 保留 `mtp=None`。独立 Mini 草稿训练可选标准 EP 或开启有序 R3 的 DeepEP。
-使用 BF16、`train.local_batch_size=1`、TP=CP=PP=1、同步单轮且按 token 取均值的 GRPO，
-设置 `train.async_checkpoint="disabled"`、`model.compile=False`，
-关闭内置 MTP、TIS、消息加权和裁剪。
+RL 的辅助训练只设置顶层 `RLConfig.speculative`。省略或设为 `None` 时关闭辅助训练。
+嵌套的 `TrainConfig.speculative` 和旧字段 `TrainConfig.mtp` 都留空。
+[生成端的草稿](#选择推理时使用的草稿)单独设置。旧配方仍可用 `RLConfig.mtp`，
+`MTPConfig(raw_model_path=...)` 仍指独立草稿。恢复时保留原写法。
+同一对象不能同时填写 `mtp` 和 `speculative`，即使其中一项为 `None`。
+
+试用[内置预测头](config.md#多-token-预测)时，设置 `speculative=MTPConfig()`，
+并显式设置 `algorithm.expert_replay=ExpertReplayConfig(enabled=False)`。
+辅助损失和策略损失一起反传，由主优化器更新。
+选择[与模型匹配的文本渲染器](#内置预测头的单轮文本渲染)。
+内置头的损失缩放系数默认 `mtp_scale=0.3`，须为有限正数。检查点摘要绑定该值、
+模型、渲染器、本地快照文件和函数配方。计算摘要时不会遍历输入流，恢复时请保持
+数据集和函数实现不变。
+生成服务和权重传输仍需单独验证。
+
+两条路径都要求同步单轮、按 token 取均值的 GRPO、TP=CP=PP=1 和
+`model.compile=False`。关闭 TIS、消息加权和打包裁剪。
+
+训练 Inkling-2-Mini 独立草稿时，设置 `speculative=DSparkConfig(raw_model_path="/models/mini")`。
+`raw_model_path` 必须是绝对路径，每个训练进程都要能读取原始 `config.json` 和 `mtp.safetensors`。
+草稿使用已分离梯度的目标模型特征，草稿损失只更新草稿。策略仍正常训练，
+RL 保留 `draft_only=False`。只有离线 Grain 训练可用 `draft_only=True` 冻结整个目标模型。
+使用 BF16、`train.local_batch_size=1`、`train.async_checkpoint="disabled"`，
+可选标准 EP 或开启有序 R3 的 DeepEP。下表适用于 Mini。
+
+独立草稿沿用主模型的优化器类型。使用 DistMuon 时，草稿各副本只同步一次梯度，
+然后在本地更新完整矩阵，辅助参数由 AdamW 更新。两组都以 `speculative.lr` 为基础，
+再应用原生缩放。全局无监督时草稿步数保持不变。续训保留原优化器，
+包括历史 AdamW 草稿。切换优化器时从已验证的解码器权重热启动，重新创建状态。
+详见[训练设置](config.md#多-token-预测)。
+
+Mini Base 图像 GRPO 的训练端可以使用独立草稿，生成端只用目标模型。
+保留 `generator.speculative=None` 和 `packed_trim_alignment=None`。
+原始 Base 快照不含草稿，需单独指定核验过的草稿目录。
+策略端保留 Base 权重、图像输入和 EOS 199999。
+图像路径已通过 CPU 样例，真实训练与在线服务仍待验证。
 
 | 参数与默认值 | 如何选择 |
 |---|---|
-| `raw_model_path!` · `warm_start_path=None` · `warm_start_manifest_sha256=None` | 指定原始快照。热启动时同时设置路径和清单摘要并验证。 |
+| `raw_model_path` · `draft_only=False` · `warm_start_path=None` · `warm_start_manifest_sha256=None` | `DSparkConfig` 必须提供原始草稿目录。热启动时同时指定 `export/draft` 的绝对路径和可信的 64 位小写十六进制清单摘要。 |
 | `mtp_scale=0.3` · `lr=1e-05` · `beta1=0.9` · `beta2=0.999` · `eps=1e-08` · `weight_decay=0.0` · `max_grad_norm=1.0` | 缩放系数作用于草稿目标。这里的优化器和梯度裁剪只作用于草稿。 |
 | `anchors_per_microbatch=4` · `anchors_per_document=None` · `anchor_chunk_size=1` | 限制采样位置和分块显存。每文档上限和块大小均不得超过微批上限。联动核对 `max_num_documents`。 |
 
 #### 选择推理时使用的草稿
 
-`RLConfig.mtp` 控制草稿训练。`generator.inkling2_dspark` 决定生成服务如何提出候选 token。
-设为 `None` 时只用目标模型解码，`"factory"` 使用原始固定草稿，`"online"` 随目标模型一起发布训练后的草稿。
+从 `titaninfra.config` 导入 `SpeculativeDecodingConfig`，将请求传给 `generator.speculative`。
+是否训练草稿与生成时是否使用草稿分别设置。
 
-两种 DSpark 模式都要求 Mini、TP=1、同步 GRPO、专家回放（R3）、共卡休眠和 NCCL 权重传输。
-在线模式还需设置 `mtp` 和 `weights.verification_mode="full"`。在线模式从 SFT 热启动时，
-将 `generator.inkling2_warm_target_pair_sha256` 设为配套目标模型的配对摘要。冷启动时省略。
+- **只用目标模型**。省略请求或设置 `generator.speculative=None`。Mini Base 图像 GRPO 必须保留此项默认值。
+- **固定草稿**。`SpeculativeDecodingConfig(method="dspark", source="static")` 使用已核验的原始 BF16 草稿。可以不训练草稿。即使另行训练，生成服务也始终使用原始草稿。
+- **在线草稿**。`SpeculativeDecodingConfig(method="dspark", source="online")` 要求顶层 `RLConfig.speculative` 使用 `DSparkConfig`，并设置 `weights.verification_mode="full"`。每次提交后随目标模型一起发布更新后的草稿。
+
+`SpeculativeDecodingConfig()` 默认开启固定草稿。省略 `method` 只会选择已验证的 Mini DSpark。
+生成端拒绝 `method="mtp"`。`verify_cap=None` 保留每个请求最多验证 7 个候选 token 的原始设置。
+可将 `verify_cap` 设为 1 到 7，训练的 7 个深度和目标模型的标准拒绝采样均保持不变。
+
+两种模式都要求 Mini、TP=1、同步 GRPO、有序专家回放（R3）、共卡休眠和 NCCL 权重传输。
+设置 `generator.enforce_eager=True`、`generator.async_scheduling=False`、
+`generator.enable_prefix_caching=True` 和 `resources.sleep_level=1`。框架为各副本开启休眠。
+仅固定草稿还能用 `resources.sleep_level=2`，此时必须完整校验，
+并设置 `resources.sleep_preserve_parameter_names=["visual.*", "draft.*"]`。
+
+在线草稿从 SFT 热启动时，另将 `generator.speculative.warm_target_pair_sha256`
+设为配套目标模型的摘要，用于核对转换后的 HF 快照与启动时服务进程的完整权重清单。
+训练端的 `warm_start_manifest_sha256` 核对草稿清单。冷启动和固定草稿都省略目标配对摘要。
+
+旧配方可继续用 `inkling2_dspark` 选择 `factory` 或 `online`。
+其余三个旧字段依次对应 `verify_cap`、`joint_verification` 和 `warm_target_pair_sha256`。
+不要把四个旧字段中的任何一个与 `generator.speculative` 同时填写，即使值相同或为 `None`。
 
 在线 DSpark 的常规目标模型全量扫描使用 [`weights.full_checksum_mode`](#vllmweightconfig)。
 默认情况下，即使选择了 `paired`，安装或复查草稿时仍会用 `stock` 单独复核目标模型。
-若显式设置 `generator.inkling2_joint_verification=True`，从 SFT 热启动或在线发布时，
+若显式设置 `generator.speculative.joint_verification=True`，从 SFT 热启动或在线发布时，
 每个暂停的 worker 会在安装草稿前按所选模式扫描一次目标模型。扫描失败就停止写入草稿。
 两条路径都会校验已加载的草稿权重和每个副本的回执。
 
@@ -984,7 +1083,7 @@ Kimi 保留 `mtp=None`。独立 Mini 草稿训练可选标准 EP 或开启有序
 
 控制器调用一次 `RLTrainer(config, hf_ckpt_path=hf).run()`。测试可用关键字参数 `runtime_factory` 注入接收 `(config, hf_ckpt_path)` 的运行时。成功时 `RLResult` 包含 `stage="rl"`、`model_name`、`run_dir`、`manifest_path`、`ckpt_dir`（`train.logging.save_weights=False` 时为 `None`）。`steps` 是本次实际提交次数，`final_policy_version` 是累计已提交版本。
 
-绑定任务对、启用独立 MTP 或使用 Mini DistMuon 时，若将 `train.resume_from` 指向
+绑定任务对、启用 MTP 或使用 DistMuon 时，若将 `train.resume_from` 指向
 `step-2`，即使同目录下有 `step-10`，也会读取第 2 步。留空 `train.logging.run_id`
 和 `train.wandb_run_id` 可沿用所选断点的运行标识。未指定路径时，这些配方会在配置的
 检查点根目录查找最新一步。要从头训练，请使用空目录。

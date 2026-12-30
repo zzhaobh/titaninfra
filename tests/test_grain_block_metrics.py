@@ -8,6 +8,104 @@ import torch
 from titaninfra.config import BlockMetricsConfig, StreamConfig
 
 
+def test_no_block_work_outside_a_live_window(monkeypatch):
+    from titaninfra.data import block_metrics
+
+    def unexpected(*args):
+        pytest.fail("disabled monitoring ran the block counter")
+
+    monkeypatch.setattr(block_metrics, "_scatter_block_sums", unexpected)
+    block_metrics.observe(None, None, None, None, None)
+
+
+def test_block_sums_reuse_abort_and_weighted_denominator():
+    from titaninfra.data.block_metrics import BlockWindow, block_sums, observe
+
+    window = BlockWindow(BlockMetricsConfig(enabled=True))
+    ids = torch.tensor([1, 2, 3, 4, 4, 0], dtype=torch.uint8)
+    labels = torch.tensor([1, 1, 1, -100, 1, -100])
+    weights = torch.tensor([1.0, 0.5, 0.0, 1.0, 2.0, 0.0])
+    ce = torch.tensor([1.0, 2, 3, 9, 11, 4], requires_grad=True)
+    args = (ids, ce, ce * weights, labels, weights)
+    with pytest.raises(RuntimeError, match="abort"):
+        with window.capture():
+            observe(*args)
+            raise RuntimeError("abort")
+    assert window.sums is None
+
+    measure = torch.compile(block_sums, backend="eager", fullgraph=True)
+    with window.capture():
+        buffer = measure(*args)
+        assert buffer.shape == (3, 5) and buffer.dtype == torch.float64 and not buffer.requires_grad
+        window.add_sums(buffer)
+        buffer.zero_()
+    with pytest.raises(RuntimeError, match="abort"):
+        with window.capture():
+            window.add_sums(measure(*args))
+            raise RuntimeError("abort")
+    with pytest.raises(ValueError, match="block sums"):
+        window.add_sums(buffer[:, :1])
+    with pytest.raises(ValueError, match="block sums"):
+        window.add_sums(buffer.float())
+    with window.capture():
+        buffer.copy_(measure(ids, ce, ce * weights, torch.full_like(labels, -100), weights))
+        window.add_sums(buffer)
+        buffer.fill_(float("nan"))
+    stats = window.flush()
+    assert stats["tokens_block/text"] == stats["tokens_block/thinking"] == stats["tokens_block/stop"] == 1
+    assert stats["tokens_block/tool_use"] == 0 and "loss_block/tool_use" not in stats
+    assert stats["loss_block/thinking"] == 2
+    assert stats["loss_contribution/thinking"] == pytest.approx(1 / 3)
+    assert stats["loss_contribution/stop"] == pytest.approx(22 / 3)
+
+
+def test_checkpoint_recomputation_does_not_recount_returned_ce_sums():
+    from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+
+    from titaninfra.data.block_metrics import BlockWindow, block_sums
+    from titaninfra.monitoring.stream_loss import StreamLossWindow, stream_sums
+
+    stream = StreamLossWindow(("left", "right"), device="cpu")
+    blocks = BlockWindow(BlockMetricsConfig(enabled=True))
+    logits = torch.tensor([[1.0, 3], [2.0, 1], [2.0, 5], [4.0, 2]], requires_grad=True)
+    owners = torch.tensor([0, 1, 0, -1], dtype=torch.int32)
+    ids = torch.tensor([1, 2, 4, 0], dtype=torch.uint8)
+    labels = torch.tensor([1, 0, 1, -100])
+    weights = torch.tensor([1.0, 0.5, 0.0, 0.0])
+    calls = 0
+
+    def objective(scores):
+        nonlocal calls
+        ce = torch.nn.functional.cross_entropy(scores, labels, reduction="none")
+        weighted = ce * weights
+        streams = stream_sums(owners, ce, weighted, labels, weights, count=2)
+        groups = block_sums(ids, ce, weighted, labels, weights)
+        calls += 1
+        return weighted.sum() / 4, streams, groups
+
+    with stream.capture(), blocks.capture():
+        with set_checkpoint_early_stop(False):
+            loss, streams, groups = checkpoint(objective, logits, use_reentrant=False)
+        loss.backward()
+        assert calls == 2
+        stream.add_sums(streams)
+        blocks.add_sums(groups)
+    stream.commit(4)
+    measured, by_block = stream.flush(), blocks.flush()
+
+    ref = logits.detach().clone().requires_grad_()
+    expected = -ref.log_softmax(-1)[[0, 1], [1, 0]]
+    gold = (expected[0] + 0.5 * expected[1]) / 4
+    gold.backward()
+    torch.testing.assert_close(logits.grad, ref.grad)
+    torch.testing.assert_close(loss, gold)
+    assert measured["tokens_stream/left"] == measured["tokens_stream/right"] == 1
+    assert by_block["tokens_block/text"] == by_block["tokens_block/thinking"] == 1
+    assert measured["loss_stream/right"] == pytest.approx(expected[1].item())
+    assert measured["loss_contribution_stream/right"] == pytest.approx(expected[1].item() / 8)
+    assert by_block["loss_contribution/thinking"] == pytest.approx(expected[1].item() / 4)
+
+
 def test_blocks(tmp_path):
     from titaninfra.data.block_metrics import BlockWindow
     from titaninfra.data.grain_loader import GrainLoader
@@ -106,11 +204,33 @@ def test_blocks(tmp_path):
     assert "loss_block/stop" not in stats and stats["tokens_block/stop"] == 0
 
 
-@pytest.mark.parametrize("scalars", [True, False])
-def test_validation_log(scalars):
+def _block_context(monkeypatch, *, dp_cp):
+    """TP replicas see the same labels. Only the loss mesh has distinct token shards."""
     from contextlib import nullcontext
     from types import SimpleNamespace as NS
-    from unittest.mock import Mock
+
+    loss_group = object()
+    mesh = NS(get_group=lambda: loss_group) if dp_cp else None
+    counts = []
+
+    def get_mesh(name):
+        assert name == "loss"
+        return mesh
+
+    def reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=None):
+        assert dp_cp and group is loss_group, "block counts must exclude TP replicas"
+        if op == torch.distributed.ReduceOp.MIN:
+            return  # The optimizer votes on finite loss and gradient norm.
+        assert op == torch.distributed.ReduceOp.SUM
+        counts.append(int(tensor[0, 1:].sum()))
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    return NS(activate_spmd=nullcontext, tp_enabled=not dp_cp, cp_enabled=dp_cp, get_optional_mesh=get_mesh), counts
+
+
+def _validate_blocks(monkeypatch, logger, *, dp_cp, step):
+    from types import SimpleNamespace as NS
 
     from titaninfra.data.grain_workers import Group
     from titaninfra.data.loss import WeightedCELoss
@@ -132,6 +252,7 @@ def test_validation_log(scalars):
                 self.info = NS(global_input_tokens=n, global_loss_tokens=n)
                 self.index += 1
                 yield NS(
+                    labels=torch.zeros(n, dtype=torch.long),
                     to_input_dict=lambda device, n=n: dict(
                         x=torch.zeros(n, 2),
                         y=torch.zeros(n, dtype=torch.long),
@@ -142,7 +263,7 @@ def test_validation_log(scalars):
         def close(self):
             pass
 
-    logger = Mock(scalars_enabled=scalars)
+    context, counts = _block_context(monkeypatch, dp_cp=dp_cp)
     validator = NS(
         dl_config=NS(build=lambda **kwargs: Loader(), block_metrics=BlockMetricsConfig(enabled=True)),
         dp_world_size=1,
@@ -152,13 +273,24 @@ def test_validation_log(scalars):
         num_tokens_per_microbatch=2,
         vision_processor=None,
         metrics_processor=logger,
-        parallelism_context=NS(activate_spmd=nullcontext),
+        parallelism_context=context,
         parallelism=None,
         loss_fn=WeightedCELoss(None),
         config=NS(steps=2),
     )
-    DenseValidator.validate(validator, [model], 7)
+    DenseValidator.validate(validator, [model], step)
     assert model.training
+    return counts
+
+
+@pytest.mark.parametrize("dp_cp", [False, True], ids=["tp", "dp_cp"])
+@pytest.mark.parametrize("scalars", [True, False])
+def test_validation_log(monkeypatch, scalars, dp_cp):
+    from unittest.mock import Mock
+
+    logger = Mock(scalars_enabled=scalars)
+    counts = _validate_blocks(monkeypatch, logger, dp_cp=dp_cp, step=7)
+    assert counts == ([3] if dp_cp else [])
     if scalars:
         logger.log_validation.assert_called_once()
         logger.log_blocks.assert_not_called()
@@ -173,15 +305,17 @@ def test_validation_log(scalars):
     assert extra["eval_loss_block/text"] == pytest.approx(0.69314718)
 
 
+@pytest.mark.parametrize("dp_cp", [False, True], ids=["tp", "dp_cp"])
 @pytest.mark.parametrize("trim", [False, True])
-def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, trim):
+@pytest.mark.parametrize("native_scalar", [False, True])
+def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, trim, native_scalar, dp_cp):
     import json
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
 
     from titaninfra.data.grain_workers import Group
     from titaninfra.data.loss import WeightedCELoss
-    from titaninfra.engine.grain import dense_step
+    from titaninfra.engine import grain
 
     events = []
     logger = Mock(spec_set=["step_last_log", "should_log", "reset", "flush", "log_async", "_pending"])
@@ -196,8 +330,8 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
 
     logger.log_async.side_effect = queue
     optim = Mock(ema=None, _is_first_step_call=False)
+    optim.lr_schedulers.get_metrics.return_value = {}
     optim.optimizers.step.side_effect = lambda: events.append("optimizer")
-    optim.parallelism_context.get_optional_mesh.return_value = None
     optim.gradient_clipper.clip_grad_norm_.return_value = torch.tensor(1.0)
     ce = WeightedCELoss(None)
 
@@ -215,7 +349,10 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
         )
         loss.backward()
         events.append("forward_backward")
-        return NS(loss=loss.detach(), num_flops=1)
+        scalar = loss.detach()
+        if native_scalar:
+            engine.loss = scalar
+        return NS(loss=scalar, num_flops=1)
 
     engine = NS(
         num_completed_steps=0,
@@ -229,7 +366,9 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
         engine=engine,
         metrics_processor=logger,
         dataloader=NS(group=Group(), cfg=NS(block_metrics=BlockMetricsConfig(enabled=True))),
+        config=NS(training=NS(steps=4)),
     )
+    optim.parallelism_context, counts = _block_context(monkeypatch, dp_cp=dp_cp)
     if trim:
         from titaninfra.data import grain_trim
 
@@ -241,9 +380,22 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
         trainer.grain_trim_alignment = 128
         monkeypatch.setattr(grain_trim, "trim_microbatch_groups", shorten)
     committed = 0
+    trainer.dataloader.prepare_step = lambda: u
     trainer.dataloader.state_dict = lambda: {
         "data_plan": json.dumps({"planner": {"trained": {"chat": [committed, committed, 0]}}}).encode()
     }
+
+    def commit(current, loader, update, lr):
+        nonlocal committed
+        assert current is trainer and loader is trainer.dataloader and update is u and lr == {}
+        assert events[-1] == "optimizer"
+        assert logger.log_async.call_count == (0, 0, 1, 2)[update.step]
+        if not getattr(current.metrics_processor, "scalars_enabled", True):
+            current.update_dispatch.stage_blocks.assert_not_called()
+        committed += update.global_input_tokens
+        events.append("commit")
+
+    monkeypatch.setattr(grain, "_commit_update", commit)
     for i, n in enumerate([1, 3]):
         u = NS(
             step=i,
@@ -255,18 +407,24 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
             physical_slots=6,
         )
         batch = NS(loss_token_counts=n, routing_token_counts=torch.tensor([n + 1]))
-        dense_step(trainer, iter([batch]), u, {})
-        committed += n + 1
+        grain.update(trainer, grain.dense_step, iter([batch]))
+        assert logger.log_async.call_count == i
         assert engine.num_completed_steps == i + 1
     assert events == [
         "forward_backward",
         "optimizer",
+        "commit",
         "forward_backward",
         "optimizer",
+        "commit",
         "log_async",
     ]
     logger.log_async.assert_called_once()
     step, avg, maximum, norm = logger.log_async.call_args.args
+    if native_scalar:
+        assert avg is maximum and avg.data_ptr() == engine.loss.data_ptr()
+    else:
+        assert avg.dtype == maximum.dtype == torch.float64
     assert all(torch.is_tensor(value) for value in (avg, maximum, norm))
     assert step == 2
     assert float(avg) == pytest.approx(0.69314718)
@@ -294,9 +452,13 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
     # Simulate the next window after the processor has recorded step two.
     logger.step_last_log = 2
     logger.should_log.side_effect = [True]
-    dense_step(trainer, iter([batch]), u, {})
-    assert events[-4:] == ["forward_backward", "flush", "optimizer", "log_async"]
+    u.step = 2
+    grain.update(trainer, grain.dense_step, iter([batch]))
+    assert logger.log_async.call_count == 2
+    assert counts == ([4, 3] if dp_cp else [])
+    assert events[-5:] == ["forward_backward", "flush", "optimizer", "commit", "log_async"]
     next_window = logger.log_async.call_args.kwargs["extra_metrics"]
+    assert next_window["n_tokens_seen"] == 10
     assert next_window["grain/window_steps"] == 1
     assert next_window["grain/window_inputs"] == 4
     assert next_window["grain/window_labels"] == 3
@@ -304,6 +466,27 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
     if trim:
         assert next_window["grain/window_executed_slots"] == 4
         assert next_window["grain/executed_fill_ratio"] == 1.0
+
+    # With ordinary scalars off, diagnostics publish through a different call site.
+    trainer.metrics_processor = NS(scalars_enabled=False, step_last_log=3)
+    trainer.update_dispatch = NS(schedule=NS(metrics=NS(interval=2)), stage_blocks=Mock())
+    u.step = 3
+    grain.update(trainer, grain.dense_step, iter([batch]))
+    trainer.update_dispatch.stage_blocks.assert_called_once()
+    step, staged = trainer.update_dispatch.stage_blocks.call_args.args
+    assert step == 4 and staged["tokens_block/tool_use"] == 3
+    assert counts == ([4, 3, 3] if dp_cp else [])
+
+
+def test_grain_wait_uses_local_update_samples_in_milliseconds():
+    from titaninfra.monitoring.ordinary import grain_data_wait
+
+    assert grain_data_wait([]) == {}
+    assert grain_data_wait([0.005]) == {"grain/local_data_wait_p50_ms": 5, "grain/local_data_wait_p95_ms": 5}
+    # Twenty completed updates distinguish nearest-rank P95 from the maximum.
+    samples = [ms / 1000 for ms in range(20, 0, -1)]
+    assert grain_data_wait(samples) == {"grain/local_data_wait_p50_ms": 10, "grain/local_data_wait_p95_ms": 19}
+    assert samples[0] == 0.020
 
 
 def test_grain_throughput_uses_the_original_async_window():

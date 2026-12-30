@@ -127,7 +127,7 @@ def test_effective_role_masks_and_server_settings(monkeypatch, resources, traine
             (trainers if i == 0 else 1, {"CUDA_VISIBLE_DEVICES": mask, **nccl}) for i, mask in enumerate(masks)
         ]
         factory = seams.trainer_mesh.spawns[0][2][0]
-        monkeypatch.setattr(trainer, "TrainerService", lambda *args, **kwargs: kwargs)
+        monkeypatch.setattr(trainer, "RLTrainerService", lambda *args, **kwargs: kwargs)
         kwargs = factory.build()
         assert kwargs["trainer_device_ids"] == tuple(trainer_ids)
         for i, mesh in enumerate(seams.generator_meshes):

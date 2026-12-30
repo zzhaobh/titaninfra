@@ -2,14 +2,14 @@
 
 [简体中文](../zh-CN/api.md) · [README](../../README.md) · [Configuration reference](config.md) · [Architecture](architecture.md) · [Research](research.md) · [Public API by task](public-api.md)
 
-Build a four-GPU CPT job for [Kimi-VL-A3B, a 16B MoE](kimi-vl-5d.md). Copy the first five Python blocks, from the imports through `Trainer`, into `train_api.py` in order. Prepare the two files in the [training tutorial](training.md) and a complete trusted local model snapshot. Run the asset and message checks below separately before launching. The RL, conversion and inspection examples are independent of the training script.
+Build a four-GPU CPT job for [Kimi-VL-A3B, a 16B MoE](kimi-vl-5d.md). Copy the first five Python blocks, from the imports through `OfflineTrainer.run()`, into `train_api.py` in order. Prepare the two files in the [training tutorial](training.md) and a complete trusted local model snapshot. Run the asset and message checks below separately before launching. The RL, conversion and inspection examples are independent of the training script.
 
 ## Imports for the training script
 
 Import the six configuration types from `titaninfra.config`. The trainer and result type live in `titaninfra`. See [Public API by task](public-api.md) for the other entry points.
 
 ```python
-from titaninfra import Trainer, TrainResult
+from titaninfra import TrainResult
 from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 ```
 
@@ -55,9 +55,9 @@ Set the AdamW base rate in `train.optimizer.lr` and global clipping in `train.ma
 
 ```python
 train = TrainConfig(
-    data_loading="full_preload",
+    grain_budget_policy="cumulative",
     tokenizer_path=hf,
-    # For this mesh, global batch = 4 * local batch * accumulation steps.
+    # Accumulate whole rows toward a global input-token target.
     local_batch_size=1,
     global_batch_size=8,
     # Check memory and packed sample lengths when changing this width.
@@ -81,7 +81,6 @@ train = TrainConfig(
     seed=42,
     shuffle=False,
     shuffle_seed=42,
-    num_workers=0,
     log_interval=10,
     # Use a fresh directory for new data or a different schedule.
     dump_folder="/outputs/kimi-api-cpt",
@@ -93,14 +92,9 @@ train = TrainConfig(
 )
 ```
 
-Each update accumulates `8 / (4 × 1) = 2` microbatches per rank. The global batch has room for 32,768 input positions. Padding and ignored prompt labels reduce the supervised count. If a trial uses fewer steps, shorten warmup and review the save interval and retention. Use a new `dump_folder` to keep a previous checkpoint from selecting a resume.
+The target is `8 × 4,096 = 32,768` nonpadding input tokens per update. Grain aligns cumulative progress to whole rows. The actual row count, microbatches and supervised label count can vary. For a shorter trial, also check warmup, checkpoint cadence and retention. Use a fresh `dump_folder` to avoid resuming an older run.
 
-`TrainConfig.data_loading` defaults to `"streaming"`. Grain reads indexed records
-in windows with one worker per rank by default. For finite `choose` quotas,
-omit `steps` and check the [model and budget requirements](training.md#grain-dcp).
-This Kimi-VL example uses `data_loading="full_preload"`. Every process packs all
-sources in host RAM before selecting its DP rows. Allow enough RAM for all local
-ranks. Omit `num_workers` or use zero and omit prefetch settings.
+Omit `TrainConfig.data_loading` to use Grain. Existing `"streaming"` recipes use the same path. Grain allocates workers from the available CPU and memory at startup. Check the [model and budget requirements](training.md#grain-dcp) and verify this Kimi-VL AdamW configuration before training.
 [RL](rl.md) requires omitting `train.data_loading`. Rollouts supply batches
 directly. Select prompts through `environment.dataset` and `dataset_kwargs`.
 
@@ -147,7 +141,7 @@ streams = [
 ]
 ```
 
-Keep one mixing mode across all streams. For this loader `proportion` controls row sampling probabilities, so 70/30 describes the expected row mix. Token shares can differ. With `full_preload`, `choose` also gives relative weights and requires explicit `steps`. Only `repeat` derives the horizon from packed row counts. For a single stream, set its proportion to 1.0. Use `history_policy` on the stream if you filter history, then recheck the assistant labels.
+Keep one mixing mode across all streams. On a fresh run, these proportions target 70/30 of the nonpadding inputs. Masking prompts can change the supervised split. For [finite quotas](data.md#mixing-and-scheduling), use `choose` or `repeat` and omit `steps`. For a single stream, set its proportion to 1.0. Use `history_policy` on the stream if you filter history, then recheck the assistant labels.
 
 ## PackStrategy
 
@@ -158,16 +152,19 @@ Keep one mixing mode across all streams. For this loader `proportion` controls r
 | `FULL_SAMPLE` | Pack complete conversations. Drop any conversation longer than `seq_len + 1` encoded tokens. |
 | `NO_PACK` | Use one sample per row. SFT applies the same length limit and drops overlong conversations in full. |
 
-## Trainer and TrainResult
+## OfflineTrainer and TrainResult
 
 ```python
 if __name__ == "__main__":
-    result: TrainResult = Trainer(
+    from titaninfra import OfflineTrainer
+
+    trainer = OfflineTrainer(
         model=model,
         train=train,
         streams=streams,
         hf_ckpt_path=hf,  # Initialize weights from the matching snapshot.
     )
+    result: TrainResult = trainer.run()
     print(result.stage, result.steps, result.model_name, result.ckpt_dir)
 ```
 
@@ -175,15 +172,20 @@ if __name__ == "__main__":
 torchrun --standalone --nproc-per-node=4 train_api.py
 ```
 
-`Trainer` runs immediately. Text alone selects `pretrain`, messages alone select `sft` and both select `cpt`. A nonempty `task_name` argument overrides `train.task_name` and changes the output path. `steps` reports the schedule horizon. `ckpt_dir` can be `None` when saving is disabled. Verify the completed step directory before exporting.
+`OfflineTrainer(...)` records the request. Call [`trainer.run()`](../../titaninfra/engine/train_step.py) once per instance to start training and receive a `TrainResult`. Create a fresh trainer for another run.
+
+The temporary [`Trainer(...)`](../../titaninfra/trainer.py) compatibility function still executes immediately. When migrating, replace the whole call with `OfflineTrainer(...).run()`.
+
+Text alone selects `pretrain`, messages alone select `sft` and both select `cpt`. A nonempty `task_name` argument overrides `train.task_name` and changes the output path. `steps` reports the schedule horizon. `ckpt_dir` can be `None` when saving is disabled. Verify the completed step directory before exporting.
 
 ## RL API
 
-RL uses the same configuration namespace. Import its trainer and result type from `titaninfra.rl`.
+Import the controller from `titaninfra` and the result type from `titaninfra.rl`. Existing `from titaninfra.rl import RLTrainer` imports remain valid.
 
 ```python
+from titaninfra import RLTrainer
 from titaninfra.config import CriticConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig
-from titaninfra.rl import RLResult, RLTrainer
+from titaninfra.rl import RLResult
 ```
 
 `RLConfig` nests the same `ModelConfig` and `TrainConfig` described above, plus
@@ -204,7 +206,7 @@ rollout budgets, [GPU placement](rl-settings.md#5-placement)
 (`RLGeneratorConfig`),
 weight transfer (`nccl` full BF16 or `sparse_nccl` sharded local BF16 delta),
 and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
-constructs side-effect free; `run()` executes the configured schedule and
+records the request. Calling `.run()` executes the configured schedule and
 returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
 
@@ -417,7 +419,7 @@ for message, weight in zip(messages, weights, strict=True):
 sample = {"messages": messages}
 ```
 
-`to_ir_messages` reconstructs `blocks`. For the `full_preload` training stream, use binary supervision. `auto` maps positive assistant weights to 1 and preserves explicit zero. Ordinary cross-entropy reads the shifted labels and ignores `-100`. The loader rejects any supervised position whose effective weight differs from 1.
+`to_ir_messages` reconstructs `blocks`. This example uses binary supervision. `auto` maps positive assistant weights to 1 and preserves explicit zero. After shifting, ordinary cross-entropy ignores labels set to `-100`.
 
 ```python
 import json
@@ -449,7 +451,7 @@ print(n, len(valid), encoded.positions[:5])
 
 `-100` marks ignored labels. If the length check fails, shorten the conversation or raise `seq_len` and repeat the memory and token-budget checks. If every label is ignored, inspect the assistant content and weights before packing.
 
-**Optional encoder-only check.** Using the tokenizer and sample above, inspect how `manual` encodes a fractional message weight. The copy keeps the training example binary. Ordinary `full_preload` cross-entropy cannot train on these fractional weights. A successful encoding or token count only verifies data processing.
+**Optional encoder-only check.** Using the tokenizer and sample above, inspect how `manual` encodes a fractional message weight. The copy keeps the training example binary. A successful encoding or token count only verifies data processing.
 
 ```python
 from copy import deepcopy

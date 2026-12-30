@@ -70,13 +70,13 @@ can change the number of supervised targets.
 
 ## Run text continued pretraining
 
-This run starts from existing weights. With only a `text` stream, `Trainer`
+This run starts from existing weights. With only a `text` stream, `OfflineTrainer.run()`
 sets `result.stage` to `"pretrain"`. Mixing `text` and `messages` selects `"cpt"`.
 
 Save this as `train_kimi.py` in the repository root. Supply a trusted [Thinking snapshot](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking)
 with weights and tokenizer, JSONL records with a `text` field and a fresh output
 location. The model uses TorchTitan's `kimi_k2_7` registry. The stream uses
-`kimi_vl` for tokenization. This example uses `data_loading="full_preload"` with zero loader workers.
+`kimi_vl` for tokenization. Omit `train.data_loading` for Grain. Grain allocates workers automatically. Validate the AdamW layout on your allocation before scaling up.
 
 Choose compute and storage precision separately. BF16 reduces memory for
 eligible operations. FP32 master weights retain small updates that could round
@@ -92,7 +92,6 @@ It leaves AdamW state unchanged. For per-layer learning rates, see the
 [configuration guide](config.md).
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 hf = "/models/Kimi-VL-A3B-Thinking"
@@ -118,13 +117,12 @@ stream = StreamConfig(
     data_type="text",
     family="kimi_vl",  # Use Kimi's native message and text conventions.
     tokenizer_name="kimi_vl",
-    proportion=1.0,  # Sampling weight per packed row.
+    proportion=1.0,  # One stream with an explicit step budget.
     pack_strategy=PackStrategy.HARD_TRUNCATE,
     add_bos_eos=True,
 )
 train = TrainConfig(
     # Keep tokenizer_path and hf_ckpt_path on the same snapshot.
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     tokenizer_path=hf,
     # Preserve global batch for a fixed row budget. Here we accumulate twice.
     local_batch_size=1,  # Rows per data rank per microbatch.
@@ -150,12 +148,13 @@ train = TrainConfig(
     ckpt_subdir="ckpt",
     log_interval=1,
     ckpt_interval=10,
-    num_workers=0,  # Packing runs in this process.
     enable_wandb=False,
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=[stream], hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=[stream], hf_ckpt_path=hf).run()
     print(result)
 ```
 

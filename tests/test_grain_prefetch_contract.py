@@ -3,6 +3,7 @@
 import json
 import math
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,6 +163,33 @@ def _check_wave(update, full, trimmed, first, second):
     assert loss.item() == pytest.approx(math.log(2) * sum(weights) / (2 * valid))
     loss.backward()
     torch.testing.assert_close(logits.grad[:, 1], torch.tensor(weights) / (4 * valid))
+
+
+def test_weighted_workers_enable_lookahead_only_when_peers_are_ready(tmp_path, monkeypatch):
+    from titaninfra.engine.grain import _step_lookahead
+
+    monkeypatch.setattr("titaninfra.data.grain_workers._available_host_bytes", lambda: 128 << 30)
+    cfg, waves = _source(tmp_path, "qwen3")
+    with _loader(replace(cfg, num_workers=1), waves) as loader:
+        assert _step_lookahead(loader, detached=False, alignment=None)
+        with patch.object(loader.group, "collect", side_effect=lambda check: [check(), "no text workers"]):
+            assert not _step_lookahead(loader, detached=False, alignment=None)
+        with GrainStepPipeline(loader, prefetch=True, max_batch_bytes=1 << 20, alignment=None) as pipeline:
+            first = pipeline.acquire()
+            pipeline.commit(first)
+            saved = pipeline.state_dict()
+            pending = pipeline.acquire()
+            assert pipeline.state_dict() == saved
+            assert pending.update.global_trajectories == 4
+    with _loader(cfg, waves) as restored:
+        assert not _step_lookahead(restored, detached=False, alignment=None)
+        restored.load_state_dict(saved)
+        assert restored.prepare_step() == pending.update
+        for a, b in zip(restored.batches, pending.full, strict=True):
+            assert torch.equal(a.labels, b.labels)
+            assert torch.equal(
+                a.model_kwargs["loss_kwargs"]["loss_weights"], b.model_kwargs["loss_kwargs"]["loss_weights"],
+            )
 
 
 @pytest.mark.parametrize("family", ["qwen3", "inkling2_loop"])

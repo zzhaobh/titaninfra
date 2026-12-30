@@ -64,11 +64,15 @@ def _lookahead(value, pp):
     return None
 
 
+def _draft_only(train):
+    return getattr(getattr(train, "speculative", None), "draft_only", False) is True
+
+
 def performance_hparams(model, train, *, rl=None, trainer_config=None):
     """Project typed recipe settings and distinguish engine flags from preflight decisions."""
     from titaninfra.config import ModelConfig, TrainConfig
     from titaninfra.config._dist_muon import resolve_dist_muon_ctas
-    from titaninfra.config._execution import resolve_execution
+    from titaninfra.config._execution import Execution, resolve_execution
 
     if not isinstance(model, ModelConfig) or not isinstance(train, TrainConfig):
         return None
@@ -111,13 +115,11 @@ def performance_hparams(model, train, *, rl=None, trainer_config=None):
         "sequence_parallel_degree": model.tp if model.enable_sequence_parallel else 1,
     }
     if train.uses_grain:
-        requested["grain_planner_window"] = train.grain_planner_window
-        # An ordinary recipe can be logged before a loader is bound. Only
-        # a constructed Grain loader config can confirm its planning width.
+        # Planning width is internal. Only the bound loader can report it.
         window = getattr(getattr(trainer_config, "dataloader", None), "window", None)
         if type(window) is int and 1 <= window <= 1024:
             resolved["grain_planner_window"] = window
-    if train.optimizer.name == "DistMuon":
+    if train.optimizer.name == "DistMuon" and not _draft_only(train):
         # The communicator cap is a policy limit. Kernel occupancy is measured separately.
         requested["max_nccl_ctas_for_comms"] = train.optimizer.max_nccl_ctas_for_comms
         resolved["max_nccl_ctas_for_comms"] = resolve_dist_muon_ctas(train, model)
@@ -126,7 +128,8 @@ def performance_hparams(model, train, *, rl=None, trainer_config=None):
     disabled = getattr(training, "disable_accelerator_graphs", None)
     per_group = getattr(training, "accelerator_graph_per_microbatch_group", None)
     lazy = getattr(training, "preprocess_microbatch_groups_lazily", None)
-    if all(type(flag) is bool for flag in (disabled, per_group, lazy)):
+    pending = isinstance(training, Execution) and training.pending
+    if not pending and all(type(flag) is bool for flag in (disabled, per_group, lazy)):
         source = "trainer_config"
         resolved.update(
             accelerator_graph="off" if disabled else "per_group" if per_group else "all_groups",
@@ -166,12 +169,12 @@ def performance_hparams(model, train, *, rl=None, trainer_config=None):
         if "enable_sequence_parallel" in resolved:
             resolved["sequence_parallel_degree"] = model.tp if resolved["enable_sequence_parallel"] else 1
     else:
-        # The RL driver starts its SDKs before provisioning workers. An eligible
-        # auto request still needs the transformed model and the device probe.
+        # An unbound Grain layout can have provisional eager flags. As with
+        # RL worker startup, leave the mode absent until it is known.
         source = "recipe"
-        decision = resolve_execution(train, model, rl=rl)
+        decision = training if pending else resolve_execution(train, model, rl=rl)
         resolved["preprocess_microbatch_groups_lazily"] = decision.preprocess_microbatch_groups_lazily
-        if train.accelerator_graph != "auto" or decision.mode == "off":
+        if not decision.pending and (train.accelerator_graph != "auto" or decision.mode == "off"):
             resolved["accelerator_graph"] = decision.mode
     return {"requested": requested, "resolved": resolved, "execution_source": source}
 
@@ -271,6 +274,7 @@ def selected_hparams(
     scheduler=None,
     requested_steps=None,
     trainer_config=None,
+    draft_optimizer=None,
 ):
     """Allowlist effective settings and omit raw data, paths, prompts and SDK credentials."""
     values = {"model": getattr(model, "name", None), "save_weights": train.logging.save_weights}
@@ -278,18 +282,25 @@ def selected_hparams(
     for key in ("dp_shard", "dp_replicate", "tp", "pp", "cp", "ep"):
         values[key] = getattr(model, key, None)
     # Keep established SDK series names independent of the recipe structure.
-    optimizer = train.optimizer
-    schedule = train.scheduler
-    values.update(
-        optimizer_name=optimizer.name,
-        lr=optimizer.lr,
-        weight_decay=optimizer.weight_decay,
-        lr_decay_type=schedule.name,
-        decay_ratio=schedule.decay_ratio,
-        min_lr_ratio=schedule.min_lr_ratio,
-        warmup_steps=schedule.warmup_steps,
-        warmup_ratio=schedule.warmup_ratio,
-    )
+    offline = _draft_only(train)
+    optimizer = draft_optimizer if offline else train.optimizer
+    prefix = "draft_" if offline else ""
+    if offline:
+        # Before binding, a saved draft can still select a different optimizer.
+        values["draft_only"] = True
+    if optimizer is not None:
+        values[f"{prefix}optimizer_name"] = optimizer.name
+        values[f"{prefix}lr"] = optimizer.lr
+        values[f"{prefix}weight_decay"] = optimizer.weight_decay
+    if not offline:
+        schedule = train.scheduler
+        values.update(
+            lr_decay_type=schedule.name,
+            decay_ratio=schedule.decay_ratio,
+            min_lr_ratio=schedule.min_lr_ratio,
+            warmup_steps=schedule.warmup_steps,
+            warmup_ratio=schedule.warmup_ratio,
+        )
     for key in (
         "global_batch_size",
         "local_batch_size",
@@ -307,10 +318,11 @@ def selected_hparams(
     if rl is None and (calibration := getattr(getattr(train, "moe_bias_schedule", None), "calibration_steps", 0)):
         values["calibration_steps"] = calibration
         values["resolved_steps"] = values["steps"] + calibration
-    _schedule_hparams(values, train, scheduler)
+    if not offline:
+        _schedule_hparams(values, train, scheduler)
     if values["global_batch_size"] == -1:
         values["resolved_global_batch_size"] = resolved_global_batch_size
-    if (overrides := optimizer.layer_lr_overrides) is not None:
+    if not offline and (overrides := optimizer.layer_lr_overrides) is not None:
         # Expressions may carry arbitrary text in regex comments. Keep rule order
         # and multipliers in the SDKs, and retain expressions only in the local recipe.
         values["layer_lr_overrides"] = {str(index): rate for index, rate in enumerate(overrides.values())}
@@ -322,10 +334,10 @@ def selected_hparams(
         values["schedule"] = resolve_schedule(train, rl=rl is not None).model_dump(
             mode="json", include={"metrics", "diagnostics", "checkpoint"}
         )
-    if optimizer.name in ("MuonAdamW", "DistMuon"):
-        values["muon_lr"] = optimizer.muon_lr
-        values["muon_scale_factor"] = optimizer.muon_scale_factor
-        values["muon_weight_decay"] = optimizer.muon_weight_decay
+    if optimizer is not None and optimizer.name in ("MuonAdamW", "DistMuon"):
+        values[f"{prefix}muon_lr"] = optimizer.muon_lr
+        values[f"{prefix}muon_scale_factor"] = optimizer.muon_scale_factor
+        values[f"{prefix}muon_weight_decay"] = optimizer.muon_weight_decay
     if rl is not None:
         values["algorithm"] = getattr(rl.algorithm, "name", None)
         for key in ("temperature", "top_p", "top_k", "max_prompt_tokens", "max_response_tokens"):

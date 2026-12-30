@@ -74,7 +74,8 @@ from torchtitan.models.common.vision_encoder_sharding import (
     vision_rope_sharding_config,
     vision_rowwise_sharding_config,
 )
-from torchtitan.models.kimi_k2_7.sharding import (
+
+from titaninfra.models.kimi_k2_7.sharding import (
     moonvit_encoder_sharding_config,
     moonvit_projector_sharding_config,
 )
@@ -844,8 +845,8 @@ def _kimi_k3(
 MODEL_FLAVORS = {
     "debugmodel": (partial(_debugmodel, has_vision_encoder=False), 16384),
     "debugmodel_mm": (_debugmodel, 16384),
-    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 262144),
-    "Kimi-K3_mm": (_kimi_k3, 262144),
+    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 1_048_576),
+    "Kimi-K3_mm": (_kimi_k3, 1_048_576),
 }
 
 
@@ -857,7 +858,9 @@ def build_model_config(
     seq_len: int | None = None,
 ) -> KimiK3Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
-    context_len = seq_len or max_context_len
+    context_len = max_context_len if seq_len is None else seq_len
+    if context_len < 1:
+        raise ValueError(f"seq_len must be positive, got {context_len}.")
     if context_len > max_context_len:
         raise ValueError(
             f"Requested seq_len {context_len} exceeds max context length "

@@ -112,7 +112,11 @@ def check_parity(
             "max_exceed_fraction": report["exceed_fraction"],
         }
         failed = [key for key, value in observed.items() if value > getattr(config, key)]
-    if failed:
+    if config.mode == "report":
+        # Keep raw counts for token-weighted comparison across uneven ranks.
+        # Invalid inputs and response provenance still fail before commit.
+        report["native_limit_failures"] = failed
+    elif failed:
         raise ValueError(f"parity failed {failed}: {report}, count={result['count']}, "
                          f"ulp={result['ulp']}, abs_diff={result['abs_diff']}, limits={config}")
     return result

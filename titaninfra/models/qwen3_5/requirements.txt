@@ -1,1 +1,4 @@
-../../../.ci/docker/requirements-vlm.txt
+av
+einops
+pillow
+torchvision

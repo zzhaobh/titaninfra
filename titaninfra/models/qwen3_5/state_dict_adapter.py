@@ -34,14 +34,26 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torchtitan.models.base.state_dict_adapter import StateDictAdapter
+from torch.distributed.tensor import DTensor
+from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe.state_dict_adapter import MoEStateDictAdapter
 from torchtitan.models.common.multimodal import MultimodalModel
 
 if TYPE_CHECKING:
     from .model import Qwen35Model
 
 
-class Qwen35StateDictAdapter(StateDictAdapter):
+class Qwen35StateDictAdapter(MoEStateDictAdapter):
+    # The official MoE checkpoints fuse trunk experts but store the MTP
+    # projections separately per expert. Use TorchTitan's local shard helpers
+    # here so a distributed load never gathers the whole expert bank.
+    _MTP_EXPERT = "mtp_layers.0.feed_forward.routed_experts."
+    _MTP_EXPERT_KEYS = {
+        _MTP_EXPERT + "w1_EFD": "mtp.layers.{}.mlp.experts.{}.gate_proj.weight",
+        _MTP_EXPERT + "w3_EFD": "mtp.layers.{}.mlp.experts.{}.up_proj.weight",
+        _MTP_EXPERT + "w2.weight": "mtp.layers.{}.mlp.experts.{}.down_proj.weight",
+    }
+
     def __init__(self, model_config: "Qwen35Model.Config", hf_assets_path: str | None):
         super().__init__(model_config, hf_assets_path)
         self.model_config = model_config
@@ -141,6 +153,80 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                 hf_key.replace("model.language_model.", "model.", 1): tt_key
                 for hf_key, tt_key in self.from_hf_map.items()
             }
+        self._mtp_from_hf: dict[str, str] = {}
+        self._mtp_num_experts = 0
+        if model_config.mtp_layers:
+            self._mtp_from_hf = {
+                "mtp.fc.weight": "mtp_layers.0.eh_proj.weight",
+                "mtp.norm.weight": "mtp_layers.0.mtp_norm.weight",
+                "mtp.pre_fc_norm_embedding.weight": "mtp_layers.0.enorm.weight",
+                "mtp.pre_fc_norm_hidden.weight": "mtp_layers.0.hnorm.weight",
+            }
+            ffn = model_config.mtp_layers[0].feed_forward
+            if isinstance(ffn, MoE.Config):
+                self._mtp_num_experts = ffn.num_experts
+                mlp_keys = ("mlp.gate.", "mlp.shared_expert.", "mlp.shared_expert_gate.")
+            else:
+                mlp_keys = ("mlp.gate_proj.", "mlp.up_proj.", "mlp.down_proj.")
+            prefix = self.hf_language_model_prefix + ".layers.{}."
+            for hf, tt in self.from_hf_map.items():
+                if tt is None or not hf.startswith(prefix):
+                    continue
+                suffix = hf.removeprefix(prefix)
+                if suffix.startswith(("self_attn.", "input_layernorm.", "post_attention_layernorm.", *mlp_keys)):
+                    self._mtp_from_hf["mtp.layers.0." + suffix] = "mtp_layers.0." + tt.removeprefix("layers.{}.")
+
+    def _export_mtp_experts(self, state: dict[str, Any], output: dict[str, Any]) -> None:
+        self._split_stacked_linear(
+            state,
+            fused_key=self._MTP_EXPERT + "w13.weight",
+            logical_keys=(self._MTP_EXPERT + "w1_EFD", self._MTP_EXPERT + "w3_EFD"),
+            dim=1,
+        )
+        for key, template in self._MTP_EXPERT_KEYS.items():
+            if key not in state:
+                continue
+            weight = state.pop(key)
+            if weight.ndim != 3 or weight.shape[0] != self._mtp_num_experts:
+                raise ValueError(f"Invalid Qwen3.5 MTP expert layout for {key}")
+            if isinstance(weight, DTensor):
+                self.grouped_expert_weight_placements[key] = weight.placements
+                self.grouped_expert_weight_shape[key] = weight.shape
+                self.grouped_expert_weight_mesh[key] = weight.device_mesh
+                output.update(self._get_local_experts_weights(template, key, "0", weight))
+            else:
+                for index, tensor in enumerate(weight.unbind(0)):
+                    output[template.format(0, index)] = tensor
+
+    def _import_mtp(self, state: dict[str, Any], output: dict[str, Any]) -> None:
+        expected = set(self._mtp_from_hf)
+        experts: dict[str, dict[int, str]] = {}
+        if self._mtp_num_experts:
+            for key, template in self._MTP_EXPERT_KEYS.items():
+                start, stop = self.local_experts_indices.get(key, (0, self._mtp_num_experts))
+                experts[key] = {i: template.format(0, i) for i in range(start, stop)}
+                expected.update(experts[key].values())
+        actual = {key for key in state if key.startswith("mtp.")}
+        if actual != expected:
+            raise ValueError(
+                f"Invalid Qwen3.5 MTP checkpoint, missing={sorted(expected - actual)[:3]}, "
+                f"unexpected={sorted(actual - expected)[:3]}"
+            )
+        for hf, tt in self._mtp_from_hf.items():
+            output[tt] = state[hf]
+        for key, names in experts.items():
+            weights = {i: state[name] for i, name in names.items()}
+            if key in self.local_experts_indices:
+                output[key] = self._concatenate_expert_weights_dtensor({"0": {key: weights}}, key, "0")
+            else:
+                output[key] = torch.stack(list(weights.values()))
+        if experts:
+            self._stack_logical_linears(
+                output,
+                fused_key=self._MTP_EXPERT + "w13.weight",
+                logical_keys=(self._MTP_EXPERT + "w1_EFD", self._MTP_EXPERT + "w3_EFD"),
+                dim=1,
+            )
 
     def to_hf(
         self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
@@ -155,11 +241,19 @@ class Qwen35StateDictAdapter(StateDictAdapter):
         state_dict = self._native_fused_linears_to_hf(state_dict)
         to_hf_map = {v: k for k, v in self.from_hf_map.items() if v is not None}
         hf_state_dict = {}
+        mtp_to_hf = {v: k for k, v in self._mtp_from_hf.items()}
+        if self._mtp_num_experts:
+            self._export_mtp_experts(state_dict, hf_state_dict)
 
         vision_qkv_by_layer: dict[str, dict[str, Any]] = {}
         deltanet_qkv_by_layer: dict[str, dict[str, Any]] = {}
 
         for tt_key, value in state_dict.items():
+            if tt_key.startswith("mtp_layers."):
+                if tt_key not in mtp_to_hf:
+                    raise ValueError(f"Unexpected Qwen3.5 MTP parameter {tt_key}")
+                hf_state_dict[mtp_to_hf[tt_key]] = value
+                continue
             if ".feed_forward.routed_experts." in tt_key:
                 tt_abstract_key = re.sub(r"(\d+)", "{}", tt_key, count=1)
                 # pyrefly: ignore [missing-attribute]
@@ -285,6 +379,8 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                 f"{type(self).__name__} does not support loading quantized HF checkpoints."
             )
         tt_state_dict = {}
+        if self._mtp_from_hf:
+            self._import_mtp(hf_state_dict, tt_state_dict)
 
         # HF ties lm_head with embed_tokens — copy if missing
         if "lm_head.weight" not in hf_state_dict:
@@ -296,6 +392,8 @@ class Qwen35StateDictAdapter(StateDictAdapter):
             hf_state_dict["lm_head.weight"] = hf_state_dict[embed_key]
 
         for hf_key, value in hf_state_dict.items():
+            if hf_key.startswith("mtp."):
+                continue
             if re.search(r"\.\d+\.", hf_key):
                 hf_abstract_key = re.sub(r"(\d+)", "{}", hf_key, count=1)
                 # pyrefly: ignore [missing-attribute]

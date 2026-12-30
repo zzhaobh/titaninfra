@@ -67,7 +67,7 @@ fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if (( $# )); then
     # Match the shipped files, including symlinks. Custom scripts own their CLI.
-    for recipe in "$repo_root"/recipes/inkling2_mini/{pretrain,sft,grpo}.py; do
+    for recipe in "$repo_root"/recipes/inkling2_mini/{pretrain,sft,grpo,pretrain_adamw,sft_adamw,grpo_muon_adamw}.py; do
         if [[ "$TRAIN_SCRIPT" -ef "$recipe" ]]; then
             echo "[error] $TRAIN_SCRIPT accepts no script arguments. Edit the Python recipe." >&2
             exit 1

@@ -1,9 +1,5 @@
 """Roundtrip parity test for the DeepSeek-V4 HF ↔ titaninfra state_dict adapter.
 
-Deferred to a GPU node: importing titaninfra's deepseek_v4 model pulls torchtitan
-(triton) and `transformers.models.deepseek_v4`. importorskip makes this a no-op
-on machines lacking either.
-
 Both sides are built at a deliberately-aligned shape so their layer schedules
 match exactly: HF DeepseekV4 has NO dense layers (every layer is hash_moe/moe),
 so titaninfra is built with ``n_dense_layers=0`` and ``num_hash_layers=3`` to mirror
@@ -102,58 +98,33 @@ def _adapter():
     return DeepSeekV4StateDictAdapter(_titaninfra_config(), None)
 
 
-def _is_hash_expert_bias(key: str) -> bool:
-    """titaninfra expert_bias_E on a hash layer (0..N_HASH-1) — HF has none."""
-    import re
-
-    m = re.match(r"layers\.(\d+)\.feed_forward\.expert_bias_E$", key)
-    return bool(m) and int(m.group(1)) < _N_HASH
-
-
 def test_from_hf_covers_all_titaninfra_weights():
-    """from_hf(HF sd) must produce every titaninfra weight (except MTP and the
-    hash-layer expert_bias HF lacks) with matching shapes."""
+    """Only the inactive prediction block and hash-layer biases are local."""
     hf = _hf_model()
-    jm = _titaninfra_model()
+    model = _titaninfra_model()
     converted = _adapter().from_hf(hf.state_dict())
-    jsd = jm.state_dict()
-
-    missing, mismatched = [], []
-    for k, v in jsd.items():
-        if k.startswith("mtp."):
-            continue  # HF has no MTP weights
-        if _is_hash_expert_bias(k):
-            continue  # HF hash layers carry no e_score_correction_bias
-        if k not in converted:
-            missing.append(k)
-        elif tuple(converted[k].shape) != tuple(v.shape):
-            mismatched.append((k, tuple(converted[k].shape), tuple(v.shape)))
-
-    assert not missing, f"from_hf missing {len(missing)} titaninfra keys: {missing[:12]}"
-    assert not mismatched, f"shape mismatch: {mismatched[:12]}"
+    native = model.state_dict()
+    local_only = {key for key in native if key.startswith("mtp.")}
+    assert "mtp.0.attention.wkv.weight" in local_only
+    local_only.update(f"layers.{i}.feed_forward.expert_bias_E" for i in range(_N_HASH))
+    assert local_only <= native.keys()
+    assert converted.keys() == native.keys() - local_only
+    model.load_state_dict({**converted, **{key: native[key] for key in local_only}}, strict=True)
+    loaded = model.state_dict()
+    for name, tensor in converted.items():
+        assert torch.equal(loaded[name], tensor), name
 
 
 def test_to_hf_roundtrips_back_to_hf_keyset():
-    """to_hf(titaninfra sd) must reproduce the HF key set with matching shapes."""
+    """A real HF decoder must accept the exported state without key filtering."""
     hf = _hf_model()
-    jm = _titaninfra_model()
-    hf_sd = hf.state_dict()
-    back = _adapter().to_hf(jm.state_dict())
-
-    missing, mismatched, extra = [], [], []
-    for k, v in hf_sd.items():
-        if k not in back:
-            missing.append(k)
-        elif tuple(back[k].shape) != tuple(v.shape):
-            mismatched.append((k, tuple(back[k].shape), tuple(v.shape)))
-    # to_hf must not emit keys HF doesn't have (would fail HF load_state_dict).
-    for k in back:
-        if k not in hf_sd:
-            extra.append(k)
-
-    assert not missing, f"to_hf missing {len(missing)} HF keys: {missing[:12]}"
-    assert not mismatched, f"shape mismatch: {mismatched[:12]}"
-    assert not extra, f"to_hf emitted {len(extra)} keys HF lacks: {extra[:12]}"
+    model = _titaninfra_model()
+    back = _adapter().to_hf(model.state_dict())
+    assert back.keys() == hf.state_dict().keys()
+    hf.load_state_dict(back, strict=True)
+    loaded = hf.state_dict()
+    for name, tensor in back.items():
+        assert torch.equal(loaded[name], tensor), name
 
 
 def test_from_hf_to_hf_value_identity():
@@ -162,6 +133,6 @@ def test_from_hf_to_hf_value_identity():
     hf_sd = hf.state_dict()
     cycled = _adapter().to_hf(_adapter().from_hf(hf_sd))
 
+    assert cycled.keys() == hf_sd.keys()
     for k, v in hf_sd.items():
-        assert k in cycled, f"key lost in cycle: {k}"
         torch.testing.assert_close(cycled[k], v, rtol=0, atol=0)

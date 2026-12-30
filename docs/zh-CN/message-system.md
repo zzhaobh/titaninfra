@@ -9,9 +9,9 @@
 本文完整描述当前公开的 Message IR、原生编码路径和 RecordV1 集成。函数签名也可
 在 API 参考文档中查阅。
 
-**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`full_preload` 训练只使用二值消息权重。模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
+**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。本例使用二值消息权重。模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
 
-SFT 使用 Grain 或 `full_preload` 时，打包前先检查完整对话的编码长度。最后一个 token 只作预测目标，因此 `full_sample` 和 `no_pack` 都能容纳 `seq_len + 1` 个 token。超过此长度就整条跳过。消息流禁止使用 `hard_truncate` 和 `sentence_boundary`。
+Grain 处理 SFT 数据时，打包前先检查完整对话的编码长度。最后一个 token 只作预测目标，因此 `full_sample` 和 `no_pack` 都能容纳 `seq_len + 1` 个 token。超过此长度就整条跳过。消息流禁止使用 `hard_truncate` 和 `sentence_boundary`。
 
 ## 1. 范围与设计原则
 
@@ -244,7 +244,7 @@ family。`compressed_turn_count` 记录摘要替代的历史轮数。
 
 ### `sft_mask_mode="manual"`
 
-编码器会保留 `[0, 1]` 范围内的逐消息权重。普通 `full_preload` 交叉熵用 0 屏蔽回复，用 1 监督回复。移位后，除了标为 `-100` 的位置，其余位置只要有效权重不为 1，加载器就会拒绝。[独立编码示例](api.md#to_ir_messages)可以在训练之外检查分数权重。
+编码器会保留 `[0, 1]` 范围内的逐消息权重。使用二值监督时，用 0 屏蔽回复，用 1 监督回复。检查移位后的标签时忽略 `-100`。[独立编码示例](api.md#to_ir_messages)可在训练之外检查分数权重。
 
 ### `train_on_inputs=True`
 
@@ -257,7 +257,7 @@ Qwen3 的 `message_mask` 使用原生 `tokenize_sample` 校验思考参数、历
 
 Qwen3 助手正文、思考正文及每个完整工具调用按生效消息权重乘块倍率。显式 `weight`（0–1）优先，否则使用 `type_overrides.text`、`.thinking` 或 `.tool_use`（默认 1，支持 3 等非负有限倍率）。`manual` 保留消息权重，`auto` 按角色解析。零权重屏蔽标签。思考协议标记与停符沿用消息权重；合并的同类正文块不能使用不同倍率。
 
-**仅用于检查 Grain 数据处理。** 请勿将此例用于 `full_preload` 训练。在 Grain 的 `kimi_vl` 单轮流上设置 `sft_mask_mode="manual"` 和 `message_mask={}`，使样本的倍率生效。下例中，助手消息权重 0.5 乘以文本倍率 0.5，得到正文权重 0.25，停止标记仍为 0.5。此例使用 Grain 专用回复处理。直接调用 `tokenize_sample` 和处理多轮 Kimi 文本时，文本倍率须为 1。
+**仅用于检查 Grain 数据处理。** 在 Grain 的 `kimi_vl` 单轮流上设置 `sft_mask_mode="manual"` 和 `message_mask={}`，使样本的倍率生效。下例中，助手消息权重 0.5 乘以文本倍率 0.5，得到正文权重 0.25，停止标记仍为 0.5。此例使用 Grain 专用回复处理。直接调用 `tokenize_sample` 和处理多轮 Kimi 文本时，文本倍率须为 1。
 
 ```json
 {
@@ -581,11 +581,33 @@ def tokenize_sample(
 
 ### Kimi-VL 纯文本
 
-这条单轮对话使用 `family="kimi_vl"` 和手动掩码。助手消息权重 1 表示监督该回答。本节其余示例展示其他编码器支持的消息结构。
+这条单轮对话使用 `family="kimi_vl"` 和手动掩码。助手消息权重 1 表示监督该回答。
 
 ```json
 {"messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4", "weight": 1.0}]}
 ```
+
+### Kimi-VL 单轮推理 SFT
+
+助手依次提供 `ThinkingBlock` 和 `TextBlock`。只填内容。数据流会自动加上 `◁think▷…◁/think▷`，预先写入这些标记或 `<think>…</think>` 会导致整条样本被拒绝。
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "Solve 2+2."},
+    {"role": "assistant", "blocks": [
+      {"type": "thinking", "text": "Two pairs make four."},
+      {"type": "text", "text": "\\boxed{4}"}
+    ]}
+  ]
+}
+```
+
+逐条检查时，在 `StreamConfig` 中设置 `data_type="messages"`、`family="kimi_vl_thinking_2506"`、`tokenizer_name="kimi_vl"`、`pack_strategy="no_pack"`、`sft_mask_mode="manual"`、`message_mask={}` 和 `add_bos_eos=False`。Grain 通过 [`process_window` 和 `_kimi_chat`](../../titaninfra/data/grain_documents.py) 编码。
+
+训练只接受二值掩码。本例屏蔽用户提示和助手角色前缀，监督思考、正文和一个 `<|im_end|>`。改用 `message_mask={"type_overrides": {"thinking": 0}}` 可保留思考及其标记作为输入，并屏蔽相应标签。
+
+`family` 选择消息格式，`hf_ckpt_path` 选择初始权重。从 `Kimi-VL-A3B-Instruct` 开始训练推理格式仍属实验。后续 GRPO 使用 `kimi_vl` 渲染提示，保留原始采样 ID 和逐 token 行为 logprob。只在判分时提取最终答案。
 
 ### 推理 SFT
 

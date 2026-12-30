@@ -1,11 +1,11 @@
-"""Contract tests for ``titaninfra.rl.services.trainer.TrainerService`` (plan 2026-11-28-rl-sync-p2.md Task 5).
+"""Contract tests for ``titaninfra.rl.services.trainer.RLTrainerService`` (plan 2026-11-28-rl-sync-p2.md Task 5).
 
 The production module has since landed; this file remains the executable
 contract pinning its behavior.
 
 Expected public surface (``titaninfra.rl.services.trainer``):
 
-* ``TrainerService(config: RLConfig, hf_ckpt_path: str, *, engine_factory=None,
+* ``RLTrainerService(config: RLConfig, hf_ckpt_path: str, *, engine_factory=None,
   batcher_factory=None, weight_client_factory=None, transfer_factory=None,
   group_bridge=None)``. The five factories are keyword-only test seams; their
   defaults are the real builders and must lazily import torch/torchtitan/vLLM
@@ -29,7 +29,7 @@ Service contract pinned here:
 
 * async ``initialize()`` drives the real upstream call points in order:
   ``engine_factory(config, hf_ckpt_path)`` (constructs the uninitialized
-  ``TitanInfraTrainingEngine`` on the pretrain spec path — model spec /
+  ``TrainingEngine`` on the pretrain spec path — model spec /
   FSDP/EP/QK-Clip preserved), then ``engine.initialize(hf_assets_path=...,
   extra_states={"resume": <stateful>})``, then ``engine.load_checkpoint()``;
   the upstream ``Batcher`` is built in-process with ``rdma_min_tensor_bytes=
@@ -155,7 +155,7 @@ import json
 import logging
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -179,8 +179,8 @@ from titaninfra.config import (
     VLLMWeightConfig,
 )
 from titaninfra.rl.services.trainer import (
+    RLTrainerService,
     StaleVersionError,
-    TrainerService,
     TrainerStateError,
     TrainStepResult,
     VLLMWeightSyncClientAdapter,
@@ -879,7 +879,7 @@ def _make_service(
     engine_pp: int = 1,
     microbatch_payloads=None,
 ):
-    """Build a TrainerService wired to recording fakes; returns all fakes."""
+    """Build a RLTrainerService wired to recording fakes; returns all fakes."""
     ckpt_root = str(tmp_path / "rl-ckpt")
     if config is None:
         config = _config(train=_train(ckpt_subdir=ckpt_root))
@@ -990,7 +990,7 @@ def _make_service(
         service_kwargs["group_bridge"] = group_bridge
     if generator_configs is not None:
         service_kwargs["generator_configs"] = generator_configs
-    service = TrainerService(
+    service = RLTrainerService(
         config,
         hf_ckpt_path,
         **service_kwargs,
@@ -1088,17 +1088,17 @@ def test_real_engine_factory_wires_titaninfra_engine_and_grpo_loss():
     factory = _function_node(tree, "_default_engine_factory")
     names = _names_in(factory)
     # The engine base is selected by the replay-aware helper (R3 Task 4): the
-    # legacy base name lives there, the factory consumes the selection.
+    # shared base lives there, the factory consumes the selection.
     helper_names = _names_in(_function_node(tree, "_select_engine_base"))
     assert "_select_engine_base" in names
-    assert "TitanInfraTrainingEngine" in helper_names, "must reuse titaninfra.engine.train_step.TitanInfraTrainingEngine"
+    assert "TrainingEngine" in helper_names, "must reuse titaninfra.engine.train_step.TrainingEngine"
     assert "_default_loss_config" in names
     loss_names = _names_in(_function_node(tree, "_default_loss_config"))
     assert "GRPOLoss" in loss_names, "must wire the upstream GRPOLoss"
     assert "clip_eps" in loss_names, "must pass the recipe clip_epsilon into GRPOLoss.Config"
     # The service drives the engine directly: no root Trainer.train loop, no RL
     # dataloader, no external-RL-framework/torchstore transport.
-    assert "TitanInfraTrainer" not in names
+    assert "OfflineTrainer" not in names
     assert "build_dataloader" not in names
     assert "torchstore" not in names and "verl" not in names
 
@@ -1132,9 +1132,9 @@ def test_precision_goes_to_the_engine_constructor_not_engine_config():
     config_calls = [
         call
         for call in _calls_named(factory, "Config")
-        if _dotted_name(call) == "TrainingEngine.Config"
+        if _dotted_name(call) == "TorchTitanTrainingEngine.Config"
     ]
-    assert config_calls, "TrainingEngine.Config call not found in the real factory"
+    assert config_calls, "TorchTitanTrainingEngine.Config call not found in the real factory"
     assert all(
         keyword.arg != "precision" for keyword in config_calls[0].keywords
     ), "precision must not be passed to TrainingEngine.Config (no such field)"
@@ -1563,14 +1563,21 @@ def test_initialize_fails_when_vision_scope_covers_nothing(monkeypatch, tmp_path
 def test_private_qwen3_trainer_checks_single_file_before_its_first_publication(monkeypatch, tmp_path, damage, fused):
     from unittest.mock import Mock
 
-    from titaninfra.config import FusedSwiGLU, KernelConfig
+    from tests.rl.public_config_fixtures import _generator
+    from titaninfra.config import FusedSwiGLU, KernelConfig, RendererConfig
     from titaninfra.rl.backends import qwen3_weights
     from titaninfra.rl.services import kernel_binding
     from titaninfra.rl.weights.hf_source import ExportScope
 
     config = _config(
-        model=_model(name="qwen3/0.6B", dp_shard=1, param_dtype="fp32"),
-        weights=VLLMWeightConfig(backend="sparse_nccl" if damage == "sparse" else "nccl"),
+        model=_model(
+            name="qwen3/0.6B", dp_shard=1, param_dtype="fp32", attn_backend="varlen", attn_mask_type="block_causal"
+        ),
+        renderer=RendererConfig(family="qwen3"),
+        generator=_generator(
+            stop_token_ids=(151645, 151643), enforce_eager=True, enable_prefix_caching=False, async_scheduling=False
+        ),
+        weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
         train=_train(freeze_params=()),
         resources=DisjointGPUConfig(trainer_gpus=1, generator_gpus=1, rollout_workers=1, max_concurrent_rollouts=8),
     )
@@ -1578,14 +1585,16 @@ def test_private_qwen3_trainer_checks_single_file_before_its_first_publication(m
         monkeypatch, tmp_path, config=config, named_parameters={"layers.0.attention.wq.weight": True}
     )
     verify = Mock(return_value=None if damage == "binding" else {"rank": 0})
-    # The synthetic checkpoint isolates the publication inventory from chat admission.
-    monkeypatch.setattr("titaninfra.rl.numerics.verify_qwen3_worker", lambda *_: None)
+    def load_checkpoint():
+        # Simulate a bad binding after preflight. Keep all admission checks live.
+        if damage == "sparse":
+            object.__setattr__(config, "weights", VLLMWeightConfig(backend="sparse_nccl"))
+        return damage != "load"
+
     monkeypatch.setattr(kernel_binding, "verify_trainer_kernels", verify)
-    monkeypatch.setattr(fakes.engine, "load_checkpoint", Mock(return_value=damage != "load"))
+    monkeypatch.setattr(fakes.engine, "load_checkpoint", load_checkpoint)
     if fused:
-        # Exercise the private publication path inside the independent public gate.
         config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
-        monkeypatch.setattr(_service_module(), "validate_rl_kernel_overrides", lambda *_: None)
     scope = ExportScope(trainable_prefixes=("model.",), frozen_prefixes=(), revision=str(tmp_path / "hf-ckpt"))
     keys = ("model.embed_tokens.weight",)
     inventory = Mock(return_value=(scope, keys))
@@ -2452,6 +2461,128 @@ def test_publish_rejects_version_that_was_not_committed(monkeypatch, tmp_path):
     with pytest.raises(StaleVersionError):
         _run(service.publish_weights(version + 1))
     assert fakes.transfer.send_calls == 0
+
+
+def _draft_service(monkeypatch, tmp_path, *, online, supervised=True):
+    """Keep the real detached draft commit and receipt, without loading decoder weights."""
+    from titaninfra.config.mtp import DSparkConfig
+    from titaninfra.rl.services.inkling2_mtp import OnlineDraft
+
+    monkeypatch.setenv("RANK", "0")
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    draft = OnlineDraft(DSparkConfig(raw_model_path=str(tmp_path)))
+
+    def update(model, groups, taps, version):
+        draft.receipt(version)
+        draft.pending = supervised
+        return {}
+
+    monkeypatch.setattr(draft, "capture", lambda *args: nullcontext())
+    monkeypatch.setattr(draft, "update", update)
+    fakes.service._mtp = draft
+    fakes.exports = []
+    if online:
+        def export(actual, version):
+            fakes.exports.append(version)
+            return {"draft_receipt": actual.receipt(version)}
+
+        fakes.service._draft_binding = SimpleNamespace(export=export, recipe_sha256=draft.identity)
+    return fakes
+
+
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("supervised", [False, True])
+def test_draft_publish_requires_joint_commit(monkeypatch, tmp_path, online, supervised):
+    fakes = _draft_service(monkeypatch, tmp_path, online=online, supervised=supervised)
+    service = fakes.service
+    result = _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert result.policy_version == service._version == fakes.engine.num_completed_steps == 1
+    assert result.metrics["mtp/version"] == int(supervised)
+    receipt = _run(service.publish_weights(1))
+    assert receipt.policy_version == 1
+    assert fakes.transfer.send_calls == 1
+    assert fakes.exports == ([1] if online else [])
+    if online:
+        assert receipt.draft_export["draft_receipt"] == service._mtp.receipt(1)
+    else:
+        assert not hasattr(receipt, "draft_export")
+
+
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_draft_commit_blocks_old_and_new_publication(monkeypatch, tmp_path, online, partial):
+    fakes = _draft_service(monkeypatch, tmp_path, online=online)
+    service = fakes.service
+    commit = service._mtp.commit
+
+    def fail_commit(version):
+        assert fakes.engine.num_completed_steps == version == 1
+        assert service._version == 0
+        if partial:
+            commit(version)
+        raise RuntimeError("draft commit interrupted")
+
+    monkeypatch.setattr(service._mtp, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="draft commit interrupted"):
+        _run(service.train(_admitted_groups(fakes), expected_version=0))
+    assert service._version == 0
+    assert fakes.engine.num_completed_steps == 1
+    with pytest.raises(TrainerStateError, match="engine step"):
+        _run(service.publish_weights(0))
+    with pytest.raises(StaleVersionError):
+        _run(service.publish_weights(1))
+    assert not fakes.transfer_factory_calls
+    assert not fakes.transfer.send_calls
+    assert not fakes.exports
+
+
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("failure", ["pending", "failed"])
+def test_draft_publish_rechecks_committed_state_on_reused_channels(monkeypatch, tmp_path, online, failure):
+    fakes = _draft_service(monkeypatch, tmp_path, online=online)
+    service = fakes.service
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    _run(service.publish_weights(version))
+    setattr(service._mtp, failure, True)
+    with pytest.raises(RuntimeError, match="committed state"):
+        _run(service.publish_weights(version))
+    assert fakes.transfer.send_calls == 1
+    assert fakes.exports == ([1] if online else [])
+
+
+def test_online_draft_publish_checks_controller_binding_before_target_send(monkeypatch, tmp_path):
+    fakes = _draft_service(monkeypatch, tmp_path, online=True)
+    version = _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    fakes.service._draft_binding.recipe_sha256 = "0" * 64
+    with pytest.raises(TrainerStateError, match="recipe differs from the controller"):
+        _run(fakes.service.publish_weights(version))
+    assert not fakes.transfer_factory_calls
+    assert not fakes.transfer.send_calls
+    assert not fakes.exports
+
+
+@pytest.mark.parametrize("failure", ["stale", "remote", "mismatch"])
+def test_draft_publish_agrees_before_any_rank_sends(monkeypatch, tmp_path, failure):
+    fakes = _draft_service(monkeypatch, tmp_path, online=False)
+    service = fakes.service
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    receipt = service._mtp.receipt(version)
+    if failure == "stale":
+        service._version = 0
+
+    def gather(rows, local):
+        rows[0] = local
+        peer = dict(receipt, draft_version=0) if failure == "mismatch" else receipt
+        rows[1] = ((version, peer), "uncommitted draft" if failure == "remote" else None)
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    reason = {"stale": "rank 0: StaleVersionError", "remote": "rank 1: uncommitted draft", "mismatch": "disagree"}
+    with pytest.raises(TrainerStateError, match=reason[failure]):
+        _run(service.publish_weights(version))
+    assert not fakes.transfer_factory_calls
+    assert not fakes.transfer.send_calls
 
 
 def test_publish_failure_propagates_without_committing(monkeypatch, tmp_path):
@@ -3717,15 +3848,18 @@ def test_optimizer_builder_calls_match_the_public_signature():
         "model_spec",
         "streams",
         "stage",
+        "rl_mtp",
+        "saved_matrix_layout",
     )
     assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
     assert all(parameter.default is None for parameter in parameters[2:])
+    assert all(parameter.kind is inspect.Parameter.KEYWORD_ONLY for parameter in parameters[4:])
 
     train_config, param_groups = object(), []
     model_config, model_spec = object(), object()
     signature.bind(train_config, param_groups)
     signature.bind(train_config, param_groups, model_config, model_spec=model_spec)
-    signature.bind(train_config, param_groups, model_config, model_spec=model_spec, stage="rl")
+    signature.bind(train_config, param_groups, model_config, model_spec=model_spec, stage="rl", rl_mtp=None)
 
     paths = (
         _service_source_path(),
@@ -3743,11 +3877,12 @@ def test_optimizer_builder_calls_match_the_public_signature():
                 )
                 keywords = [keyword.arg for keyword in node.keywords]
                 if path == _service_source_path():
-                    assert set(keywords) == {"model_spec", "stage"}
+                    assert set(keywords) == {"model_spec", "stage", "rl_mtp"}
+                    assert ast.unparse(next(kw.value for kw in node.keywords if kw.arg == "rl_mtp")) == "config.mtp"
                     stage = next(kw.value for kw in node.keywords if kw.arg == "stage")
                     assert ast.literal_eval(stage) == "rl"
                 else:
-                    assert set(keywords) == {"model_spec", "streams"}
+                    assert set(keywords) == {"model_spec", "streams", "saved_matrix_layout"}
                 calls += 1
     assert calls == 2
 
@@ -3826,7 +3961,7 @@ REMOTE_PUBLISH_CASE_ID = "P0-TRAINER-SERVICE-PUBLISH"
     )
 )
 def test_real_two_trainer_ranks_publish_remote_case():
-    """Remote-only acceptance reservation for TrainerService.publish_weights.
+    """Remote-only acceptance reservation for RLTrainerService.publish_weights.
 
     Preconditions (run by the external GPU smoke harness in a later round):
     torchrun with 2 trainer ranks building the upstream ``kimi_k2_7/Kimi-VL-A3B`` spec

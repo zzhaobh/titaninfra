@@ -66,7 +66,7 @@ Pinned public surface:
   finish in time is recorded as a failure and the rest are still attempted.
 * ``TrainerServiceFactory(config, hf_ckpt_path)`` — frozen, picklable factory
   shipped as the multi-rank ``TrainerActor`` spawn argument; every rank
-  unpickles it and builds its own ``TrainerService`` through ``.build()``.
+  unpickles it and builds its own ``RLTrainerService`` through ``.build()``.
 * Joint resume: after ``trainer.initialize`` the runtime reads
   ``TrainerActor.resume_state.call()`` and unwraps rank 0's record
   (``{"policy_version": N, "data_cursor": ..., "step_serial": ...,
@@ -145,7 +145,7 @@ from titaninfra.rl.runtime.monarch import (
 )
 from titaninfra.rl.scheduling.controller import RunState, StepResult, SyncController
 from titaninfra.rl.services.rollout_router import RolloutGroupRouter
-from titaninfra.rl.services.trainer import TrainerService
+from titaninfra.rl.services.trainer import RLTrainerService
 from titaninfra.rl.types import (
     Completion,
     Rollout,
@@ -3486,9 +3486,9 @@ def test_trainer_service_factory_builds_a_fresh_service_per_rank():
     config = _make_config()
     factory = TrainerServiceFactory(config, _HF_CKPT_PATH)
     first = factory.build()
-    second = factory.build()
-    assert isinstance(first, TrainerService)
-    assert isinstance(second, TrainerService)
+    second = pickle.loads(pickle.dumps(factory)).build()
+    assert isinstance(first, RLTrainerService)
+    assert isinstance(second, RLTrainerService)
     assert first is not second
 
 

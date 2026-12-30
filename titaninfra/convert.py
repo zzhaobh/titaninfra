@@ -4,7 +4,6 @@ to_hf exports DCP to HF; from_hf imports HF weights into DCP. Model registry
 and state-dict adapters define weight mappings, while DCP storage readers and
 writers handle serialization."""
 
-import importlib
 import json
 import logging
 import tempfile
@@ -50,19 +49,39 @@ def _verify_hf(path: Path, expected: dict) -> None:
         raise ValueError(f"Missing tensor in HF storage: {min(missing)}")
 
 
-def _conversion_model(family: str, flavor: str, assets_path: str):
+def _conversion_model(family: str, flavor: str, assets_path: str, *, dcp_path: str | None = None):
     import torch
+    import torch.distributed.checkpoint as dcp
     from torchtitan.config.parallelism import ParallelismConfig
 
-    module = _import_model_module(family)
-    if hasattr(module, "model_registry"):
-        spec = module.model_registry(flavor)
-    elif hasattr(module, "build_model_config"):
-        spec = module.build_model_config(flavor, parallelism=ParallelismConfig())
-    else:
-        raise AttributeError(f"模型家族 {family} 模块既无 model_registry 也无 build_model_config。")
+    from titaninfra.models import load_family_module, load_model_spec
+
+    module = load_family_module(family)
+    spec = load_model_spec(family, flavor, parallelism=ParallelismConfig())
     config = getattr(spec, "model", spec)
     bind_override(config, family, assets_path)
+    # DCP selects only requested keys. Inspect the source before building that
+    # selection so conversion cannot silently discard trained prediction layers.
+    hf = dcp_path is None
+    mtp_enabled = False
+    source_adapter = None
+    if detect := getattr(module, "has_mtp_weights", None):
+        if hf:
+            # Inspect the logical keys that DCP will load. Physical shards can
+            # include packing and scale tensors consumed by the family reader.
+            owner = getattr(config, "_owner", None)
+            adapter_cls = getattr(owner, "state_dict_adapter_cls", None) or getattr(spec, "state_dict_adapter", None)
+            if adapter_cls is None:
+                raise RuntimeError(f"模型 {family}/{flavor} 无法在加载前验证预测层权重。")
+            source_adapter = adapter_cls(config, assets_path)
+            reader = source_adapter.get_hf_storage_reader(assets_path, from_quantized=False)
+        else:
+            reader = dcp.FileSystemReader(dcp_path)
+        source_keys = reader.read_metadata().state_dict_metadata.keys()
+        mtp_enabled = detect(config, source_keys, hf=hf)
+        if mtp_enabled:
+            config = module.enable_mtp(config, flavor=flavor)
+            source_adapter = None
     adapter = getattr(getattr(config, "_owner", None), "state_dict_adapter_cls", None)
     if validate := getattr(adapter, "validate_hf_assets", None):
         validate(config, Path(assets_path))
@@ -71,7 +90,16 @@ def _conversion_model(family: str, flavor: str, assets_path: str):
     adapter_cls = getattr(model, "state_dict_adapter_cls", None) or getattr(spec, "state_dict_adapter", None)
     if adapter_cls is None:
         raise RuntimeError(f"模型 {family}/{flavor} 的 state_dict_adapter 为 None，无法转换。")
-    return model, adapter_cls(config, assets_path)
+    adapter = source_adapter if source_adapter is not None else adapter_cls(config, assets_path)
+    state = model.state_dict()
+    if hf:
+        state = adapter.to_hf(state)
+    if mtp_enabled:
+        if detect(config, source_keys - state.keys(), hf=hf):
+            raise ValueError("Unexpected MTP tensors in checkpoint")
+        if detect(config, state.keys() - source_keys, hf=hf):
+            raise ValueError("Missing MTP tensors in checkpoint")
+    return model, adapter, state
 
 
 def to_hf(
@@ -131,8 +159,7 @@ def to_hf(
         f"  HF assets：{hf_assets_path}"
     )
 
-    model, sd_adapter = _conversion_model(family, flavor, str(hf_assets_path_obj))
-    state_dict = model.state_dict()
+    model, sd_adapter, state_dict = _conversion_model(family, flavor, str(hf_assets_path_obj), dcp_path=dcp_path)
     logger.info(f"加载 DCP checkpoint: {dcp_path}")
     try:
         dcp.load(state_dict, checkpoint_id=str(dcp_path))
@@ -189,6 +216,8 @@ def to_hf(
             export_encoder(ready, plan)
         else:
             _copy_hf_assets(hf_assets_path_obj, ready)
+        if finalize := getattr(sd_adapter, "finalize_hf_export", None):
+            finalize(ready)
         _verify_hf(ready, hf_state_dict)
         ready.rename(dest)
 
@@ -211,9 +240,8 @@ def from_hf(
     output_path_obj = Path(output_path)
     dest = _check_output(output_path_obj, Path(hf_path))
     logger.info(f"转换 HF → DCP：{hf_path} → {output_path_obj}（模型：{model_name}）")
-    model, sd_adapter = _conversion_model(family, flavor, str(hf_path))
+    model, sd_adapter, hf_state_dict = _conversion_model(family, flavor, str(hf_path))
     reader = sd_adapter.get_hf_storage_reader(str(hf_path), from_quantized=False)
-    hf_state_dict = sd_adapter.to_hf(model.state_dict())
     logger.info(f"加载 HF checkpoint: {hf_path}")
     try:
         dcp.load(hf_state_dict, storage_reader=reader)
@@ -246,18 +274,6 @@ def from_hf(
 
     logger.info(f"✅ 转换完成：{output_path_obj}")
     return str(output_path_obj)
-
-
-def _import_model_module(family: str):
-    """Import a family registry, trying TitanInfra before TorchTitan."""
-    for pkg in (f"titaninfra.models.{family}", f"torchtitan.models.{family}"):
-        try:
-            return importlib.import_module(pkg)
-        except ModuleNotFoundError:
-            continue
-    raise ModuleNotFoundError(
-        f"找不到模型 '{family}' 的 registry。请确认 titaninfra.models.{family} 或 torchtitan.models.{family} 已安装。"
-    )
 
 
 def _parse_model_name(model_name: str) -> tuple[str, str]:

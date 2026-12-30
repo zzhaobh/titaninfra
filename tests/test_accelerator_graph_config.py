@@ -3,28 +3,32 @@ from types import SimpleNamespace
 import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
+from titaninfra.config import StreamConfig
 from titaninfra.config._execution import resolve_execution
 
 
-def _should_disable(model_spec, ep):
-    model = make_test_model_config(name="deepseek_v3/16B", ep=ep)
-    train = make_test_train_config(data_loading="full_preload")
-    result = resolve_execution(train, model, model_spec=model_spec, graphs_supported=True)
-    assert result.reason
-    return result.disable_accelerator_graphs
+def _bound_graph(model_spec):
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
+    train = make_test_train_config(steps=4, grain_end_policy="infinite")
+    text = StreamConfig(local="train", tokenizer_name="qwen3", pack_strategy="hard_truncate")
+    return resolve_execution(train, model, model_spec=model_spec, streams=[text], graphs_supported=True)
 
 
 def test_multimodal_models_disable_accelerator_graphs():
+    assert _bound_graph(SimpleNamespace(multimodal_encoder_fqns=())).mode == "all_groups"
     model_spec = SimpleNamespace(multimodal_encoder_fqns=("vision_encoder",))
-    assert _should_disable(model_spec, 1) is True
+    result = _bound_graph(model_spec)
+    assert result.disable_accelerator_graphs and "multimodal_encoder_fqns" in result.reason
 
 
 def test_multimodal_owner_class_disables_accelerator_graphs():
     model_spec = SimpleNamespace(_owner=SimpleNamespace(multimodal_encoder_fqns=("vision_encoder",)))
-    assert _should_disable(model_spec, 1) is True
+    assert _bound_graph(model_spec).disable_accelerator_graphs
     model_spec.multimodal_encoder_fqns = ()
-    assert _should_disable(model_spec, 1) is True
-    assert _should_disable(SimpleNamespace(_owner=SimpleNamespace(vision_parameter_layout=object())), 1)
+    assert _bound_graph(model_spec).disable_accelerator_graphs
+    layout = SimpleNamespace(_owner=SimpleNamespace(vision_parameter_layout=object()))
+    result = _bound_graph(layout)
+    assert result.disable_accelerator_graphs and "vision tower" in result.reason
 
 
 @pytest.mark.parametrize(
@@ -38,6 +42,7 @@ def test_kimi_vl_disables_capture_even_for_text_before_starting_a_worker(monkeyp
     from titaninfra.engine import pretrain
 
     model = make_test_model_config(name=name, ep=1)
+    # Grain rejects these decoders before the model-specific graph check.
     train = make_test_train_config(data_loading="full_preload")
     decision = resolve_execution(train, model)
     assert decision.disable_accelerator_graphs and reason in decision.reason
@@ -71,6 +76,7 @@ def test_graph_preflight_agrees_with_the_bound_model_class(family, flavor, owner
     model = make_test_model_config(name=f"{family}/{flavor}")
     spec = _load_model_spec(family, flavor, seq_len=512)
     assert spec._owner.__name__ == owner
+    # This matrix includes text-only MoE controls outside Grain graph admission.
     train = make_test_train_config(data_loading="full_preload", seq_len=512)
     result = resolve_execution(train, model, model_spec=spec, graphs_supported=True)
     assert result.disable_accelerator_graphs is vision
@@ -86,6 +92,10 @@ def test_graph_preflight_agrees_with_the_bound_model_class(family, flavor, owner
 
 
 def test_text_only_models_only_disable_accelerator_graphs_for_ep():
+    # The shared EP guard is only reached after loader-specific checks.
+    train = make_test_train_config(data_loading="full_preload")
     model_spec = SimpleNamespace(multimodal_encoder_fqns=())
-    assert _should_disable(model_spec, 1) is False
-    assert _should_disable(model_spec, 2) is True
+    model = make_test_model_config(name="deepseek_v3/16B")
+    assert resolve_execution(train, model, model_spec=model_spec, graphs_supported=True).mode == "all_groups"
+    result = resolve_execution(train, model.model_copy(update={"ep": 2}), model_spec=model_spec, graphs_supported=True)
+    assert result.disable_accelerator_graphs and "model.ep" in result.reason

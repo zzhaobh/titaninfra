@@ -8,13 +8,12 @@
 
 Only the discrete expert selection is substituted. Real token rows return the
 recorded IDs from the active microbatch ``ReplayState`` verbatim — including
-repeated IDs and all-expert-0 rows, which are legal rollout data and must
-never be treated as padding or as a capture failure; rows whose recorded
-top-k is all ``-1`` or that ``padding_mask_T`` marks as padding keep the
-router's own current top-k. The upstream ``TokenChoiceTopKRouter.forward`` then gathers the
-CURRENT gate scores at those IDs and applies the existing score function,
-route normalization, route scaling and bias semantics, so gate gradients
-stay on the live parameters and no upstream source is modified.
+repeated IDs and all-expert-0 rows on the original Kimi and Mini paths.
+Both keep native choices for rows marked by the padding mask or all -1 IDs.
+Fixed-action V4 requires agreement between the two padding signals and
+checks every captured hash route against the frozen per-token table.
+The upstream forward gathers current gate scores at the selected IDs and
+applies the existing normalization and scaling. Bias affects selection only.
 
 For looped models (e.g. ``inkling2_loop``) the same physical router executes
 once per loop pass with different inputs and therefore different experts.
@@ -32,9 +31,97 @@ from dataclasses import dataclass
 import torch
 
 from titaninfra.models.deepseek_v3.moe import DeepSeekV3Router
-from titaninfra.rl.expert_replay.state import current_replay_state
+from titaninfra.models.deepseek_v4.moe import DeepSeekV4Router
+from titaninfra.rl.expert_replay.state import ReplayState, current_replay_state
 
 __all__ = ["ExpertReplayRouter"]
+
+
+def _require_rows(condition: torch.Tensor, message: str) -> None:
+    """Keep device checks on stream, avoiding a D2H or dynamic gather per visit."""
+    valid = condition.all()
+    if valid.is_cuda:
+        torch._assert_async(valid, message)
+    elif not bool(valid):
+        raise ValueError(message)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayVisit:
+    state: ReplayState
+    layer: int
+    slot: int
+    recorded: torch.Tensor
+    padding: torch.Tensor
+
+    def consume(self, native: torch.Tensor) -> torch.Tensor:
+        if (
+            not isinstance(native, torch.Tensor)
+            or native.shape != self.recorded.shape
+            or native.device != self.recorded.device
+        ):
+            raise ValueError("native/replay id shape or device mismatch")
+        self.state.mark_visit_consumed(self.layer, self.slot)
+        if self.state.compare_native_routes:
+            self.state.note_native_route_rows(self.slot, native, self.recorded.masked_fill(self.padding[:, None], -1))
+        # Only IDs cross this boundary. The original forward gathers live,
+        # unbiased scores and applies the router's normalization and scale.
+        return torch.where(self.padding[:, None], native, self.recorded)
+
+
+def _recorded_visit(
+    scores: torch.Tensor,
+    layer: int,
+    slots: tuple[int, ...],
+    top_k: int,
+    num_experts: int,
+    padding: torch.Tensor | None,
+    *,
+    fixed_layers: int | None = None,
+) -> _ReplayVisit:
+    state = current_replay_state()
+    if state is None:
+        raise RuntimeError(
+            "ExpertReplayRouter requires an active expert replay state; "
+            "replay is only valid inside titaninfra.rl.expert_replay.state.activate_replay()."
+        )
+    tokens = scores.shape[0]
+    routes = state.routes
+    if routes.shape[0] != tokens:
+        raise ValueError(f"recorded routes hold {routes.shape[0]} token rows but the router received {tokens} tokens.")
+    if routes.shape[2] != top_k:
+        raise ValueError(f"recorded routes carry top-k {routes.shape[2]} but this router selects top-k {top_k}.")
+    if routes.device != scores.device:
+        raise ValueError(f"recorded routes live on {routes.device} but the router scores live on {scores.device}.")
+    if padding is not None:
+        if not isinstance(padding, torch.Tensor) or padding.dtype != torch.bool:
+            raise ValueError("padding_mask_T must be a boolean tensor when provided.")
+        if padding.shape != (tokens,) or padding.device != scores.device:
+            raise ValueError(
+                f"padding_mask_T must have shape ({tokens},) on {scores.device}, got {tuple(padding.shape)}."
+            )
+    slot = state.peek_visit_slot(layer, slots)
+    ids = routes[:, slot, :].long()
+    missing = (ids == -1).all(dim=-1)
+    _require_rows(
+        missing | (ids >= 0).all(dim=-1),
+        "recorded expert ids must be all -1 (padding row) or all non-negative.",
+    )
+    _require_rows(
+        ids < num_experts, f"recorded expert ids must be < num_experts ({num_experts}); found out-of-range ids."
+    )
+    if fixed_layers is not None:
+        if routes.shape[1] != fixed_layers or state.expected_layer_indices != tuple(range(fixed_layers)):
+            raise ValueError("fixed replay requires one route column per physical layer")
+        if state.consumed_layer_indices != tuple(range(layer)):
+            raise ValueError("fixed replay requires consumption in absolute layer order")
+        # A missing capture must never turn into a native choice on a real
+        # token. The V4 wire has distinct top-k IDs on every such row.
+        aligned = ~missing if padding is None else missing == padding
+        _require_rows(aligned, "fixed replay capture/padding mismatch")
+        distinct = ids.sort(dim=-1).values.diff(dim=-1).ne(0).all(dim=-1)
+        _require_rows(missing | distinct, "fixed replay requires distinct expert IDs on real rows")
+    return _ReplayVisit(state, layer, slot, ids, missing if padding is None else missing | padding)
 
 
 class ExpertReplayRouter(DeepSeekV3Router):
@@ -81,81 +168,65 @@ class ExpertReplayRouter(DeepSeekV3Router):
         expert_bias_E: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
-        state = current_replay_state()
-        if state is None:
-            raise RuntimeError(
-                "ExpertReplayRouter requires an active expert replay state; "
-                "replay is only valid inside "
-                "titaninfra.rl.expert_replay.state.activate_replay()."
-            )
-        num_tokens = scores_TE.shape[0]
-        routes_TLK = state.routes
-        if routes_TLK.shape[0] != num_tokens:
-            raise ValueError(
-                f"recorded routes hold {routes_TLK.shape[0]} token rows but the router received {num_tokens} tokens."
-            )
-        if routes_TLK.shape[2] != self.top_k:
-            raise ValueError(
-                f"recorded routes carry top-k {routes_TLK.shape[2]} but this router selects top-k {self.top_k}."
-            )
-        if routes_TLK.device != scores_TE.device:
-            raise ValueError(
-                f"recorded routes live on {routes_TLK.device} but the router scores live on {scores_TE.device}."
-            )
-        padding_mask_T = router_kwargs.get("padding_mask_T")
-        if padding_mask_T is not None:
-            if not isinstance(padding_mask_T, torch.Tensor) or padding_mask_T.dtype != torch.bool:
-                raise ValueError("padding_mask_T must be a boolean tensor when provided.")
-            if tuple(padding_mask_T.shape) != (num_tokens,):
-                raise ValueError(
-                    f"padding_mask_T must have shape ({num_tokens},), got {tuple(padding_mask_T.shape)}."
-                )
-        slot = state.peek_visit_slot(self.replay_layer_index, self._replay_visit_slots)
-        replay_ids_TK = routes_TLK[:, slot, :]
-        recorded_padding_row_T = (replay_ids_TK == -1).all(dim=-1)
-        padding_row_T = (
-            recorded_padding_row_T | padding_mask_T
-            if padding_mask_T is not None
-            else recorded_padding_row_T
-        )
-        real_ids_RK = replay_ids_TK[~recorded_padding_row_T]
-        if real_ids_RK.numel() > 0 and bool((real_ids_RK < 0).any()):
-            raise ValueError(
-                "recorded expert ids must be all -1 (padding row) or all "
-                "non-negative; found a row mixing -1 with real expert ids."
-            )
-        if real_ids_RK.numel() > 0 and bool((real_ids_RK >= self.num_experts).any()):
-            raise ValueError(f"recorded expert ids must be < num_experts ({self.num_experts}); found out-of-range ids.")
-        # Recorded IDs replay verbatim once shape and range validate:
-        # repeated IDs and all-expert-0 rows are legal data, not errors.
-        # Validate-then-mark: an unexpected slot or a repeated consumption
-        # raises here before any upstream gather runs on bad IDs.
-        state.mark_visit_consumed(self.replay_layer_index, slot)
-        native_ids_TK = super()._select_experts(
+        visit = _recorded_visit(
             scores_TE,
-            expert_bias_E,
-            **router_kwargs,
+            self.replay_layer_index,
+            self._replay_visit_slots,
+            self.top_k,
+            self.num_experts,
+            router_kwargs.get("padding_mask_T"),
         )
-        if state.compare_native_routes:
-            replay_ids_for_stats = (
-                replay_ids_TK.masked_fill(padding_mask_T.unsqueeze(-1), -1)
-                if padding_mask_T is not None
-                else replay_ids_TK
+        native = super()._select_experts(scores_TE, expert_bias_E, **router_kwargs)
+        return visit.consume(native)
+
+
+class DeepSeekV4ReplayRouter(DeepSeekV4Router):
+    """Fixed-action receiver for released V4 routers, independent of managed RL.
+
+    A learned route may differ from current top-k. A hash route cannot differ
+    from the frozen table at the actual input token, even in slot order.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV4Router.Config):
+        replay_layers: int
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.replay_layers = config.replay_layers
+
+    def _select_experts(
+        self,
+        scores_TE: torch.Tensor,
+        expert_bias_E: torch.Tensor | None = None,
+        *,
+        input_ids_T: torch.Tensor | None = None,
+        **router_kwargs,
+    ) -> torch.Tensor:
+        visit = _recorded_visit(
+            scores_TE,
+            self.layer_id,
+            (self.layer_id,),
+            self.top_k,
+            self.num_experts,
+            router_kwargs.get("padding_mask_T"),
+            fixed_layers=self.replay_layers,
+        )
+        if self.hash:
+            if self.tid2eid.dtype != torch.int64 or self.tid2eid.shape != (self.vocab_size, self.top_k):
+                raise ValueError("DeepSeek V4 replay requires the original integer tid2eid table")
+            if (
+                not isinstance(input_ids_T, torch.Tensor)
+                or input_ids_T.dtype not in (torch.int32, torch.int64)
+                or input_ids_T.device != scores_TE.device
+                or input_ids_T.shape != (scores_TE.shape[0],)
+            ):
+                raise ValueError("DeepSeek V4 hash replay requires aligned integer input_ids_T")
+            _require_rows((input_ids_T >= 0) & (input_ids_T < self.vocab_size), "invalid token ID for V4 hash replay")
+        native = super()._select_experts(scores_TE, expert_bias_E, input_ids_T=input_ids_T, **router_kwargs)
+        if self.hash:
+            _require_rows(
+                visit.padding | (native == visit.recorded).all(dim=-1),
+                f"DeepSeek V4 hash capture disagrees with tid2eid at layer {self.layer_id}",
             )
-            state.note_native_route_rows(slot, native_ids_TK, replay_ids_for_stats)
-        elif (
-            not isinstance(native_ids_TK, torch.Tensor)
-            or native_ids_TK.shape != replay_ids_TK.shape
-            or native_ids_TK.device != replay_ids_TK.device
-        ):
-            # torch.where would silently broadcast a malformed native selection.
-            raise ValueError("native/replay id shape or device mismatch")
-        # Real rows replay the recorded IDs; padding rows (per recorded -1
-        # rows or upstream padding_mask_T) keep the current native top-k.
-        # Upstream then gathers CURRENT scores at these IDs, so the existing
-        # score_func/route_norm/route_scale/gradient semantics are preserved.
-        return torch.where(
-            padding_row_T.unsqueeze(-1),
-            native_ids_TK,
-            replay_ids_TK.to(torch.int64),
-        )
+        return visit.consume(native)

@@ -12,6 +12,9 @@ _UP = "feed_forward.w13.linear"
 _PROJ = "attention.wo.linear"
 _QKV = "attention.qkv_linear.wqkv.linear"
 _DOWN = "feed_forward.w2.linear"
+_QWEN3_DEFAULTS = [
+    "loss", "fused_binary_activation", "rope", "fp32_to_bf16_split", "score_scale", "residual_sum_and_norm",
+]
 
 
 def _model(**kwargs):
@@ -21,7 +24,7 @@ def _model(**kwargs):
 def _spec(model):
     from titaninfra.engine.pretrain import build_model_spec
 
-    return build_model_spec(model, make_test_train_config(seq_len=64, data_loading="full_preload"))
+    return build_model_spec(model, make_test_train_config(seq_len=64))
 
 
 @pytest.mark.parametrize("mode", ["none", "selective", "full"])
@@ -32,8 +35,8 @@ def test_omitting_regions_preserves_legacy_policies(mode):
     assert not any(key.endswith("_regions") for key in model.model_dump())
     expected = {"none": None, "selective": DefaultActivationRematConfig(), "full": FullActivationRematConfig()}
     assert model.to_torchtitan_activation_checkpoint_config() == expected[mode]
-    # This family has always supplied its own list even with compile=False.
-    assert _spec(model).local_compile.regions == ["loss", "fused_binary_activation", "rope", "fp32_to_bf16_split"]
+    # An omitted request preserves the factory list even with compile=False.
+    assert _spec(model).local_compile.regions == _QWEN3_DEFAULTS
 
 
 @pytest.mark.parametrize(
@@ -49,10 +52,13 @@ def test_omitting_regions_preserves_legacy_policies(mode):
         ({"ac_recompute_regions": [_UP], "ac_offload_regions": [_UP]}, "ac_offload_regions.*saved"),
         ({"name": "qwen3/30B-A3B", "ac_save_regions": [_ATTN]}, "model.name"),
         ({"name": "inkling2_loop/Mini", "ac_save_regions": [_UP]}, "ac_save_regions"),
+        ({"name": "inkling2_loop/Mini", "ac_save_regions": [_ATTN], "attn_backend": "varlen"}, "flex"),
         ({"name": "inkling2_loop/Mini", "ac_offload_regions": [_ATTN]}, "ac_offload_regions"),
         ({"local_compile_regions": ["rope"]}, "local_compile_regions.*compile=True"),
         ({"compile": True, "local_compile_regions": []}, "local_compile_regions"),
         ({"compile": True, "local_compile_regions": ["loss"]}, "local_compile_regions"),
+        ({"compile": True, "local_compile_regions": ["score_scale"]}, "local_compile_regions"),
+        ({"compile": True, "local_compile_regions": ["residual_sum_and_norm"]}, "local_compile_regions"),
         ({"compile": True, "local_compile_regions": ["inkling2_block_mix"]}, "local_compile_regions"),
     ],
 )
@@ -73,16 +79,24 @@ def test_reload_copy_and_assignment_revalidate_combinations():
 
 
 @pytest.mark.parametrize("family", ["qwen3", "qwen2_5", "llama3"])
-def test_dense_regions_reach_the_real_block_policy(family):
+@pytest.mark.parametrize("backend", ["flex", "varlen"])
+def test_dense_regions_reach_the_real_block_policy(family, backend):
     import torch
+
+    from titaninfra.engine.pretrain import build_model_spec
 
     model = _model(
         name=f"{family}/debugmodel",
+        attn_backend=backend,
+        attn_mask_type="block_causal",
         compile=True,
         local_compile_regions=["rope"],
         ac_save_regions=[_ATTN, _QKV, _UP, _DOWN],
     )
-    spec = _spec(model)
+    train = make_test_train_config(seq_len=64)
+    assert train.uses_grain
+    validate_region_training(model, train)
+    spec = build_model_spec(model, train)
     assert spec.local_compile.regions == ["rope"]
     spec.layers = spec.layers[:1]
     with torch.device("meta"):
@@ -100,7 +114,7 @@ def test_dense_regions_reach_the_real_block_policy(family):
 def test_compile_uses_the_family_default_unless_regions_are_explicit(enabled):
     dense = _spec(_model(compile=enabled))
     mini = _spec(_model(name="inkling2_loop/Mini", compile=enabled))
-    assert dense.local_compile.regions == ["loss", "fused_binary_activation", "rope", "fp32_to_bf16_split"]
+    assert dense.local_compile.regions == _QWEN3_DEFAULTS
     assert mini.local_compile.regions == (["loss", "fused_binary_activation", "inkling2_block_mix"] if enabled else [])
 
 
@@ -115,7 +129,7 @@ def test_mini_keeps_default_expert_recomputation_and_binds_block_mix():
     policy = model.to_torchtitan_activation_checkpoint_config()
     assert policy.save_regions == ["*"]
     assert policy.recompute_regions == ["*routed_experts.w13.*", _PROJ]
-    with pytest.raises(ValueError, match="train.data_loading"):
+    with pytest.raises(ValueError, match="Mini Grain requires"):
         validate_region_training(model, make_test_train_config(data_loading="streaming"))
 
 
@@ -138,6 +152,54 @@ def test_mini_block_mix_requires_the_implementing_block_on_every_layer():
     assert spec.local_compile.regions == names
 
 
+@pytest.mark.parametrize("backend", ["flex", "varlen"])
+def test_renamed_dense_region_adapter_rechecks_transformed_mask(monkeypatch, backend):
+    from torchtitan.models.common.attention import SlidingWindowFlexInnerAttention
+
+    from titaninfra.config import _decoder
+
+    model = _model(compile=True, attn_backend=backend, local_compile_regions=["rope"], ac_save_regions=[_ATTN])
+    spec = _spec(_model(compile=True, attn_backend=backend))
+    monkeypatch.setattr(_decoder, "region_layout", lambda _: "dense")
+    alias = model.model_copy(update={"name": "fixture/renamed"})
+    train = make_test_train_config(data_loading="streaming")
+    with pytest.raises(ValueError, match="No Grain region adapter"):
+        validate_region_training(alias, train)
+    monkeypatch.setattr(_decoder, "grain_dense_regions", lambda _: True)
+    validate_region_training(alias.model_copy(update={"ac_offload_regions": [_ATTN]}), train)
+    inner = spec.layers[-1].attention.inner_attention
+    spec.layers[-1].attention.inner_attention = SlidingWindowFlexInnerAttention.Config(sliding_window_size=8)
+    original = spec.local_compile
+    with pytest.raises(ValueError, match=rf"full {backend} attention at layers\.7"):
+        apply_model_regions(alias, spec)
+    assert spec.local_compile is original
+    spec.layers[-1].attention.inner_attention = inner
+    apply_model_regions(alias, spec)
+    assert spec.local_compile.regions == ["rope"]
+
+
+@pytest.mark.parametrize(
+    "damage, reason",
+    [("window", "sliding masks"), ("sink", "sink projections"), ("bias", "relative bias"), ("gate", "visits")],
+)
+def test_loop_region_binding_rejects_damaged_recurrent_attention_before_compiling(damage, reason):
+    model = _model(name="inkling2_loop/Mini", compile=True, local_compile_regions=["inkling2_block_mix"])
+    spec = _spec(_model(name=model.name, compile=True))
+    layer = spec.layers[spec.loop.start]
+    if damage == "window":
+        layer.attention.inner_attention.sliding_window_size //= 2
+    elif damage == "sink":
+        layer.attention.wsink = None
+    elif damage == "bias":
+        layer.attention.wr.out_features //= 2
+    else:
+        layer.message_gate = None
+    original = spec.local_compile
+    with pytest.raises(ValueError, match=rf"{reason} at layers\.{spec.loop.start}"):
+        apply_model_regions(model, spec)
+    assert spec.local_compile is original
+
+
 def test_reject_unreachable_region_before_mutating_compiler():
     spec = _spec(_model(compile=True))
     names = list(spec.local_compile.regions)
@@ -148,12 +210,17 @@ def test_reject_unreachable_region_before_mutating_compiler():
     assert spec.local_compile.regions == names
 
 
-def test_only_requested_named_boundaries_reach_the_compiler(monkeypatch):
+@pytest.mark.parametrize("requested", [None, ["rope"]])
+def test_only_requested_named_boundaries_reach_the_compiler(monkeypatch, requested):
+    from torchtitan.components.loss import cross_entropy_loss
     from torchtitan.distributed import local_compile
     from torchtitan.models.common.activation import BinaryActivationFn
+    from torchtitan.models.common.linear.hi_mid_lo_linear import _split_into_bf16_pieces
+    from torchtitan.models.common.linear.linear import scale_rows_by_scores
+    from torchtitan.models.common.norm import residual_sum_and_norm
     from torchtitan.models.common.rope import CosSinRoPE
 
-    spec = _spec(_model(compile=True, local_compile_regions=["rope"]))
+    spec = _spec(_model(compile=True, local_compile_regions=requested))
     seen = []
 
     def record(reference, **kwargs):
@@ -168,7 +235,14 @@ def test_only_requested_named_boundaries_reach_the_compiler(monkeypatch):
     try:
         spec.local_compile.apply()
         assert CosSinRoPE.forward.__wrapped__ in seen
-        assert BinaryActivationFn.__call__.__wrapped__ not in seen
+        for fn in (
+            cross_entropy_loss,
+            BinaryActivationFn.__call__,
+            _split_into_bf16_pieces,
+            scale_rows_by_scores,
+            residual_sum_and_norm,
+        ):
+            assert (fn.__wrapped__ in seen) is (requested is None)
     finally:
         local_compile.LocalCompileConfig().apply()
 
@@ -287,10 +361,10 @@ def test_offload_respects_masked_worker_devices(monkeypatch, offload_recipe):
 
 def test_rl_engine_receives_model_compiler_and_custom_remat(tmp_path, monkeypatch):
     from tests.rl.test_trainer_service import _config, _train
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.services.trainer import _default_engine_factory
 
-    monkeypatch.setattr(TitanInfraTrainingEngine, "_initialize_distributed_runtime", lambda self: None)
+    monkeypatch.setattr(TrainingEngine, "_initialize_distributed_runtime", lambda self: None)
     recipe = _config(
         model=_model(compile=True, local_compile_regions=["fused_binary_activation"], ac_save_regions=[_ATTN]),
         train=_train(

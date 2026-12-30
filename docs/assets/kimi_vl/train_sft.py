@@ -1,4 +1,3 @@
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -36,7 +35,7 @@ streams = [
         local="/data/sft.jsonl",
         stream_id="instruction-messages",
         data_type="messages",
-        proportion=1.0,  # Sampling weight per packed row.
+        proportion=1.0,  # One stream with an explicit step budget.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -52,10 +51,9 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # One local row per rank gives four rows per optimizer update.
+    # Target four full rows of input tokens. Keep the last conversation intact.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
@@ -85,5 +83,7 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)

@@ -170,6 +170,7 @@ def install_dispatch(trainer, train, *, moe=None, sv=None, schedule=None):
     trainer.update_dispatch = dispatcher
     original_step = trainer.train_step
     original_close = processor.close
+    committed_before_failure = None
 
     def should_log(step):
         if not schedule.metrics.enabled:
@@ -180,14 +181,20 @@ def install_dispatch(trainer, train, *, moe=None, sv=None, schedule=None):
 
     @wraps(original_step)
     def train_step(*args, **kwargs):
-        nonlocal first_failure
+        nonlocal first_failure, committed_before_failure
         candidate = engine.num_completed_steps + 1
         dispatcher.begin_update(candidate)
         try:
             result = original_step(*args, **kwargs)
         except BaseException:
+            # Grain advances the optimizer counter before the journal write.
+            # A rejected retry sees that advanced counter. Keep the original
+            # commit boundary for the final scalar drain and SV sample lag.
+            if committed_before_failure is None:
+                committed_before_failure = candidate - 1
             dispatcher.finish_update(False)
             raise
+        committed_before_failure = None
         committed = engine.num_completed_steps == candidate
         dispatcher.finish_update(committed)
         if committed and resource_only and first_failure is None:
@@ -201,15 +208,16 @@ def install_dispatch(trainer, train, *, moe=None, sv=None, schedule=None):
         return result
 
     def close():
+        completed = engine.num_completed_steps if committed_before_failure is None else committed_before_failure
         try:
             try:
                 # TorchTitan normally drains this after the next forward or
                 # at successful exhaustion. A failed forward/save bypasses both.
                 pending = getattr(processor, "_pending", None)
-                if pending is not None and pending.step <= engine.num_completed_steps:
+                if pending is not None and pending.step <= completed:
                     processor.flush()
             finally:
-                dispatcher.close(engine.num_completed_steps)
+                dispatcher.close(completed)
         finally:
             original_close()
         if first_failure is not None:

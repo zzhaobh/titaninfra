@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import titaninfra.config as _config
-from titaninfra.rl.rubrics.math import _rollout_text
+from titaninfra.rl.rubrics._text import rollout_text
 from titaninfra.rl.types import Completion, RubricOutput, Sample
 
 _DEFAULT = "Grade the candidate for correctness and completeness against the task and any references."
@@ -107,7 +107,7 @@ class LLMJudgeReward:
                 {
                     "conversation": [dict(m) for m in sample.messages],
                     "references": refs,
-                    "candidate": _rollout_text(completion),
+                    "candidate": rollout_text(completion),
                 },
                 ensure_ascii=False,
                 allow_nan=False,

@@ -89,7 +89,7 @@ def test_real_model_inventory_vision_optimizer(
         train, groups, model_config, spec, streams=[SimpleNamespace(data_type="messages", resolution_policy=object())]
     )
     optim = SimpleNamespace(parameters=list(named.values()), optimizers=configured.build(model_parts=[model]))
-    bind_trainable_clipping(optim)
+    bind_trainable_clipping(optim, [model])
     assert {name for name, parameter in named.items() if not parameter.requires_grad} == frozen
     assert set(optim.parameters) == {named[name] for name in named.keys() - frozen}
     assert all(parameter.grad is None for parameter in named.values())

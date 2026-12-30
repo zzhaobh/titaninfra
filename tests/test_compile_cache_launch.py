@@ -214,7 +214,6 @@ def test_launch_context_preserves_external_paths_and_skips_cpu(local, monkeypatc
 def test_public_launch_owns_cache_until_return(local, monkeypatch, rl):
     from tests.conftest import make_test_model_config, make_test_train_config
     from tests.rl.public_config_fixtures import _make_config
-    from titaninfra import Trainer
     from titaninfra.config import StreamConfig
     from titaninfra.rl import RLTrainer
 
@@ -233,14 +232,15 @@ def test_public_launch_owns_cache_until_return(local, monkeypatch, rl):
         monkeypatch.setattr(RLTrainer, "_run_with_output", inspect)
         result = RLTrainer(config).run()
     else:
+        from titaninfra import OfflineTrainer
         from titaninfra.engine import pretrain
 
         monkeypatch.setattr(pretrain, "run_train", inspect)
-        result = Trainer(
+        result = OfflineTrainer(
             make_test_model_config(name="qwen3/8B"),
             make_test_train_config(steps=100),
             [StreamConfig(tokenizer_name="qwen3", local="/train")],
-        )
+        ).run()
     assert result == "finished" and len(captured) == 1
     assert os.environ["TRITON_CACHE_DIR"] == "external"
 

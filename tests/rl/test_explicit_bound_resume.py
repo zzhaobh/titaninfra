@@ -315,7 +315,7 @@ def test_explicit_step_restores_its_own_logging_lineage(tmp_path):
 @pytest.mark.parametrize("binding", ["mtp", "mini-dist-muon"])
 def test_driver_uses_the_bound_checkpoint_for_run_identity(tmp_path, monkeypatch, binding, mode):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.config import Inkling2MTPConfig
+    from titaninfra.config import MTPConfig
     from titaninfra.monitoring import output
     from titaninfra.rl.trainer import RLTrainer
 
@@ -328,9 +328,9 @@ def test_driver_uses_the_bound_checkpoint_for_run_identity(tmp_path, monkeypatch
         path.write_text(json.dumps(state))
 
     options = (
-        {"mtp": Inkling2MTPConfig(raw_model_path=str(tmp_path))}
+        {"mtp": MTPConfig(raw_model_path=str(tmp_path))}
         if binding == "mtp"
-        else {"dist_muon_compile_ns": False, "muon_lr": 5e-6}
+        else {"optimizer_name": "DistMuon", "dist_muon_compile_ns": False, "muon_lr": 5e-6}
     )
     recipe = build_config(tmp_path, saturated=True, **options)
     automatic = mode == "automatic"

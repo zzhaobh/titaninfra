@@ -443,7 +443,9 @@ def test_standard_docker_runtime() -> None:
     assert "python -m pip install 'cuda-toolkit[curand]==13.2.2'" in text
     assert "python3-venv" in text
     assert "cfd0d6e12a137fd36175b5fa3a69d240705894da" in text
-    assert "build_grain_engine.sh /opt/torchtitan" in text
+    assert "scripts/_build_grain_models.py" in text
+    assert "COPY titaninfra/models/base/" in text and "COPY titaninfra/models/common/" in text
+    assert "build_grain_engine.sh --local-models /opt/torchtitan" in text
     assert "flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl" in text
     assert 'RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval,rl]"' in text
     assert "grain.__version__ == '0.2.19'" in text
@@ -676,6 +678,14 @@ def test_message_system_spec_is_complete() -> None:
         assert "message-system.md" in (REPO_ROOT / relative).read_text(encoding="utf-8")
 
 
+def test_public_recipes_leave_input_dispatch_to_the_training_stage() -> None:
+    for folder in ("examples", "recipes", "docs/assets"):
+        for path in (REPO_ROOT / folder).rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "TrainConfig":
+                    assert {"data_loading", "data_backend"}.isdisjoint(k.arg for k in node.keywords), path
+
+
 def test_readme_release_focus() -> None:
     """Both READMEs lead with the data pipeline and complete recipes."""
     for relative, data_guide in (("README.md", "docs/en/data.md"), ("README.zh-CN.md", "docs/zh-CN/data.md")):
@@ -702,13 +712,12 @@ def test_readme_release_focus() -> None:
             for key, expected in (("optimizer", "AdamWConfig"), ("scheduler", "CosineSchedulerConfig")):
                 call = settings[key]
                 assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == expected, script
-            if stage in {"grpo", "ppo"}:
-                assert "data_loading" not in settings, script
-            else:
-                assert ast.literal_eval(settings["data_loading"]) == "full_preload", script
+            assert "data_loading" not in settings, script
+            if stage in {"sft", "cpt"}:
+                assert ast.literal_eval(settings["grain_budget_policy"]) == "cumulative", script
         for source in (relative, data_guide):
             page = (REPO_ROOT / source).read_text(encoding="utf-8")
-            for option in ("data_loading", "streaming", "full_preload", "num_workers", "environment.dataset"):
+            for option in ("data_loading", "streaming", "prefetch_depth", "environment.dataset"):
                 assert option in page, f"{source} lacks {option}"
         for topic in ("proportion", "repeat", "choose", "pack", "RecordV1", "layer_lr_overrides", "param_dtype"):
             assert topic in text, f"{relative} lacks {topic}"

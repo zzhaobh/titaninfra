@@ -68,7 +68,7 @@ def test_grain_loader_accepts_all_upstream_dataloader_kwargs():
         ("titaninfra.models.gpt_oss.state_dict_adapter", "GptOssStateDictAdapter"),
         ("titaninfra.models.inkling2_loop.state_dict_adapter", "Inkling2StateDictAdapter"),
         ("titaninfra.models.kimi_k3.state_dict_adapter", "KimiK3StateDictAdapter"),
-        ("torchtitan.models.kimi_k2_7.state_dict_adapter", "KimiK25StateDictAdapter"),
+        ("titaninfra.models.kimi_k2_7.state_dict_adapter", "KimiK25StateDictAdapter"),
         ("titaninfra.models.kimi_vl.state_dict_adapter", "KimiVLStateDictAdapter"),
         ("titaninfra.models.llama3.state_dict_adapter", "Llama3StateDictAdapter"),
         ("titaninfra.models.qwen2_5.state_dict_adapter", "Qwen2_5StateDictAdapter"),

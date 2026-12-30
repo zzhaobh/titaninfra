@@ -264,13 +264,14 @@ def prepare_rl_cache(
 ) -> CacheSession | None:
     """Run on the deployment host before allocating GPUs, with the same environment as the controller.
 
-    Only the qualified Kimi utilities are built. Neither model weights nor
-    kernels on a visible device are needed. Request sampling only for a
-    known FlashInfer sampler. Workers can still compile missing modules.
+    Build the worker's FlashInfer utilities without loading weights or
+    using a visible GPU. Request sampling only for an observed FlashInfer
+    sampler. Workers can still compile missing modules.
     """
     import sys
 
-    from titaninfra.config import CompileCacheConfig
+    from titaninfra.config import CompileCacheConfig, _decoder
+    from titaninfra.config._kernels import validate_rl_kernel_overrides
 
     from .flashinfer import prewarm_environment, utilities_ready
     from .profile import recipe_profile
@@ -279,9 +280,16 @@ def prepare_rl_cache(
         if "TITANINFRA_COMPILE_CACHE" not in os.environ and _external_cache():
             return None
         policy = CompileCacheConfig.from_env()
-    if policy.mode != "auto" or rl.model.name != "kimi_k2_7/Kimi-VL-A3B":
+    if policy.mode != "auto":
         return None
     try:
+        # This builder covers trtllm_utils and moe_utils. Qualify another worker
+        # after it loads both prepared libraries and a fresh process reuses them.
+        if _decoder.rl_worker(rl.model).vllm_moe_jit != "flashinfer_trtllm":
+            _LOG.info("Skipping offline FlashInfer preparation without a verified MoE utility pair")
+            return None
+        # A nested edit after validation must not start an unsupported build.
+        validate_rl_kernel_overrides(rl)
         profile = recipe_profile(rl.model, rl.train, rl=rl, world_size=rl.resources.trainer_gpus, role="rl")
         with cache_session(policy, profile) as session:
             if not session.reusable:

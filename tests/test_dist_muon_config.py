@@ -1,4 +1,5 @@
 import json
+import re
 from inspect import signature
 
 import pytest
@@ -6,7 +7,7 @@ import torch
 from pydantic import ValidationError
 
 from tests.conftest import _OPTIMIZER_DEFAULTS, make_test_model_config, make_test_train_config
-from titaninfra.config import AdamWConfig, DistMuonConfig, TrainConfig
+from titaninfra.config import AdamWConfig, DistMuonConfig, StreamConfig, TrainConfig
 
 
 @pytest.mark.parametrize(
@@ -15,17 +16,16 @@ from titaninfra.config import AdamWConfig, DistMuonConfig, TrainConfig
         ("muon_scale_factor", 0.7),
         ("muon_ns_dtype", "fp32"),
         ("muon_include_router", False),
-        ("muon_min_ndim_size", 4096),
         ("muon_gather_mode", True),
         ("muon_gather_mode", False),
         ("muon_qk_clip_tau", 30),
     ],
 )
 def test_k3_rejects_unapplied_algorithm_choices_before_build(field, value):
-    train = make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    train = make_test_train_config(optimizer={"name": "DistMuon"})
     original = train.model_dump()
     with pytest.raises(ValidationError, match=field):
-        make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon", field: value})
+        make_test_train_config(optimizer={"name": "DistMuon", field: value})
     with pytest.raises(ValidationError, match=field):
         train.model_copy(update={"optimizer": {field: value}})
     with pytest.raises(ValidationError, match=field):
@@ -33,7 +33,9 @@ def test_k3_rejects_unapplied_algorithm_choices_before_build(field, value):
     assert train.model_dump() == original
 
 
-@pytest.mark.parametrize(("field", "bad", "kind"), [("lr", True, "value_error"), ("dist_muon_compile_ns", 1, "bool_type")])
+@pytest.mark.parametrize(
+    ("field", "bad", "kind"), [("lr", True, "value_error"), ("dist_muon_compile_ns", 1, "bool_type")]
+)
 def test_invalid_k3_inputs_report_only_the_offending_field(field, bad, kind):
     options = {**_OPTIMIZER_DEFAULTS, "name": "DistMuon"}
     original = DistMuonConfig.model_validate(options)
@@ -83,11 +85,12 @@ def _legacy_k3_manifest():
 
 
 def test_k3_effective_defaults_and_legacy_manifest_are_replayable():
-    train = make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    train = make_test_train_config(optimizer={"name": "DistMuon"})
     current = train.model_dump(mode="json")
     opt = current["optimizer"]
     assert opt["muon_scale_factor"] == 0.2 and opt["muon_include_router"] is True
     assert opt["muon_ns_dtype"] == "bf16"
+    assert opt["dist_muon_ns_backend"] == "titaninfra"
     assert not {"muon_min_ndim_size", "muon_gather_mode", "muon_qk_clip_tau"}.intersection(opt)
     assert TrainConfig.model_validate(current).model_dump(mode="json") == current
     legacy = _legacy_k3_manifest()
@@ -97,7 +100,13 @@ def test_k3_effective_defaults_and_legacy_manifest_are_replayable():
     with pytest.raises(ValidationError, match="muon_scale_factor"):
         train.model_copy(update={"optimizer": {"muon_scale_factor": legacy["muon_scale_factor"]}})
     migrated = TrainConfig.from_manifest(legacy)
-    assert migrated.model_dump(mode="json") == current
+    # Old named-matrix manifests must retain both the old reader and the old NS backend.
+    assert train.uses_grain and not migrated.uses_grain
+    reference = dict(current, data_loading="full_preload", grain_budget_policy="exact")
+    reference["optimizer"] = {**opt, "dist_muon_ns_backend": "torchtitan"}
+    assert migrated.model_dump(mode="json") == reference
+    historical = {**reference, "optimizer": {k: v for k, v in opt.items() if k != "dist_muon_ns_backend"}}
+    assert TrainConfig.from_manifest(historical).model_dump(mode="json") == reference
     assert {"muon_scale_factor", "muon_include_router", "muon_gather_mode", "muon_min_ndim_size"}.isdisjoint(
         migrated.optimizer.model_fields_set
     )
@@ -105,8 +114,12 @@ def test_k3_effective_defaults_and_legacy_manifest_are_replayable():
     for options in ({"exclude_unset": True}, {"exclude_defaults": True}):
         restored = TrainConfig.model_validate_json(migrated.model_dump_json(**options))
         assert restored.optimizer == migrated.optimizer
+        for fresh, backend in ((train, "titaninfra"), (migrated, "torchtitan")):
+            wire = fresh.model_dump(mode="json", **options)
+            assert wire["optimizer"]["dist_muon_ns_backend"] == backend
+            assert TrainConfig.from_manifest(wire).optimizer.dist_muon_ns_backend == backend
     for key, value in (("muon_scale_factor", 0.7), ("muon_qk_clip_tau", 30), ("muon_min_ndim_size", 4096.0)):
-        with pytest.raises(ValidationError, match=key):
+        with pytest.raises(ValueError, match=key):
             TrainConfig.from_manifest({**legacy, key: value})
     assert json.dumps(legacy) == original
 
@@ -140,7 +153,7 @@ def test_legacy_mini_requires_explicit_scale_and_router_across_exports(compiled)
     original = json.dumps(saved)
     expected = {"muon_scale_factor": 0.2, "muon_include_router": False}
     for field in expected:
-        with pytest.raises(ValidationError, match=f"Mini DistMuon requires explicit Muon settings: {field}"):
+        with pytest.raises(ValueError, match=f"Mini DistMuon requires explicit Muon settings: {field}"):
             TrainConfig.from_manifest({key: value for key, value in saved.items() if key != field})
     train = TrainConfig.from_manifest(saved)
     assert expected.keys() <= train.optimizer.model_fields_set
@@ -159,7 +172,7 @@ def test_legacy_mini_requires_explicit_scale_and_router_across_exports(compiled)
 
 
 def test_optimizer_edits_recompute_only_omitted_k3_defaults():
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     with pytest.raises(ValidationError, match="muon_qk_clip_tau"):
         train.model_copy(update={"optimizer": {"muon_qk_clip_tau": 30}})
     replacement = {**_OPTIMIZER_DEFAULTS, "name": "DistMuon"}
@@ -193,6 +206,34 @@ def _k3_config_and_spec():
     return model_config, model_spec
 
 
+def test_k3_resolves_the_adapter_before_compile_and_roles(monkeypatch):
+    from titaninfra.config import _decoder
+    from titaninfra.engine._pretrain_helpers import _build_optimizer_config
+
+    model, spec = _k3_config_and_spec()
+    legacy = TrainConfig.from_manifest(_legacy_k3_manifest())
+    old = _build_optimizer_config(legacy, [], model, spec).optimizers[0]
+    assert old.ns_backend == "torchtitan" and old.compile_ns is False
+    monkeypatch.setattr(_decoder, "dist_muon_layout", lambda _: "mla_kda")
+    renamed = make_test_model_config(name="qwen3/debugmodel", attn_backend="varlen", attn_mask_type="block_causal")
+    streams = [StreamConfig(local="tokens.jsonl", family=renamed.family, tokenizer_name=renamed.family)]
+    for settings in ({}, {"dist_muon_compile_ns": False}):
+        train = make_test_train_config(optimizer={"name": "DistMuon", **settings}, seq_len=128, steps=512)
+        config = _build_optimizer_config(train, [], renamed, spec, streams=streams)
+        assert config.grain_mla_kda
+        fresh = config.optimizers[0]
+        assert fresh.ns_backend == "titaninfra" and fresh.compile_ns is False
+        assert fresh.max_nccl_ctas_for_comms == old.max_nccl_ctas_for_comms == 8
+        assert fresh.compute_sharding_by_fqn == old.compute_sharding_by_fqn
+        assert fresh.bucket_configs == old.bucket_configs
+    with pytest.raises(ValueError, match="eager BF16|dist_muon_compile_ns"):
+        train = make_test_train_config(optimizer={"name": "DistMuon", "dist_muon_compile_ns": True})
+        _build_optimizer_config(train, [], model, spec)
+    with pytest.raises(ValueError, match="muon_min_ndim_size|explicit Muon settings|named matrices"):
+        train = make_test_train_config(optimizer={"name": "DistMuon", "muon_min_ndim_size": 4096})
+        _build_optimizer_config(train, [], model, spec)
+
+
 def test_k3_dist_muon_has_layout_for_every_selected_parameter():
     from torchtitan.components.optim import AdamW, DistMuon
 
@@ -200,13 +241,16 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
 
     model_config, model_spec = _k3_config_and_spec()
     assert "model_spec" in signature(_build_optimizer_config).parameters
-    train_config = make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    model_config = model_config.model_copy(update={"attn_backend": "varlen", "attn_mask_type": "block_causal"})
+    train_config = make_test_train_config(optimizer={"name": "DistMuon"}, seq_len=128, steps=512)
     optimizer = _build_optimizer_config(
         train_config,
         [],
         model_config,
         model_spec=model_spec,
+        streams=[StreamConfig(local="tokens.jsonl", family=model_config.family, tokenizer_name=model_config.family)],
     )
+    assert optimizer.grain_mla_kda
     dist_muon = next(config for config in optimizer.optimizers if isinstance(config, DistMuon.Config))
 
     adamw = next(config for config in optimizer.optimizers if isinstance(config, AdamW.Config))
@@ -221,6 +265,7 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
     assert dist_muon.compute_sharding_by_fqn
     assert dist_muon.bucket_configs
     assert dist_muon.max_nccl_ctas_for_comms == 8
+    assert dist_muon.ns_backend == "titaninfra" and dist_muon.compile_ns is False
     assert dist_muon.adjust_lr_fn == "match_rms_adamw" and train_config.optimizer.muon_scale_factor == 0.2
     assert train_config.optimizer.muon_include_router is True
     assert any(name.endswith(".router.gate.weight") for name in dist_muon.compute_sharding_by_fqn)
@@ -231,7 +276,18 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
     with torch.device("meta"):
         model = model_spec.build()
     parameter_names = dict(model.named_parameters()).keys()
-    assert dist_muon.compute_sharding_by_fqn.keys() <= parameter_names
+    selected = {name for name in parameter_names if re.search(dist_muon.pattern, name)}
+    assert dist_muon.compute_sharding_by_fqn.keys() == selected
+    assert not re.search(dist_muon.pattern, "layers.3.attention.inner_attentionXwkv_b.weight")
+    assert len(selected) == 228
+    assert sum(".routed_experts." in name for name in selected) == 32
+    assert len(dist_muon.bucket_configs) == 17
+    assert sorted(name for b in dist_muon.bucket_configs for name in b.patterns) == sorted(selected)
+    assert all(not re.search(r"\.beta\.|_conv\.|_norm\.|_res_proj\.", name) for name in selected)
+    claimed = set()
+    group = dist_muon.parameter_group(model, claimed)
+    assert group["param_names"] == [name for name in parameter_names if name in selected]
+    assert claimed == selected and len(set(group["params"])) == len(selected)
     assert "layers.0.attention.q_proj.weight" in dist_muon.compute_sharding_by_fqn
     assert any(name.endswith("feed_forward.routed_experts.w13.weight") for name in dist_muon.compute_sharding_by_fqn)
 
@@ -243,10 +299,8 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
 def test_dist_muon_layout_checked_before_launch(tmp_path, monkeypatch, name, tp, message):
     from titaninfra.engine import pretrain
 
-    model = make_test_model_config(name=name, tp=tp, attn_backend="flex")
-    train = make_test_train_config(
-        data_loading="full_preload", optimizer={"name": "DistMuon"}, dump_folder=str(tmp_path)
-    )
+    model = make_test_model_config(name=name, tp=tp, attn_backend="varlen", attn_mask_type="block_causal")
+    train = make_test_train_config(optimizer={"name": "DistMuon"}, dump_folder=str(tmp_path))
     monkeypatch.setattr(pretrain, "worker_world_size", lambda: pytest.fail("reached worker setup"))
     with pytest.raises(ValueError, match=message):
         pretrain.run_train(model, train, [])
@@ -264,13 +318,11 @@ def test_dist_muon_layout_checked_before_launch(tmp_path, monkeypatch, name, tp,
 def test_public_trainer_checks_dist_muon_before_allocation(tmp_path, monkeypatch, name, tp, message, reads_world):
     from unittest.mock import Mock
 
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.utils import distributed
 
-    model = make_test_model_config(name=name, tp=tp, attn_backend="flex")
-    train = make_test_train_config(
-        data_loading="full_preload", optimizer={"name": "DistMuon"}, dump_folder=str(tmp_path)
-    )
+    model = make_test_model_config(name=name, tp=tp, attn_backend="varlen", attn_mask_type="block_causal")
+    train = make_test_train_config(optimizer={"name": "DistMuon"}, dump_folder=str(tmp_path))
     before = model.model_dump_json(), train.model_dump_json()
     # A supported K3 layout still has to bind the launcher's actual allocation.
     world = Mock(return_value=3)
@@ -278,7 +330,7 @@ def test_public_trainer_checks_dist_muon_before_allocation(tmp_path, monkeypatch
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     monkeypatch.setenv("TITANINFRA_PLAN", str(tmp_path / "unread-plan.json"))
     with pytest.raises(ValueError, match=message):
-        Trainer(model, train, [])
+        OfflineTrainer(model, train, []).run()
     assert world.call_count == int(reads_world)
     assert (model.model_dump_json(), train.model_dump_json()) == before
     assert not list(tmp_path.iterdir())
@@ -289,7 +341,7 @@ def test_dist_muon_rejects_tensor_parallel_k3():
 
     model_config, model_spec = _k3_config_and_spec()
     model_config.tp = 2
-    train_config = make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    train_config = make_test_train_config(optimizer={"name": "DistMuon"})
     with pytest.raises(ValueError, match="tensor_parallel_degree=1"):
         _build_optimizer_config(
             train_config,
@@ -303,7 +355,7 @@ def test_dist_muon_rejects_non_k3_models():
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
     model_config = make_test_model_config(name="qwen3/0.6B")
-    train_config = make_test_train_config(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    train_config = make_test_train_config(optimizer={"name": "DistMuon"})
     assert "model_spec" in signature(_build_optimizer_config).parameters
     with pytest.raises(ValueError, match="kimi_k3"):
         _build_optimizer_config(

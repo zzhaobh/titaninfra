@@ -272,3 +272,141 @@ def test_repeat_messages(tmp_path):
         assert warm.group.probes == 0 and warm.planner.selection == ref.selection
         warm.load_state_dict(dl.state_dict())
         assert warm.prepare_step().plan_digest == p.plan().digest
+
+
+def test_shared_verified_prefix_keeps_exclusions_and_full_coverage(tmp_path, stream, monkeypatch):
+    from titaninfra.data import grain_metadata
+
+    shared = tmp_path / "shared"
+    stream = replace(stream, config=stream.config.model_copy(update={"repeat": None, "choose": 1}))
+    opts = dict(seq_len=3, target=2, shuffle=False, shared_metadata_dir=shared)
+    cold = Planner([stream], **opts, metadata_dir=tmp_path / "one", window=1)
+    (file,) = shared.glob("*.jsonl")
+    assert len(file.read_bytes().splitlines()) == 5
+    assert [p.occurrence.index for p in cold.exclusions["a"]] == [1]
+    decoded = []
+    decode = grain_metadata._decode
+
+    def track(line):
+        probe = decode(line)
+        decoded.append(probe.occurrence.index)
+        return probe
+
+    monkeypatch.setattr(grain_metadata, "_decode", track)
+    monkeypatch.setattr(IndexedSource, "take", lambda *a, **k: pytest.fail("unexpected source read"))
+    warm = Planner([stream], **opts, metadata_dir=tmp_path / "two", window=2)
+    assert decoded == [1, 0]  # all exclusions, only the required admission
+    assert warm.snapshot() == cold.snapshot() and warm.final_summary == cold.final_summary
+    assert (tmp_path / "one").is_dir() and (tmp_path / "two").is_dir()
+    two = replace(stream, config=stream.config.model_copy(update={"choose": 2}))
+    larger = Planner([two], **opts)
+    assert [p.occurrence.index for p in larger.selection["a"]] == [0, 2]
+    with pytest.raises(ValueError, match="shortfall"):
+        Planner([replace(stream, config=stream.config.model_copy(update={"choose": 3}))], **opts)
+    with pytest.raises(ValueError, match="snapshot drift"):
+        Planner([two], **opts, snapshot=cold.snapshot())
+
+
+@pytest.mark.parametrize("damage", ["suffix", "repeat", "header"])
+def test_shared_rebuild_only_broken_layer(tmp_path, stream, monkeypatch, damage):
+    shared = tmp_path / "shared"
+    cold = plan(stream, tmp_path / "one", shared_metadata_dir=shared)
+    cold.ack(cold.plan())
+    saved = cold.snapshot()
+    # First-pass metadata covers all three rows. Only one extra occurrence is needed.
+    tail, base = sorted(shared.glob("*.jsonl"), key=lambda p: p.stat().st_size)
+    damaged = tail if damage == "repeat" else base
+    valid = damaged.read_bytes()
+    damaged.write_bytes(b"partial" if damage == "header" else valid[:-3])
+    calls = []
+    take = IndexedSource.take
+
+    def count(self, indices, **kwargs):
+        calls.extend(indices)
+        return take(self, indices, **kwargs)
+
+    monkeypatch.setattr(IndexedSource, "take", count)
+    repaired = plan(stream, tmp_path / "two", shared_metadata_dir=shared, snapshot=saved, window=1)
+    assert repaired.snapshot() == saved and repaired.plan() == cold.plan()
+    assert len(calls) == (1 if damage == "repeat" else 3)
+    assert valid == damaged.read_bytes()
+
+
+def test_shared_key_tracks_processing_but_not_packing_horizon(tmp_path, stream, monkeypatch):
+    shared = tmp_path / "shared"
+    calls = []
+    take = IndexedSource.take
+
+    def count(self, indices, **kwargs):
+        calls.extend(indices)
+        return take(self, indices, **kwargs)
+
+    monkeypatch.setattr(IndexedSource, "take", count)
+    opts = dict(seq_len=3, target=2, shared_metadata_dir=shared)
+    seed = Planner([stream], **opts, seed=7)
+    assert len(calls) == 4
+    calls.clear()
+    Planner([stream], **opts, seed=7, calibration=1)
+    assert not calls
+    for changed, kwargs in (
+        (stream, dict(seed=8)),
+        (stream, dict(seed=7, seq_len=4)),
+        (replace(stream, assets="new"), dict(seed=7)),
+        (stream, dict(seed=7, shuffle=False)),
+    ):
+        Planner([changed], **(opts | kwargs))
+        assert len(calls) == 4
+        calls.clear()
+    # A seed change still changes the plan, but does not reorder unshuffled records.
+    Planner([stream], **opts, seed=42, shuffle=False)
+    assert not calls
+    stream.tokenizer.extra = 1
+    Planner([stream], **opts, seed=7)
+    assert len(calls) == 4
+    with pytest.raises(ValueError, match="snapshot drift"):
+        Planner([stream], **opts, seed=8, snapshot=seed.snapshot())
+
+
+def test_shared_aborted_publication_never_replaces_a_complete_entry(tmp_path, stream, monkeypatch):
+    import os
+
+    shared = tmp_path / "shared"
+
+    def fail(*args):
+        raise PermissionError("failed publishing")
+
+    native = plan(stream, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        cold = plan(stream, None, shared_metadata_dir=shared)
+        assert cold.selection == native.selection
+    assert not list(shared.glob("*.jsonl"))
+    plan(stream, None, shared_metadata_dir=shared)
+    assert len(list(shared.glob("*.jsonl"))) == 2
+    pq.write_table(pa.table({"text": ["abc", "", "xyz"], "id": [0, 1, 2]}), Path(stream.config.local) / "x.parquet")
+    with pytest.raises(ValueError, match="drift"):
+        plan(stream, None, shared_metadata_dir=shared)
+
+
+@pytest.mark.parametrize("failure", ["lock", "directory", "processor"])
+def test_shared_unavailable_does_not_hide_source_errors(tmp_path, stream, monkeypatch, failure):
+    from titaninfra.data import grain_metadata
+
+    shared = tmp_path / "shared"
+    native = plan(stream, None)
+
+    def fail(*args):
+        raise OSError("unsupported")
+
+    if failure == "directory":
+        shared.touch()
+    elif failure == "lock":
+        monkeypatch.setattr(grain_metadata.fcntl, "flock", fail)
+    else:
+        monkeypatch.setattr(grain_metadata, "processor_key", fail)
+    result = plan(stream, tmp_path / "run", shared_metadata_dir=shared)
+    assert result.snapshot() == native.snapshot()
+    assert result.selection == native.selection
+    monkeypatch.setattr(IndexedSource, "_verify_snapshot", fail)
+    with pytest.raises(OSError, match="unsupported"):
+        plan(stream, tmp_path / "run", shared_metadata_dir=shared)

@@ -10,13 +10,25 @@ import torch
 
 from tests.rl.inkling2_serving_fixtures import factory_source as _source
 from tests.rl.inkling2_serving_fixtures import factory_worker as _worker
-from titaninfra.config import ExpertReplayConfig, Inkling2MTPConfig, RLConfig, VLLMConfig
+from titaninfra.config import ExpertReplayConfig, MTPConfig, RLConfig, VLLMConfig
 from titaninfra.rl.backends.vllm import inkling2_dspark
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.http import HttpResponse
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
 from titaninfra.rl.inkling2_draft import MINI_DRAFT_TENSOR_COUNT
 from titaninfra.rl.services.generator import GeneratorQuarantinedError, GeneratorService, GeneratorVerificationError
+
+
+def test_legacy_training_imports_use_the_shared_decoder_and_markov_head():
+    from titaninfra.speculative import dspark
+    from titaninfra.rl import inkling2_dspark as legacy
+    from titaninfra.rl.inkling2_markov import Inkling2MarkovHead
+
+    assert legacy.Inkling2DSparkDecoder is dspark.Inkling2DSparkDecoder
+    assert legacy.Inkling2DraftBatch is dspark.Inkling2DraftBatch
+    assert legacy.Inkling2MarkovHead is Inkling2MarkovHead is dspark.Inkling2MarkovHead
+    assert legacy.packed_draft_batch is dspark.packed_draft_batch
+    assert legacy.stack_target_taps is dspark.stack_target_taps
 
 
 class _Client:
@@ -522,7 +534,7 @@ def test_unrequested_schedule_rejected_at_startup(tmp_path):
 def test_factory_retention_recipe(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    mtp = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    mtp = MTPConfig(raw_model_path=str(tmp_path))
     cfg = build_mtp_config(mtp=mtp, rollout_draft="factory", sleep_level=2)
     assert cfg.generator_for_replica().factory_sleep_retention
     assert RLConfig.model_validate_json(cfg.model_dump_json()).generator_for_replica().sleep_level == 2

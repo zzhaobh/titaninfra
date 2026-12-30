@@ -392,7 +392,9 @@ class VLLMGenerateClient:
             return 1
         try:
             config = json.loads((root / "resolved_config.json").read_text())
-            if config["environment"]["dataset"] != "titaninfra.rl.datasets.geometry3k:tasks":
+            from titaninfra.rl.datasets.geometry3k import is_geometry3k_dataset
+
+            if not is_geometry3k_dataset(config["environment"]["dataset"]):
                 return 1
             algorithm, schedule = config["algorithm"], config["schedule"]
             prompts = algorithm["num_prompts_per_step"]
@@ -405,7 +407,7 @@ class VLLMGenerateClient:
         return 1
 
     def _record_image_protocol(self, completion, images, echo, placeholders, sampling):
-        if images[0].family != "kimi_vl" or (
+        if images[0].family not in ("kimi_vl", "inkling2_loop") or (
             self._image_receipt_limit is not None and self._image_receipts_attempted >= self._image_receipt_limit
         ):
             return

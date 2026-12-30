@@ -8,6 +8,9 @@ from typing import Any, Literal, Self
 from pydantic import Field, field_validator, model_serializer, model_validator
 
 from titaninfra.config._base import ConfigModel
+from titaninfra.config._decoder import DistMuonLayout
+
+DistMuonBackend = Literal["titaninfra", "torchtitan"]
 
 _MUON_REQUIRED_FIELDS = (
     "muon_lr",
@@ -108,7 +111,7 @@ class _AdamGroups(ConfigModel):
                 if selected(key) and (not info.exclude_unset or key in self.model_fields_set):
                     values[key] = value
             values = {key: values[key] for key in type(self).model_fields if key in values}
-        if isinstance(self, DistMuonConfig) and self.dist_muon_compile_ns is None:
+        if isinstance(self, DistMuonConfig) and not self.has_matrix_threshold:
             # K3 selects matrices by name. A full dump must not request Mini's selection controls.
             values.pop("muon_min_ndim_size", None)
             values.pop("muon_gather_mode", None)
@@ -117,6 +120,17 @@ class _AdamGroups(ConfigModel):
             for key in _MUON_REQUIRED_FIELDS:
                 if selected(key):
                     values[key] = vars(self)[key]
+        if isinstance(self, DistMuonConfig):
+            # Missing backend on a saved named-matrix recipe identifies historical
+            # TorchTitan math. Sparse exports must carry the new backend too.
+            if selected("dist_muon_ns_backend"):
+                if info.exclude_defaults or info.exclude_unset:
+                    values.pop("dist_muon_ns_backend", None)
+                values["dist_muon_ns_backend"] = self.dist_muon_ns_backend
+            if self.has_matrix_threshold:
+                for key in ("muon_gather_mode", "muon_include_router"):
+                    if key not in self.model_fields_set:
+                        values.pop(key, None)
         if selected("name"):
             values["name"] = self.name
         return values
@@ -150,7 +164,7 @@ class _MuonGroups(_AdamGroups):
     muon_min_ndim_size: int = Field(
         default=4096,
         ge=1,
-        description="Minimum elements per eligible MuonAdamW tensor. Mini DistMuon requires 4096. Omit for K3.",
+        description="Minimum elements per MuonAdamW tensor. Mini and Kimi-VL DistMuon require 4096. Omit for K3.",
     )
     muon_ns_dtype: Literal["bf16", "fp32"] = Field(
         default="bf16", description="Newton-Schulz compute precision. K3 DistMuon requires bf16."
@@ -160,7 +174,7 @@ class _MuonGroups(_AdamGroups):
         description=(
             "Gather sharded 2D MuonAdamW matrices before Newton-Schulz. "
             "When enabled, each local expert projection must be complete. False uses BlockMuon. "
-            "Mini DistMuon requires True for whole logical matrices. Omit for K3."
+            "Mini and Kimi-VL DistMuon use True for whole logical matrices by default. Omit for K3."
         ),
     )
     muon_ns_inductor_deterministic: bool | None = Field(
@@ -174,9 +188,12 @@ class _MuonGroups(_AdamGroups):
     )
 
     def _require_muon_settings(self) -> None:
-        missing = [field for field in _MUON_REQUIRED_FIELDS if field not in self.model_fields_set]
+        required = _MUON_REQUIRED_FIELDS
+        if isinstance(self, DistMuonConfig):
+            required = tuple(field for field in required if field not in ("muon_gather_mode", "muon_include_router"))
+        missing = [field for field in required if field not in self.model_fields_set]
         if missing:
-            optimizer = "Mini DistMuon" if isinstance(self, DistMuonConfig) else "MuonAdamW"
+            optimizer = "DistMuon with muon_min_ndim_size" if isinstance(self, DistMuonConfig) else "MuonAdamW"
             raise ValueError(f"{optimizer} requires explicit Muon settings: {', '.join(missing)}")
 
 
@@ -205,7 +222,7 @@ class MuonAdamWConfig(_MuonGroups):
 
 
 class DistMuonConfig(_MuonGroups):
-    """Prefer this optimizer for new distributed Muon runs on supported Kimi K3 and Mini layouts.
+    """Prefer this optimizer for new distributed Muon runs on supported Kimi and Mini layouts.
 
     FlexShard assigns whole logical matrices to Newton-Schulz updates.
     Resume an existing run with the optimizer and layout saved in its checkpoint.
@@ -217,27 +234,26 @@ class DistMuonConfig(_MuonGroups):
         strict=True,
         exclude_if=lambda value: value is None,
         description=(
-            "Omit for K3. For Mini text Grain SFT or GRPO choose False for eager or True for compiled Newton-Schulz. "
-            "EP8 on DP 1x8 requires eager BF16. EP4 on HSDP 2x4 uses a distinct checkpoint layout."
+            "Omit or set False for eager Newton-Schulz. True requests compiled TitanInfra kernels on Mini EP4. "
+            "Mini EP8, Kimi-VL, K3, V4 and the TorchTitan reference require eager BF16."
         ),
     )
-    dist_muon_ns_backend: Literal["titaninfra", "torchtitan"] | None = Field(
+    dist_muon_ns_backend: DistMuonBackend | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Mini Newton-Schulz backend. Omission selects the TitanInfra quintic recipe. "
-            "The TorchTitan reference requires eager BF16. Resume with the same backend."
+            "TitanInfra uses 8+2 Newton-Schulz for V4 hybrid. The TorchTitan reference is available on "
+            "Mini and K3 with eager BF16. Resume with the saved backend."
         ),
     )
-    # Only K3 may omit these fields. Mini checks explicit inputs in _require_muon_settings.
     muon_scale_factor: float = Field(
         default=0.2,
         gt=0,
-        description="K3 uses match_rms_adamw with scale 0.2. Mini requires an explicit 0.2.",
+        description="The V4 hybrid layout fixes this at 0.18. Mini and Kimi-VL require an explicit 0.2.",
     )
     muon_include_router: bool = Field(
         default=True,
-        description="K3 updates router gates with Muon. Mini requires False to keep routers on AdamW.",
+        description="K3 and V4 use Muon for routers. Mini and Kimi-VL use AdamW. Omit for the layout default.",
     )
     max_nccl_ctas_for_comms: int | None = Field(
         default=None,
@@ -247,39 +263,89 @@ class DistMuonConfig(_MuonGroups):
         exclude_if=lambda value: value is None,
         description=(
             "Maximum NCCL thread blocks for DistMuon matrix transfers. Zero disables the cap. "
-            "Omission preserves the K3 cap of eight and leaves Mini uncapped."
+            "Omission preserves the K3 cap of eight and leaves Mini and Kimi-VL uncapped."
         ),
     )
 
+    @property
+    def has_matrix_threshold(self) -> bool:
+        """Preserve the difference between a supplied threshold and a named-matrix recipe."""
+        return "muon_min_ndim_size" in self.model_fields_set
+
+    def _for_layout(self, layout: DistMuonLayout) -> Self:
+        """Bind V4 defaults only after verifying the decoder's projection inventory."""
+        if layout != "v4_hybrid" or self.has_matrix_threshold:
+            return self
+        # ConfigModel revalidates only supplied fields, preserving explicit rates
+        # and rejecting conflicting K3 defaults from an unpaired full export.
+        try:
+            return self.model_copy(update={"muon_min_ndim_size": 1})
+        except ValueError as exc:
+            raise ValueError(
+                "V4 hybrid DistMuon requires muon_min_ndim_size=1. Set it explicitly before exporting "
+                f"an unpaired TrainConfig and check the conflicting Muon settings. {exc}"
+            ) from exc
+
+    @field_validator("dist_muon_ns_backend")
+    @classmethod
+    def _backend(cls, value: DistMuonBackend | None) -> DistMuonBackend:
+        return value or "titaninfra"
+
     @model_validator(mode="after")
     def _validate_dist_muon(self) -> Self:
-        if self.dist_muon_compile_ns is None:
-            if self.muon_scale_factor != 0.2 or self.muon_ns_dtype != "bf16" or not self.muon_include_router:
-                raise ValueError(
-                    "K3 DistMuon fixes muon_scale_factor=0.2, muon_ns_dtype='bf16' and muon_include_router=True"
-                )
-            if self.model_fields_set.intersection(("muon_gather_mode", "muon_min_ndim_size")):
-                raise ValueError(
-                    "K3 DistMuon selects named matrices with FlexShard. Omit muon_gather_mode and muon_min_ndim_size."
-                )
-            if self.dist_muon_ns_backend is not None:
-                raise ValueError("dist_muon_ns_backend requires an explicit Mini dist_muon_compile_ns setting")
-            if self.muon_ns_inductor_deterministic is not None:
-                raise ValueError("muon_ns_inductor_deterministic requires MuonAdamW or compiled Mini DistMuon")
-            return self
-
         if self.dist_muon_ns_backend == "torchtitan" and (
             self.dist_muon_compile_ns or self.muon_ns_dtype != "bf16" or self.muon_ns_inductor_deterministic is not None
         ):
             raise ValueError("the torchtitan DistMuon reference requires eager BF16 Newton-Schulz")
+        if not self.dist_muon_compile_ns and self.muon_ns_inductor_deterministic is not None:
+            raise ValueError("muon_ns_inductor_deterministic requires compiled Mini DistMuon")
+
+        # These are disjoint sets of valid optimizer inputs. Only the paired
+        # model can select an adapter and admit the requested matrix policy.
+        if self.has_matrix_threshold and self.muon_min_ndim_size == 1:
+            # Grain's named matrices include small mHC maps and positional biases.
+            # The paired decoder must also prove the exact V4 projection structure.
+            for name, value in (
+                ("muon_gather_mode", True),
+                ("muon_include_router", True),
+                ("muon_nesterov", True),
+                ("muon_ns_dtype", "bf16"),
+                ("muon_scale_factor", 0.18),
+                ("muon_ns_steps", 10),
+            ):
+                if name in self.model_fields_set and getattr(self, name) != value:
+                    raise ValueError(f"V4 hybrid DistMuon requires {name}={value!r}")
+                object.__setattr__(self, name, value)
+            if "muon_lr" not in self.model_fields_set:
+                object.__setattr__(self, "muon_lr", self.lr)
+            if "muon_weight_decay" not in self.model_fields_set:
+                object.__setattr__(self, "muon_weight_decay", self.weight_decay)
+            if self.dist_muon_ns_backend != "titaninfra" or self.dist_muon_compile_ns or self.max_nccl_ctas_for_comms:
+                raise ValueError("V4 hybrid DistMuon requires uncapped TitanInfra eager BF16 NS")
+            return self
+        if not self.has_matrix_threshold:
+            if "muon_gather_mode" in self.model_fields_set:
+                raise ValueError(
+                    "K3 DistMuon selects named matrices with FlexShard. Omit muon_gather_mode and muon_min_ndim_size."
+                )
+            if self.muon_scale_factor != 0.2 or self.muon_ns_dtype != "bf16" or not self.muon_include_router:
+                raise ValueError(
+                    "K3 DistMuon fixes muon_scale_factor=0.2, muon_ns_dtype='bf16' and muon_include_router=True"
+                )
+            return self
+
         self._require_muon_settings()
         if (
             self.muon_scale_factor != 0.2
-            or not self.muon_gather_mode
-            or self.muon_include_router
+            or ("muon_gather_mode" in self.model_fields_set and not self.muon_gather_mode)
+            or ("muon_include_router" in self.model_fields_set and self.muon_include_router)
             or self.muon_min_ndim_size != 4096
         ):
-            raise ValueError("Mini DistMuon needs full matrices, scale 0.2, threshold 4096 and AdamW routers")
-        if not self.dist_muon_compile_ns and self.muon_ns_inductor_deterministic is not None:
-            raise ValueError("muon_ns_inductor_deterministic requires compiled Mini DistMuon")
+            raise ValueError("Mini/Kimi-VL DistMuon need full matrices, scale 0.2, threshold 4096 and AdamW routers")
+        # Both threshold-based adapters use the same roles. A train-only
+        # checkpoint header needs the effective values before receiving a model.
+        if "muon_gather_mode" not in self.model_fields_set:
+            object.__setattr__(self, "muon_gather_mode", True)
+        if "muon_include_router" not in self.model_fields_set:
+            object.__setattr__(self, "muon_include_router", False)
         return self

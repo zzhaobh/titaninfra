@@ -20,8 +20,9 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 | [MoE 路由、偏置更新与辅助损失](docs/zh-CN/config.md#moe-模型选项) | `ModelConfig.moe_top_k`、`ModelConfig.moe_load_balance_coeff`、`ModelConfig.moe_aux_loss_coeff` |
 | [激活保存与局部编译](docs/zh-CN/config.md#激活与编译区域) | `ModelConfig.ac_mode`、`ModelConfig.compile`、`ModelConfig.local_compile_regions` |
 | [图捕获与输入显存](docs/zh-CN/config.md#图捕获与预处理) | `TrainConfig.accelerator_graph="auto"`、`TrainConfig.preprocess_microbatch_groups_lazily=False` |
-| [训练批次来源](docs/zh-CN/data.md#选择训练数据加载方式) | `TrainConfig.data_loading="streaming"`（默认）用 Grain 按窗口读取。每个 rank 全量打包选 `data_loading="full_preload"`。RL 省略该字段，直接接收 rollout 批次。 |
-| [Grain 规划与预取](docs/zh-CN/config.md#验证数据加载与-checkpoint) | `TrainConfig.grain_planner_window=16` 控制每轮全局探测的行数，`TrainConfig.prefetch_depth=2` 控制每个进程的预取深度 |
+| [训练批次来源](docs/zh-CN/data.md#选择训练数据加载方式) | 省略 `train.data_loading`。预训练、CPT 和 SFT 使用 Grain，RL 直接接收 rollout 批次。 |
+| [复用已编码记录](docs/zh-CN/data.md#已编码记录的缓存) | Grain 在主机内存预算内自动复用符合条件的记录。可按流查看覆盖情况和命中次数。 |
+| [Grain 规划与预取](docs/zh-CN/config.md#验证数据加载与-checkpoint) | Grain 自动管理规划窗口。每个供数 rank 在单步内默认最多同时预取两个窗口（`train.prefetch_depth=2`）。 |
 | 数据来源、打包和参与监督的 token | `StreamConfig`、`PackStrategy`、`MessageMaskConfig` |
 | [优化器与学习率](docs/zh-CN/config.md#优化器与-lr-调度) | `TrainConfig` 必填 `optimizer` 和 `scheduler`。用 `train.optimizer.lr` 设置 AdamW 学习率，在 `train.scheduler` 中选择一种预热方式。 |
 | [日志和断点恢复](docs/zh-CN/training-settings.md) | `LoggingConfig` 控制监控，`CheckpointSchedule` 独立控制保存。 |
@@ -30,16 +31,17 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 | [RL 训练卡、生成卡与显存](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`RLGeneratorConfig` |
 
 <details open>
-<summary><code>titaninfra.config</code> 全部 114 个公开名称，按用途分组</summary>
+<summary><code>titaninfra.config</code> 全部 118 个公开名称，按用途分组</summary>
 
 点击用途查看设置方法和限制。启动前可以在 CPU 上[查看必填字段、默认值和约束](docs/zh-CN/config.md#查看全部配置字段)。
 
 | 训练、数据和监控 | 从 `titaninfra.config` 导入 |
 |---|---|
 | [描述集群并逐个检查候选节点数](docs/zh-CN/config.md#在-cpu-上检查-gpu-分配) | `ClusterConfig`、`preflight`（函数） |
-| [替换稠密 Qwen3 的激活函数](docs/zh-CN/config.md#kernelconfig) | `KernelConfig`、`FusedSwiGLU` |
+| [选择 Qwen3 激活函数或 MoonViT 注意力](docs/zh-CN/config.md#kernelconfig) | `KernelConfig`、`FusedSwiGLU`、`MoonViTSDPA` |
 | [跨作业复用编译缓存](docs/zh-CN/config.md#compilecacheconfig) | `CompileCacheConfig` |
 | [选择精度和 GPU 布局](docs/zh-CN/config.md#modelconfig) | `ModelConfig` |
+| [配置低秩适配器](docs/zh-CN/config.md#lora) | `LoRAConfig` |
 | [读取 Mini 专家数并设置共享层学习率](docs/zh-CN/training.md#inkling-2-mini) | `inkling2_loop_settings`（函数） |
 | [设置批量和 MoE 偏置更新](docs/zh-CN/config.md#trainconfig) | `TrainConfig`、`MoEBiasSchedule` |
 | [选择更新算法](docs/zh-CN/config.md#优化器与-lr-调度)，传给 `train.optimizer` | `AdamWConfig`、`MuonAdamWConfig`、`DistMuonConfig` |
@@ -81,25 +83,36 @@ RL 配方须显式选择调度方式。先用同步调度验证任务和奖励�
 | [训练前试采样](docs/zh-CN/rl-settings.md#7-核验) | `RolloutTestConfig` |
 | [检查稳定性并在留出集上评估](docs/zh-CN/rl-settings.md#7-核验) | `StabilityConfig`、`EvaluationConfig` |
 | [限制指标队列，核对采样和训练打分](docs/zh-CN/training-settings.md#rl-记录与比对) | `RLDiagnosticsConfig`、`MetricQueueConfig`、`RolloutParityConfig` |
-| [配置 Mini 多 token 预测](docs/zh-CN/rl-settings.md#inkling2mtpconfig) | `Inkling2MTPConfig` |
+| [训练内置预测头或独立草稿](docs/zh-CN/rl-settings.md#mtpconfig) | `MTPConfig`、`DSparkConfig` |
+| [选择生成时使用的草稿](docs/zh-CN/rl-settings.md#选择推理时使用的草稿) | `SpeculativeDecodingConfig` |
 
 </details>
 
-**选择优化器。** `train.optimizer` 支持三种配置。通用训练用 `AdamWConfig`，默认启用 `implementation="fused"`。已有 Muon 混合配方可继续使用 `MuonAdamWConfig`。在支持的 Kimi K3 和 [Inkling 2 Mini 布局](docs/zh-CN/config.md#mini-distmuon)上，新建分布式 Muon 任务优先用 **`DistMuonConfig`**。它对完整逻辑矩阵执行 Newton–Schulz。断点续训时沿用保存时的优化器。
+**选择优化器。** 通用训练用 `AdamWConfig`，默认启用 `implementation="fused"`。混合配方可用 `MuonAdamWConfig`。在支持的 Kimi-VL 和 Inkling 2 Mini 布局上，新建分布式 Muon 任务用 **`DistMuonConfig`**。TorchTitan FlexShard 按完整逻辑矩阵分配计算，TitanInfra 使用五次多项式 Newton–Schulz 迭代。[Kimi K3 的 Grain 配方](docs/zh-CN/config.md#优化器与-lr-调度)使用具名矩阵和单个本地文本流，恢复前需核实精确预算和已保存的后端。
 
-**在 PyCharm 中查字段。** 在实际运行训练的工作树中打开 [Mini SFT 配方](recipes/inkling2_mini/sft.py)。如果从 `lr=` 跳不到声明，可以从 `AdamWConfig` 进入基类，或在有类型标注的配置对象上从 `train.optimizer.lr` 跳转。查看默认值和约束时，也可直接打开 [`train.data_loading`](titaninfra/config/train.py)、[`train.optimizer.lr`](titaninfra/config/optimizer.py) 和 [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py) 所在的定义文件。
+**续训沿用保存的后端。** 用 `TrainConfig.from_manifest` 读取历史训练设置。旧 K3 清单未记录后端时，保留原来的 TorchTitan 算法。切换优化器或后端时，只加载模型权重，换新输出目录，重新初始化优化器与学习率调度器。
 
-**[修改 SFT 配方](docs/zh-CN/training-settings.md#修改配方)。** 把 `AdamWConfig` 对象传给 `train.optimizer`。用 `TrainConfig.model_validate(...)` 读取字典时，优化器和调度器各自都要填写 `name`。使用 Muon 时，矩阵组的学习率单独设置在 `train.optimizer.muon_lr`。预热参数 `warmup_steps` 和 `warmup_ratio` 二选一，无需预热就写 `warmup_steps=0`。全局梯度裁剪仍由 `train.max_grad_norm` 控制。
+**DistMuon 候选配方。** 启动前核对卡数和两组学习率，矩阵更新用 `muon_lr`，AdamW 参数组用 `lr`。示例数值仅作初值，端到端 GPU 验证尚未完成。
+
+| 模型 | 训练入口 | GRPO 入口 |
+|---|---|---|
+| [Kimi-VL Instruct](docs/zh-CN/config.md#kimi-vl-distmuon) | 4 个训练进程运行 [Grain 图文 SFT](recipes/kimi_vl/sft_dist_muon.py) | [Geometry3K](examples/rl/kimi_geometry3k_dist_muon.py) 用 4 张训练卡，另用 4 张卡运行 vLLM |
+| [Inkling 2 Mini](docs/zh-CN/config.md#mini-distmuon) | 8 个训练进程运行[文本预训练或 CPT](recipes/inkling2_mini/pretrain.py)与[图文 SFT](recipes/inkling2_mini/sft.py) | [文本 GRPO](recipes/inkling2_mini/grpo.py) 使用 8 张卡，训练与生成同卡。实验性 [Base 图文配方](docs/zh-CN/rl.md#mini-base-图文-grpo) 还要求有序 R3。 |
+
+**在 PyCharm 中查字段。** 在实际运行训练的工作树中打开 [Mini SFT 配方](recipes/inkling2_mini/sft.py)。如果从 `lr=` 跳不到声明，可以从 `DistMuonConfig` 进入基类，或在有类型标注的配置对象上从 `train.optimizer.lr` 跳转。查看默认值和约束时，也可直接打开 [`train.data_loading`](titaninfra/config/train.py)、[`train.optimizer.lr`](titaninfra/config/optimizer.py) 和 [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py) 所在的定义文件。
+
+**[修改 SFT 配方](docs/zh-CN/training-settings.md#修改配方)。** 教程给 `train.optimizer` 传入 `AdamWConfig`，Mini SFT 候选配方传入 `DistMuonConfig`。用 `TrainConfig.model_validate(...)` 读取字典时，优化器和调度器各自都要填写 `name`。使用 Muon 时，矩阵组的学习率单独设置在 `train.optimizer.muon_lr`。预热参数 `warmup_steps` 和 `warmup_ratio` 二选一，无需预热就写 `warmup_steps=0`。全局梯度裁剪仍由 `train.max_grad_norm` 控制。
 
 **启动前检查。** 在 CPU 上用 `preflight` 检查分配，再用 `plan.explain(...)` 查看批量、并行度和学习率。没有实际观测的项目保留为待核实。可按 [SFT 预检示例](docs/zh-CN/training-settings.md#核对计划与实际运行值)或 [RL 调试示例](docs/zh-CN/rl.md#debug-rl)逐步核对。
 
-**先确定训练批次从哪里来。** 预训练、CPT 和 SFT 用 `TrainConfig.data_loading` 选择加载方式。确定模型和训练步数前，先核对[输入要求](docs/zh-CN/data.md)。
+**确定训练预算。** 新配方省略 `TrainConfig.data_loading`。已有的 `data_loading="streaming"` 配方已使用 Grain。验证流也用 Grain 读取，保留独立的评估顺序。
 
 | 输入方式 | 加载与内存 | 如何设置 `steps` |
 |---|---|---|
-| `data_loading="streaming"`（默认） | Grain 按窗口读取有索引的数据源。每个 rank 默认 `num_workers=1`、`prefetch_depth=2`。 | 按 `choose` 指定记录数或用 `repeat` 指定遍数时省略，按 `proportion` 混合或未设配额时显式填写。 |
-| `data_loading="full_preload"` | 每个进程在主机内存里读入并打包全部数据源，再取自己的 DP 行。按本机所有 rank 合计预留内存。使用 `num_workers=0`。 | `choose` 和 `proportion` 都是抽样权重。两种模式及未设配额时均须显式填写步数。用 `repeat` 时省略。 |
+| 预训练、CPT 和 SFT | Grain 按窗口读有索引的数据源，默认 `prefetch_depth=2`。启动时[按 rank 自动分配加载进程](docs/zh-CN/data.md#训练行的准备方式)。 | 指定有限配额 `choose` 或 `repeat` 时省略，按 `proportion` 混合或未设配额时显式填写。 |
 | [RL](#grpo) | 省略 `train.data_loading`。直接接收 rollout 批次，无需普通训练加载器和加载进程。 | 设置更新步数。用 `environment.dataset` 和 `dataset_kwargs` 选择提示词来源。 |
+
+**接续旧训练。** 保留 `full_preload` 运行的原始版本和完整检查点。仅修改加载器名称无法还原下一批数据。切到 Grain 前先[核对回放条件](docs/zh-CN/config.md#选择训练数据加载方式)。无法验证的存档请在原版本续训，或另开实验并使用新游标。
 
 **监控和保存可以分别开关。** 预训练、SFT 和 RL 都通过 `TrainConfig(logging=logging)` 配置。下面的写法关闭可选监控，每 500 次更新保存一次，最后一次更新也保存。
 
@@ -123,22 +136,22 @@ logging = LoggingConfig(
 | [`CompileCacheConfig`](docs/zh-CN/config.md#compilecacheconfig) | `mode="auto"` | 重启时沿用同一节点本地的 `LOCAL_CACHE_ROOT`。启用托管缓存时，在启动日志中查找 `source=local`。启动器默认保留自定义后端路径。只测一次冷启动时，在命令前加 `TITANINFRA_COMPILE_CACHE='{"mode":"cold"}'`。 |
 | `ModelConfig` | `fsdp_defer_gradient_reduction=False`、`reduce_dtype="fp32"` | 延迟归约能减少通信次数，但完整梯度驻留更久。改用 BF16 会改变舍入误差。 |
 | `ModelConfig` | `fsdp_symm_mem_scope=None`、`fsdp_unshard_in_current_stream=False` | 启用对称内存前先确认 GPU 支持。在计算流上聚合参数需要按执行顺序预取。 |
-| `ModelConfig` | `enable_sequence_parallel=True` | Grain 和 RL 均要求 `tp=1`。开启序列并行时，每个微批的位置数（含填充）须能被 `cp × tp` 整除。 |
+| `ModelConfig` | `enable_sequence_parallel=True` | 本例 Kimi-VL 和 RL 使用 `tp=1`。稠密模型另查 [Grain 的 TP 限制](docs/zh-CN/config.md#并行与显存)。开启序列并行时，每个微批的位置数（含填充）须能被 `cp × tp` 整除。 |
 | `ModelConfig` | `ep_backend="standard"` | Mini 的并行配置满足要求且 `ep>1` 时，只需将此字段改为 `"deepep"` 即可试用[实验性的 DeepEP v2](docs/zh-CN/training.md#deepep-v2)。`ep=1` 时保留 `"standard"`。 |
 | `ModelConfig` | `cpu_offload=False` | 将 FSDP 参数、梯度和优化器状态放到主机内存。要求 `tp=cp=1`。开启后须关闭块输入卸载和 AdamW 动量卸载。 |
 | `ModelConfig` | `ac_offload_block_input=False` | 将块输入保存到主机锁页内存。仅支持 CUDA 上的 Inkling-2-Mini Grain 训练，要求 `ac_mode="full"` 且 `compile=False`。 |
-| `ModelConfig` | `num_pp_microbatches=1`、`pipeline_parallel_schedule="1F1B"` | 只有支持流水线的普通 `full_preload` 训练能切分模型。Grain 和 RL 均要求 `pp=1`。 |
+| `ModelConfig` | `num_pp_microbatches=1`、`pipeline_parallel_schedule="1F1B"` | `pp=1` 时保持流水线配置默认值。变更布局前先查[并行限制](docs/zh-CN/config.md#并行与显存)。 |
 | `ModelConfig` | `pipeline_parallel_layers_per_stage=None`、`pipeline_parallel_first_stage_less_layers=1`、`pipeline_parallel_last_stage_less_layers=1` | 先使用自动分层。首尾阶段各少分配一层，为嵌入层和输出层留出空间。 |
 | `ModelConfig` | `pipeline_parallel_max_outstanding_sends=None`、`pp_max_unsharded_active_stages=None`、`pp_num_unshard_lookahead_factor="auto"` | 仅当每个进程负责多个阶段时，才调整发送队列、常驻阶段数和预取距离。 |
 | `ModelConfig` | `ac_save_regions=None`、`ac_recompute_regions=None`、`ac_offload_regions=None` | 选择性重算时，保存名单和重算名单二选一。卸载会使用主机锁页内存。 |
 | `ModelConfig` | `local_compile_regions=None`、`kernel_impls=[]` | 指定编译区域需要 `compile=True`。显式选择内核时，模型和设备都必须支持该实现。 |
-| [`ModelConfig.kernels`](docs/zh-CN/config.md#kernelconfig) | `KernelConfig(overrides=())` | 默认保留原有组件。稠密 Qwen3 的 CUDA 训练使用 `full_preload` 时可选 `FusedSwiGLU()`。[Qwen3-0.6B 对话 GRPO](docs/zh-CN/rl-settings.md#qwen3-对话-grpo) 可在训练和生成两端同时启用。Grain 不支持此选项。 |
+| [`ModelConfig.kernels`](docs/zh-CN/config.md#kernelconfig) | `KernelConfig(overrides=())` | Grain 默认保留原生激活函数。稠密 Qwen3 使用 CUDA、Flex 和 `tp=pp=cp=ep=1` 时可选 `FusedSwiGLU()`。[Qwen3-0.6B 对话 GRPO](docs/zh-CN/rl-settings.md#qwen3-对话-grpo) 可在训练和生成两端同时启用 `FusedSwiGLU()`。 |
 | `TrainConfig` | `accelerator_graph="auto"`、`preprocess_microbatch_groups_lazily=False` | 延迟预处理会逐组构建掩码。此时 `"auto"` 和 `"off"` 均关闭图捕获，强制捕获会报错。 |
 | `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | 使用 CUDA 上的 Grain 融合 AdamW 时，按字节指定放在主机内存的一阶、二阶矩比例，范围为 0 到 1。按完整参数向上取整，需预留内存和传输时间。 |
-| `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | Mini [纯文本 SFT](docs/zh-CN/config.md#mini-distmuon) 或 [纯文本 GRPO](docs/zh-CN/rl-settings.md#mini-distmuon) 可在 `DistMuonConfig` 中设置 `dist_muon_compile_ns=False` 即时执行。恢复时保持布局和后端一致。 |
-| `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | 限制 DistMuon 矩阵传输的 NCCL 线程块数。Kimi K3 要求 `data_loading="full_preload"` 和 `tp=1`，默认上限为 8。Mini 默认为 0（不设上限）。设置正数时，参数须驻留在 GPU。 |
+| `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | 新任务默认使用 `"titaninfra"` 后端，即时执行。编译选项设为 `False` 也即时执行。仅 [Mini EP4](docs/zh-CN/config.md#mini-distmuon) 支持编译此内核。Mini 和 K3 可选 `"torchtitan"` 做即时 BF16 对照。[Kimi-VL](docs/zh-CN/config.md#kimi-vl-distmuon) 仅支持 `"titaninfra"` 即时 BF16。 |
+| `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | Kimi-VL 和 Mini 默认为 0（不设上限）。设置正数时，参数须驻留在 GPU。K3 旧布局默认上限为 8，要求 `tp=1`，需单独核实 Grain 支持范围。 |
 
-按训练阶段选择 `from titaninfra import Trainer` 或 `from titaninfra.rl import RLTrainer`。
+用 `from titaninfra import OfflineTrainer, RLTrainer` 导入训练器。Pretrain、SFT 和 CPT 用 `OfflineTrainer`，GRPO 和 PPO 用 `RLTrainer`。构造时只记录训练请求，调用 `.run()` 才开始训练。
 
 [5D](#5d) · [预训练](#pretrain) · [监督微调](#sft) · [混合续训](#cpt) · [GRPO](#grpo) · [PPO](#ppo) · [配方](#完整-recipe) · [模型](#模型家族) · [仓库地图](#仓库模块地图) · [安装](#安装) · [数据转换](#recordv1-与-message-转换) · [API](#公开-api)
 
@@ -215,22 +228,23 @@ Hopper GPU 上沿用 BF16。MXFP8 训练要求 SM100 或更新架构和兼容的
 
 | 入口 | 数据从哪里来 | 每次更新与训练长度 |
 |---|---|---|
-| [Pretrain](#pretrain) | `Trainer` 读取普通文本和代码 | 4 行，100,000 步 |
-| [SFT](#sft) | `Trainer` 读取对话，监督助手回复 | 4 行，1,000 步 |
-| [CPT](#cpt) | `Trainer` 抽取文本行和对话行 | 8 行，1,000 步 |
+| [Pretrain](#pretrain) | `OfflineTrainer` 读取普通文本和代码 | 每步 65,536 个输入 token，100,000 步 |
+| [SFT](#sft) | `OfflineTrainer` 读取对话，监督助手回复 | 每步目标 32,768 个输入 token，1,000 步 |
+| [CPT](#cpt) | `OfflineTrainer` 抽取文本行和对话行 | 每步目标 32,768 个输入 token，1,000 步 |
 | [GRPO](#grpo) | `RLTrainer` 从环境取数学题，vLLM 生成答案 | 1 题 × 2 次采样，设定 2 步 |
 | [PPO](#ppo) | `RLTrainer` 与计算器环境交互 | 2 题 × 8 次采样，设定 2 步 |
 
-**分清模型名、编码器和加载器。** `name="kimi_k2_7/Kimi-VL-A3B"` 选模型结构，`family="kimi_vl"` 选数据编码规则，`tokenizer_path` 指向实际词表。`data_loading="full_preload"` 选择 TitanInfra 的 `TokenTextDataLoader`。每个进程会在主机内存中读入并打包所有来源，再取自己的行。先用小分片核对内存，`num_workers` 省略或设为 0。默认的 [Grain](#弹性数据管道) 有自己的预算和恢复规则，目前不支持这个完整模型。两条路径都用 TorchTitan。
+三个普通训练示例都使用 `grain_end_policy="strict"`，请准备足量有效记录完成指定步数。小数据试跑时同步缩短步数和预热，在新目录启动。
+
+**分清模型、编码器和加载器。** `name="kimi_k2_7/Kimi-VL-A3B"` 选模型结构，`family="kimi_vl"` 选编码器，`tokenizer_path` 指向词表。三个 AdamW 示例都由 [Grain](#弹性数据管道) 自动分配加载进程。它们用于说明配置，具体数据流、布局和优化器组合仍需通过预检和训练验证。[Kimi-VL DistMuon SFT 配方](docs/zh-CN/config.md#kimi-vl-distmuon) 有单独的适用条件。
 
 普通训练示例都从 **Thinking** 快照初始化，RL 示例独立使用 **Instruct** 快照。准备完整权重和配套的 `tiktoken.model`、`tokenizer_config.json`、`tokenization_moonshot.py`。分词器会执行本地 Python，只使用审阅过的快照。RL 使用[单个控制进程](docs/zh-CN/rl.md)启动训练与推理，`environment.dataset` 决定题目来源，`rollout` 控制生成。没有有效样本时可能跳过更新。
 
 ### Pretrain
 
-[预训练脚本](docs/assets/kimi_vl/train_pretrain.py)从 JSONL 和 Parquet 的 `text` 字段读取原文。`HARD_TRUNCATE` 允许长文档跨行，`block_causal` 隔离同一行内的文档。`0.7/0.3` 是抽取打包行的权重。四张卡每卡一行，每步最多容纳 `4 × 16,384 = 65,536` 个输入位置，实际有效标签数还要扣除填充等位置。
+[预训练脚本](docs/assets/kimi_vl/train_pretrain.py)从 JSONL 和 Parquet 的 `text` 字段读取原文。`HARD_TRUNCATE` 允许长文档跨行，`block_causal` 隔离同一行内的文档。新开训练时，非填充输入位置的目标比例为 `0.7/0.3`。精确预算为每步 `4 × 16,384 = 65,536` 个非填充输入 token。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -260,7 +274,7 @@ model = ModelConfig(
     ac_mode="selective",  # Recompute selected activations to save memory.
     compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-# Proportions select packed rows. Token counts depend on the lengths of those rows.
+# A fresh run targets a 70/30 split of nonpadding inputs across these two streams.
 streams = [
     StreamConfig(
         family="kimi_vl",  # Use Kimi's native message and text conventions.
@@ -268,7 +282,7 @@ streams = [
         local="/data/general.jsonl",
         stream_id="general-text",
         data_type="text",
-        proportion=0.7,  # Sampling weight per packed row.
+        proportion=0.7,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -278,7 +292,7 @@ streams = [
         local="/data/code.parquet",
         stream_id="code-text",
         data_type="text",
-        proportion=0.3,  # Sampling weight per packed row.
+        proportion=0.3,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -294,8 +308,6 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
     local_batch_size=1,  # Rows per data rank per microbatch.
@@ -322,7 +334,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -332,10 +346,9 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_pretrain.py
 
 ### SFT
 
-[微调脚本](docs/assets/kimi_vl/train_sft.py)读取 `messages`。把一行 `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` 写入 `/data/sft.jsonl` 即可检查编码。训练时使用足量对话。`FULL_SAMPLE` 按完整对话打包。编码并对齐输入和目标后，若对话超过训练上下文，就整条跳过。原生编码器插入角色和结束标记，普通训练使用二值监督掩码。
+[微调脚本](docs/assets/kimi_vl/train_sft.py)读取 `messages`。把一行 `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` 写入 `/data/sft.jsonl` 即可检查编码。训练时使用足量对话。`FULL_SAMPLE` 按完整对话打包。编码并对齐输入和目标后，若对话超过训练上下文，就整条跳过。原生编码器插入角色和结束标记，本例使用二值监督掩码。Grain 按整行对齐累计输入，目标为每步 `4 × 8,192` 个 token。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -373,7 +386,7 @@ streams = [
         local="/data/sft.jsonl",
         stream_id="instruction-messages",
         data_type="messages",
-        proportion=1.0,  # Sampling weight per packed row.
+        proportion=1.0,  # One stream with an explicit step budget.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -389,10 +402,9 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # One local row per rank gives four rows per optimizer update.
+    # Target four full rows of input tokens. Keep the last conversation intact.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
@@ -422,7 +434,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -434,7 +448,7 @@ if __name__ == "__main__":
 | `tok_embeddings.weight` | 0.1 | `1e-6` | `1e-7` |
 | 其余未冻结参数 | 1 | `1e-5` | `1e-6` |
 
-没有匹配任何参数的规则会在创建优化器时报错。这里的学习率规则先于 `freeze_params`，因此请让两者互不重叠。`max_grad_norm=1.0` 在更新前裁剪全局梯度范数。[配置指南](docs/zh-CN/config.md)还解释了如何独立调整标量日志、昂贵的诊断和保存频率。
+没有匹配任何参数的规则会在创建优化器时报错。此 Kimi-VL AdamW 示例使用分层学习率，省略 `freeze_params`。在此 Grain 布局上冻结视觉编码器时，须同时省略分层学习率覆盖和验证流。`max_grad_norm=1.0` 在更新前裁剪全局梯度范数。[配置指南](docs/zh-CN/config.md)还解释了如何独立调整标量日志、诊断和保存频率。
 
 ```bash
 torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_sft.py
@@ -442,10 +456,9 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_sft.py
 
 ### CPT
 
-[混合续训脚本](docs/assets/kimi_vl/train_cpt.py)对原文和对话分别编码、打包。全局 8 行除以 4 个 DP rank 和本地批量 1，每个 rank 在一次更新前累积 **2 个微批**。每步最多容纳 32,768 个输入位置。对话会屏蔽用户提问，70/30 的抽样权重不能直接换算为参与损失的 token 比例。
+[混合续训脚本](docs/assets/kimi_vl/train_cpt.py)对原文和对话分别编码、打包。目标为每步 `8 × 4,096 = 32,768` 个非填充输入 token。保留完整对话时，每步行数和微批数可能变化。对话会屏蔽用户提问，参与损失的 token 占比可能偏离 70/30 的输入目标。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -477,7 +490,7 @@ model = ModelConfig(
     ac_mode="selective",  # Recompute selected activations to save memory.
     compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-# Proportions select packed rows. Token counts depend on the lengths of those rows.
+# A fresh run targets a 70/30 split of nonpadding inputs across these two streams.
 streams = [
     StreamConfig(
         family="kimi_vl",  # Use Kimi's native message and text conventions.
@@ -485,7 +498,7 @@ streams = [
         local="/data/raw/pretrain.jsonl",
         stream_id="text",
         data_type="text",
-        proportion=0.7,  # Sampling weight per packed row.
+        proportion=0.7,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -495,7 +508,7 @@ streams = [
         local="/data/raw/sft.parquet",
         stream_id="messages",
         data_type="messages",
-        proportion=0.3,  # Sampling weight per packed row.
+        proportion=0.3,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -511,12 +524,11 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # Eight rows per update / (four ranks x one row) = two microbatch groups.
+    # Target eight full rows of input tokens. Whole conversations can change the group count.
     accelerator_graph="off",  # EP=4 already requires eager execution.
-    # Compare preparing both groups up front with preparing each just before use.
+    # Compare preparing all groups up front with preparing each just before use.
     preprocess_microbatch_groups_lazily=False,  # Set True for the second run.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=8,
@@ -541,7 +553,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -729,7 +743,7 @@ config = RLConfig(
 )
 
 if __name__ == "__main__":
-    from titaninfra.rl import RLTrainer
+    from titaninfra import RLTrainer
 
     result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
@@ -903,7 +917,7 @@ config = RLConfig(
 )
 
 if __name__ == "__main__":
-    from titaninfra.rl import RLTrainer
+    from titaninfra import RLTrainer
 
     result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
@@ -947,9 +961,9 @@ algorithm = PPOConfig(
 
 ## 弹性数据管道
 
-**以下预算规则用于[支持 Grain 的模型](docs/zh-CN/training.md#grain-cp-sft)。** 两种普通训练加载方式都可以从 `StreamConfig.local` 读取 JSONL、Parquet、Lance 或完整 RecordV1 包。使用 `data_loading="streaming"` 时，`choose=100` 表示选取 100 条有效记录。使用 `data_loading="full_preload"` 时，它表示抽取打包行时这条流的权重为 100，须显式指定 `steps`。
+**[Grain 输入预算](docs/zh-CN/data.md#为自己的数据选择预算)。** 用 `StreamConfig.local` 指向所选编码器支持的 JSONL、Parquet、Lance 或 RecordV1 包。新训练的 `choose=100` 表示在打包和分配给各 DP 进程前不放回地选取 100 条有效记录，省略 `steps`。旧检查点请参阅[配额迁移](docs/zh-CN/data.md#混合与调度)。
 
-`proportion` 配合显式步数；有限数据可用 `repeat` 或 `choose`。Grain 的 `grain_budget_policy` 默认使用 `exact`，每步真实输入必须恰好达到预算。固定步数或有限配额的消息 SFT 可参考[累计预算示例](docs/zh-CN/data.md#为自己的数据选择预算)。固定步数文本预训练可用 [`grain_end_policy="cycle"`](docs/zh-CN/data.md#逐流循环文本)，从同一流的下一轮补齐短行。按完整数据集的实际分词和打包结果核对预算。这些数据预算用于 Grain 数据流。RL 示例由环境提供提示词。
+`proportion` 配合显式步数；有限数据可用 `repeat` 或 `choose`。Grain 的 `grain_budget_policy` 默认使用 `exact`，每步真实输入必须恰好达到预算。固定步数或有限配额的消息 SFT 可参考[累计预算示例](docs/zh-CN/data.md#为自己的数据选择预算)。固定步数的纯文本预训练采用 `exact` 和 `hard_truncate` 时，设置 `grain_end_policy="infinite"` 可从同一流的下一轮补齐短行。按完整数据集的实际分词和打包结果核对预算。这些数据预算用于 Grain 数据流。RL 示例由环境提供提示词。
 
 **Elastic Grain（实验性）**：调度器从本地 JSONL、Parquet 或 Lance 读取原始记录，逐流打包，再把整行分配给各张 GPU。选择配方前，先检查[输入预算与 GPU 分配](docs/zh-CN/data.md#elastic-grain输入预算)和[尾批处理](docs/zh-CN/data.md#elastic-grain尾批处理)。
 
@@ -997,12 +1011,14 @@ algorithm = PPOConfig(
 | **Gemma4** | Sliding/full 混合注意力、并行 MLP+MoE、GELU experts 和 weight tying。 |
 | **Qwen3.5** | GatedDeltaNet/full-attention 混合 decoder、vision encoder、MRoPE 和多模态训练。 |
 | **[Inkling 2 Mini](docs/zh-CN/training.md#inkling-2-mini)** | `inkling2_loop/Mini`：共享核心循环三轮，128 个专家选 8，支持文本预训练、文本与图文 SFT。 |
-| **TorchTitan fallback** | 通过上游 registry 接入 Llama4、Kimi K2.7/Kimi-VL 等其他家族。 |
+| **其他本地家族** | Kimi K2.7、K3、K3.1、Inkling 2、Qwen3.6 至 4、Flux 和 Muse。固定版本及来源见[源码清单](titaninfra/models/torchtitan_sources.json)。 |
+
+训练和权重转换共用[本地注册表](titaninfra/models/__init__.py)。
+缺少实现或依赖时会直接报错。训练、断点恢复和 rollout 支持范围请分别核对所选配方。
 
 ## 自研 GPU kernels
 
-省略 `model.kernels` 即可保留模型原有组件。稠密 Qwen3 在 CUDA 上使用 `full_preload` 训练时，
-可以复制配方试用[融合激活函数](docs/zh-CN/config.md#kernelconfig)，用原配方作对照。
+省略 `model.kernels` 即可保留原生组件。尝试融合激活函数前，请先查看所用模型和训练阶段[支持的替换方式](docs/zh-CN/config.md#kernelconfig)。
 
 使用原生算子时保持 `ModelConfig.kernel_impls=[]`。所有 RL 训练和本页的 `kimi_k2_7` 示例都应保留空列表。
 普通 CUDA 训练中，DeepSeek V4 可选 `hc_pre`、`hc_post` 和 `hc_head`，
@@ -1011,15 +1027,15 @@ algorithm = PPOConfig(
 
 ## 完整 recipe
 
-[训练实战指南](docs/zh-CN/recipes.md)和 [Inkling 2 Mini 配方](recipes/README.md)给出[文本预训练](recipes/inkling2_mini/pretrain.py)、[图文 SFT](recipes/inkling2_mini/sft.py) 和[同卡 GRPO](recipes/inkling2_mini/grpo.py) 的启动方式。
+[Inkling 2 Mini 配方](recipes/README.md) 保留了原有的 [AdamW 预训练](recipes/inkling2_mini/pretrain_adamw.py)、[AdamW SFT](recipes/inkling2_mini/sft_adamw.py) 和 [MuonAdamW GRPO](recipes/inkling2_mini/grpo_muon_adamw.py) 入口，供对照和续训使用。启动方式见[训练实战指南](docs/zh-CN/recipes.md)。
 下表列出各示例的数据、批量和训练目标。Kimi RL 作业使用上面的控制进程，填好 HF 路径后只启动一次。
 表中链接的 RL 文件提供可导入的配置。
 
 | 示例 | 输入和批量 | 训练或评分规则 |
 |---|---|---|
-| [Pretrain](docs/assets/kimi_vl/train_pretrain.py) | 通用 JSONL 和代码 Parquet，按行混合 70/30 | 每行 16,384 个 token，AdamW 学习率 `3e-4`。[分词器要求](docs/zh-CN/training.md#2-完整-pretrain-recipe) |
+| [Pretrain](docs/assets/kimi_vl/train_pretrain.py) | 通用 JSONL 和代码 Parquet，输入目标占比 70/30 | 每行 16,384 个 token，AdamW 学习率 `3e-4`。[分词器要求](docs/zh-CN/training.md#2-完整-pretrain-recipe) |
 | [SFT](docs/assets/kimi_vl/train_sft.py) | 对话，1,000 步 | 保留完整样本，AdamW 学习率 `1e-5`。[配置分层学习率](docs/zh-CN/training.md#3-完整-sft-recipe) |
-| [CPT](docs/assets/kimi_vl/train_cpt.py) | 文本和消息，按行混合 70/30 | 批量 8，长度 4,096，预热 100 步 |
+| [CPT](docs/assets/kimi_vl/train_cpt.py) | 文本和消息，输入目标占比 70/30 | 批量 8，长度 4,096，预热 100 步 |
 | [数学 GRPO](examples/rl/kimi_math.py) | GSM8K 训练集，1 题 × 2 次采样 | 同题组内比较奖励，对有效 token 的损失取平均 |
 | [OpenMath GRPO](examples/rl/kimi_openmath16.py) | 固定批次 16 × 16，或流式 2 × 16 | 检查方框中的答案，`lr=1e-5`，更新 32 步，分 8 块计算损失 |
 | [PPO](examples/rl/kimi_ppo.py) / [actor-critic PPO](examples/rl/kimi_ppo_critic.py) | 两道计算器题各采样 8 次 | 使用批内奖励基线，或用共享价值头逐 token 算 GAE |
@@ -1121,7 +1137,7 @@ rubric = FunctionRubricConfig(fn="titaninfra.rl.gym:rl_gym_reward")
 
 ### Elastic Grain
 
-**先安装固定的训练引擎。** 在 Linux GPU 环境从仓库根目录执行。训练依赖锁定 [TorchTitan v0.5.0](https://pypi.org/project/torchtitan/0.5.0/)。构建脚本校验官方源码归档及依赖文件，在临时目录里只将 Grain 从 0.2.18 调为 0.2.19，并将本地 wheel 标记为 `0.5.0+titaninfra.grain019`。不要让其他 TorchTitan 源码目录覆盖环境中的包。离线构建可把 `--pypi` 换为已下载的官方 `torchtitan-0.5.0.tar.gz`。
+**先安装固定的训练引擎。** 在 Linux GPU 环境从仓库根目录执行。训练依赖锁定 [TorchTitan v0.5.0](https://pypi.org/project/torchtitan/0.5.0/)。构建脚本会校验官方源码归档、固定 Grain 0.2.19，并将当前代码的共享模型组件打包到 TorchTitan 命名空间下。请使用独立环境，保留随包生成的 `.models.json` 摘要。旧包也使用版本号 `0.5.0+titaninfra.grain019`，安装检查会逐一核对共享 Python 文件。不要让其他 TorchTitan 源码目录覆盖环境中的包。离线构建可把 `--pypi` 换为已下载的官方 `torchtitan-0.5.0.tar.gz`。
 
 在 Debian/Ubuntu 上，请先安装对应的 `python3.12-venv` 软件包，确保创建虚拟环境时可用 `ensurepip`。
 
@@ -1132,7 +1148,7 @@ python -m pip install --upgrade pip
 # 仅限 Linux CUDA 13.2：若默认镜像缺少此版本，取消下一行注释，先从 PyTorch 官方索引安装。
 # python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch==2.16.0
 work=$(mktemp -d)
-bash scripts/build_grain_engine.sh --pypi "$work/wheels"
+bash scripts/build_grain_engine.sh --local-models --pypi "$work/wheels"
 
 python -m pip install "$work"/wheels/torchtitan-*.whl -e '.[train]'
 python -m pip check
@@ -1160,9 +1176,9 @@ PYTHON
 
 安装后按[四卡 Kimi-VL 教程](docs/zh-CN/training.md)准备完整模型。下方 Thinking-2506 检查只验证另一版分词器和 Grain 数据处理，不能代替模型训练验证。
 
-`data_loading="streaming"` 的用法见 [RecordV1](docs/zh-CN/data.md#recordv1) 和[本地图像引用](docs/zh-CN/data.md#recordv1-图片引用)。[静态 RL 任务](docs/zh-CN/rl.md#recordv1-rl)也可以读取同一格式的提示词。
+Grain 训练和验证的输入示例见 [RecordV1](docs/zh-CN/data.md#recordv1) 和[本地图像引用](docs/zh-CN/data.md#recordv1-图片引用)。[静态 RL 任务](docs/zh-CN/rl.md#recordv1-rl)也可以读取同一格式的提示词。
 
-**Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录运行[定向测试](tests/test_grain_kimi_pipeline.py)，将路径替换为受信的本地词表目录（会执行其中的 `tokenization_moonshot.py`）。测试覆盖 JSONL、Parquet、Lance 互转、纯文本消息，以及底层 GrainLoader 的纯文本与外部 PNG 图文预训练跨格式恢复。Grain 消息入口支持一轮用户内联 Base64 PNG 多图与助手纯文本回复；独立 Kimi 编码器仍只接受文本。官方像素处理等价性和模型训练需独立验证。
+**Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录运行[定向测试](tests/test_grain_kimi_pipeline.py)，将路径替换为受信的本地词表目录（会执行其中的 `tokenization_moonshot.py`）。测试覆盖 JSONL、Parquet、Lance 互转、纯文本消息，以及底层 GrainLoader 的纯文本与外部 PNG 图文预训练跨格式恢复。更换预处理规则或恢复训练前，请先检查 [Kimi-VL 图像输入和游标兼容性](docs/zh-CN/data.md#kimi-vl-图像预处理)。
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 数据验证使用 `family="kimi_vl_thinking_2506"` 和 `full_sample`。默认使用 manual 掩码和空 `message_mask`。助手可在正文前提供思考块，用 `message_mask={"type_overrides": {"thinking": 0.25}}` 调整倍率。旧 `thinking_scale` 可单独使用。显式 `auto` 或两项并用会报错。
 
@@ -1203,7 +1219,7 @@ cuDNN / Ubuntu 24.04**，包含 Python 3.12、固定 TorchTitan revision 和完�
 ```bash
 docker build -t titaninfra:rolling .
 docker run --rm -it titaninfra:rolling \
-  python -c "from titaninfra import Trainer; from titaninfra.config import ModelConfig; print('OK')"
+  python -c "from titaninfra import OfflineTrainer; from titaninfra.config import ModelConfig; print('OK')"
 ```
 
 GPU 训练需要宿主机安装 NVIDIA Container Toolkit，然后运行：
@@ -1411,7 +1427,7 @@ print(health.has_moe, bias_schedule.calibration_steps)
 
 ```python
 from titaninfra import (
-    Trainer, TrainResult,
+    OfflineTrainer, RLTrainer, TrainResult,
     to_hf, from_hf,
     download_hf_assets, compare_losses, diagnose_hf_checkpoint,
     get_template, list_templates, register_template,
@@ -1421,16 +1437,18 @@ from titaninfra.config import (
     GRPOConfig, ModelConfig, MoEBiasSchedule, PackStrategy,
     PPOConfig, RLConfig, StreamConfig, TrainConfig,
 )
-from titaninfra.rl import RLResult, RLTrainer
+from titaninfra.rl import RLResult
 ```
+
+旧脚本中的 `Trainer(...)` 通过临时兼容函数立即执行。新脚本请用 `OfflineTrainer(...).run()`。原有的 `from titaninfra.rl import RLTrainer` 仍然有效。
 
 `ModelConfig`、`TrainConfig` 和 `StreamConfig` 刻意要求显式写出算法相关字段，避免 recipe 静默依赖隐藏的优化器、精度、attention 或 warmup 默认值。详见 [API 参考](docs/zh-CN/api.md)。
 
 ## 当前范围与未来方向
 
-- **训练**支持通过 `full_preload` 和 `streaming`（Grain）读取文本、对话和混合数据流，提供断点恢复、监控以及适用的 FSDP2、TP、CP、EP 组合。可用架构见[模型家族](#模型家族)。
+- **训练**使用 Grain 读取文本、对话和混合数据流，支持断点恢复和监控。启动前请核对[模型家族](#模型家族)和并行布局。
 - **强化学习**支持 GRPO、无价值头的 PPO 和同步 actor-critic PPO。同步多轮专家回放可与价值头组合使用。支持的模型、优化器和调度方式见 [RL 指南](docs/zh-CN/rl.md)。
-- **当前限制**　只有支持流水线分层的普通 `full_preload` 配方可跨卡拆分模型层。Grain 和 RL 权重发布均要求 `pp=1`。RL 的预填充与解码需要一起部署。采用流水线调度时，采样策略最多落后一次更新。
+- **当前限制**　请先核对所用 Grain 配方是否支持 TP 和 PP。RL 权重发布要求 `pp=1`。RL 的预填充与解码需要一起部署。采用流水线调度时，采样策略最多落后一次更新。
 
 ## 文档
 

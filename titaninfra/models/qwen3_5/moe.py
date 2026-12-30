@@ -23,13 +23,7 @@ from torchtitan.models.common.linear import Linear
 
 
 class SigmoidGatedFeedForward(DenseFeedForward):
-    """Qwen3.5 shared expert / dense FFN with a per-token sigmoid output gate.
-
-    Replaces titaninfra's old hand-rolled ``SharedExperts(FeedForward)``:
-    same ``sigmoid(gate(x)) * ffn(x)`` math, now built on the common
-    ``DenseFeedForward`` base (fused ``w13`` gate+up projection) instead of
-    the older separate ``w1``/``w3`` ``FeedForward`` base.
-    """
+    """Qwen3.5 shared FFN with a per-token sigmoid output gate."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(DenseFeedForward.Config):
@@ -79,7 +73,7 @@ class SigmoidGatedFeedForward(DenseFeedForward):
         return sigmoid_gate(gate_out_T1, out_TD)
 
 
-@local_compile("shared_expert_gate", batch_invariant=True)
+@local_compile("shared_expert_gate", is_batch_invariant=True, is_bitwise=False)
 def sigmoid_gate(gate_T1: torch.Tensor, out_TD: torch.Tensor) -> torch.Tensor:
     """Scale each token's output by the sigmoid of its gate."""
     return torch.sigmoid(gate_T1) * out_TD

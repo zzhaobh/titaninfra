@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from struct import Struct
@@ -56,13 +57,15 @@ def _kinds(value):
     return set()
 
 
-def index(handle, path, schema):
+def index(handle, path, schema, *, on_row: Callable[[dict], None] | None = None):
     digest = sha256()
     offsets = bytearray(_OFFSET.pack(0))
     size = 0
     while raw := handle.readline(_MAX_LINE + 1):
         line = len(offsets) // _OFFSET.size
         row = decode(raw, path, line, size)
+        if on_row is not None:
+            on_row(row)
         for name, value in row.items():
             if name not in schema:
                 if len(schema) >= 65536:

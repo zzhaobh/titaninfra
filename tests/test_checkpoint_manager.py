@@ -131,7 +131,7 @@ def test_async_return_does_not_wait_or_claim_durability(manager_type):
     manager.save_future.set_result(None)
 
 
-def test_enabled_waits_delegate_and_backend_methods_are_inherited(manager_type):
+def test_enabled_waits_delegate_and_torchtitan_owns_save_lifecycle(manager_type):
     manager = object.__new__(manager_type)
     manager.load_only = False
     for name in ("maybe_wait_for_saving", "maybe_wait_for_staging"):
@@ -147,7 +147,9 @@ def test_enabled_waits_delegate_and_backend_methods_are_inherited(manager_type):
         with patch.object(CheckpointManager, "_load_checkpoint") as load:
             manager._load_checkpoint(states, "selected", from_hf=False, from_quantized=False)
             load.assert_called_once_with(states, "selected", from_hf=False, from_quantized=False)
-    for name in ("_save", "dcp_save", "_close",
+    # Only the synchronous local storage writer changes. TorchTitan still
+    # schedules the save, waits for staging, and prunes older checkpoints.
+    for name in ("_save", "_close",
                  "_wait_for_saving",
                  "_maybe_wait_for_staging", "_purge_stale_checkpoints"):
         assert getattr(manager_type, name) is getattr(CheckpointManager, name)
@@ -161,6 +163,15 @@ def test_factories_select_subclass_without_changing_config_fields(relative, func
     source = Path(__file__).resolve().parents[1] / relative
     tree = ast.parse(source.read_text())
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function)
+    if function == "build_torchtitan_trainer_config":
+        # The native configuration now delegates manager selection to the LoRA-aware factory.
+        factory = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_checkpoint_manager_config")
+        forwarded = [
+            n for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == factory.name
+        ]
+        assert len(forwarded) == 1
+        node = factory
     imports = [n for n in ast.walk(node) if isinstance(n, ast.ImportFrom)]
     assert any(n.module == "titaninfra.checkpointing" and
                any(a.name == "TitanInfraCheckpointManager" for a in n.names) for n in imports)
@@ -168,7 +179,12 @@ def test_factories_select_subclass_without_changing_config_fields(relative, func
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "TitanInfraCheckpointManager"]
     assert len(calls) == 1
     assert calls[0].func.attr == "Config"
-    assert {kw.arg for kw in calls[0].keywords} == {
+    options = calls[0].keywords
+    if function == "build_torchtitan_trainer_config":
+        assert len(options) == 1 and options[0].arg is None
+        assert isinstance(options[0].value, ast.Name) and options[0].value.id == "options"
+        options = forwarded[0].keywords
+    assert {kw.arg for kw in options} == {
         "folder", "load_only", "interval", "keep_latest_k", "initial_load_path", "initial_load_in_hf",
         "initial_load_model_only", "load_step", "exclude_from_loading", "async_mode",
         "last_save_model_only", "last_save_in_hf", "export_dtype", "enable_first_step_checkpoint",
@@ -176,7 +192,15 @@ def test_factories_select_subclass_without_changing_config_fields(relative, func
     }
 
 
-def test_real_cpu_dcp_roundtrip(manager_type, tmp_path):
+@pytest.mark.parametrize("shard_bytes", [None, 8])
+def test_real_cpu_dcp_roundtrip(manager_type, tmp_path, monkeypatch, shard_bytes):
+    import sys
+
+    if shard_bytes is not None:
+        from titaninfra.checkpointing._writer import BoundedFileSystemWriter
+
+        monkeypatch.setattr(BoundedFileSystemWriter, "_shard_bytes", shard_bytes)
+
     class State:
         def __init__(self):
             self.value = torch.tensor([3.0])
@@ -193,17 +217,24 @@ def test_real_cpu_dcp_roundtrip(manager_type, tmp_path):
     manager = manager_type.Config(folder=str(tmp_path), interval=1, keep_latest_k=0,
                                   last_save_model_only=False).build(
         model_parts=[model], optimizers=state, lr_schedulers=State(), ema=None,
-        extra_states={"resume": state}, sd_adapter=None,
+        extra_states={"dataloader": state}, sd_adapter=None,
     )
     events = []
     manager.event_observer = events.append
     try:
         assert manager.save(1) is True
         assert (tmp_path / "step-1" / ".metadata").is_file()
+        shards = list((tmp_path / "step-1").glob("*.distcp"))
+        if shard_bytes is None:
+            assert len(shards) == 1
+        else:
+            assert len(shards) > 1
         with torch.no_grad():
             for param in model.parameters():
                 param.zero_()
             state.value.zero_()
+        # Restoring a normal data cursor must also work without the retired loader.
+        monkeypatch.setitem(sys.modules, "titaninfra.data.token_dataloader", None)
         assert manager.load(step=1) is True
         for name, value in model.state_dict().items():
             torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
@@ -213,6 +244,21 @@ def test_real_cpu_dcp_roundtrip(manager_type, tmp_path):
     assert [(e.operation, e.stage) for e in events] == [
         (op, stage) for op in ("save", "load", "close") for stage in ("started", "returned")
     ]
+
+
+@pytest.mark.parametrize("mode,hf,path", [
+    ("async", False, "step-1"),
+    ("async_with_pinned_mem", False, "step-1"),
+    ("disabled", True, "export"),
+    ("disabled", False, "s3://bucket/step-1"),
+])
+def test_non_file_or_async_save_preserves_torchtitan_writer(manager_type, mode, hf, path):
+    from torchtitan.components.checkpointer import AsyncMode
+
+    manager = object.__new__(manager_type)
+    with patch.object(CheckpointManager, "dcp_save") as parent:
+        assert manager.dcp_save({}, path, AsyncMode(mode), True, hf) is parent.return_value
+    parent.assert_called_once_with({}, path, AsyncMode(mode), True, hf)
 
 
 def test_ordinary_factory_builds_subclass_config(manager_type):

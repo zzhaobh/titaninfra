@@ -40,7 +40,6 @@ def test_common_training_builder_forwards_strict_torchtitan_debug(enabled):
         validator_cfg=MagicMock(),
         ckpt_setup=CheckpointSetup("checkpoints", "./outputs", None, False),
         ckpt_dir="checkpoints",
-        build_quantization_config_fn=lambda mc: {},
     )
     assert config.debug.seed == 0
     assert config.debug.deterministic is enabled
@@ -56,7 +55,7 @@ def test_grain_host_streams_follow_effective_seed_and_restore(monkeypatch, stric
     import torch
 
     from titaninfra.checkpointing import grain as checkpoint
-    from titaninfra.engine import grain
+    from titaninfra.engine import grain, train_step
 
     class EngineCreated(Exception):
         pass
@@ -67,6 +66,8 @@ def test_grain_host_streams_follow_effective_seed_and_restore(monkeypatch, stric
         engine.parallelism_context = SimpleNamespace(cp_enabled=False)
 
     def initialize_trainer(trainer, config):
+        assert isinstance(trainer, train_step.OfflineTrainer)
+        assert issubclass(trainer.engine_cls, train_step.TrainingEngine)
         trainer.engine_cls()
         raise EngineCreated
 
@@ -74,8 +75,8 @@ def test_grain_host_streams_follow_effective_seed_and_restore(monkeypatch, stric
         return random.random(), np.random.random(), torch.rand(()).item()
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(grain.TitanInfraTrainingEngine, "__init__", initialize_engine)
-    monkeypatch.setattr(grain.TitanInfraTrainer, "__init__", initialize_trainer)
+    monkeypatch.setattr(train_step.TrainingEngine, "__init__", initialize_engine)
+    monkeypatch.setattr(train_step.TorchTitanTrainer, "__init__", initialize_trainer)
     config = SimpleNamespace(parallelism=SimpleNamespace())
     train = make_test_train_config(data_loading="streaming", seed=42, deterministic_training=strict)
     original = checkpoint.capture()

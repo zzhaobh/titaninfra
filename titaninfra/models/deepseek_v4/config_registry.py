@@ -1,7 +1,7 @@
 """DeepSeek V4 config registry — flavor factories + ``model_registry``.
 
-Flavors cover dense/sliding-window and CSA/HCA compressed attention; fp4/fp8
-remain deferred:
+Flavors cover sliding-window and CSA/HCA compressed attention. Packed
+release inputs are converted by the storage reader before training.
 
 * ``debugmodel`` — tiny CI/CPU-node model.
 * ``16B`` — titaninfra-original V4-shaped model sized to Moonlight-16B-A3B scale
@@ -14,13 +14,13 @@ All flavors use ``ComplexRoPE`` — REQUIRED: the attention's output inverse-RoP
 complex RoPE cache (a real cos/sin cache would make ``.conj()`` a no-op → wrong).
 
 Hash routing: the first ``num_hash_layers`` MoE layers route via a per-token-id
-``tid2eid`` buffer. That buffer is populated deterministically by
-``_populate_tid2eid`` (token_id → experts by modular hash); without population
-every token would route to expert 0.
+``tid2eid`` buffer. The router initializes this buffer at construction and the checkpoint
+adapter restores it in integer precision.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from collections.abc import Callable
 from functools import partial
@@ -62,9 +62,17 @@ from torchtitan.models.common.moe.sharding import router_gate_sharding_config
 from torchtitan.models.common.rope import YaRNScalingConfig
 
 from titaninfra.config._moe_balance import get_moe_balance
+from titaninfra.models.deepseek_v4._sharding import (
+    dsa_inner_attention_sharding_config,
+    mtp_block_sharding_config,
+    mtp_hc_head_sharding_config,
+)
+from titaninfra.models.deepseek_v4.attention import SlidingWindowAttention
+from titaninfra.models.deepseek_v4.mhc import HcHead
 from titaninfra.models.deepseek_v4.model import (
     DeepSeekV4Attention,
     DeepSeekV4Model,
+    DeepSeekV4MTPBlock,
     DeepSeekV4TransformerBlock,
 )
 from titaninfra.models.deepseek_v4.router import DeepSeekV4Router
@@ -407,6 +415,107 @@ def _build_dsv4_layers(
     return layers
 
 
+def _prediction_block(spec: DeepSeekV4Model.Config, depth: int) -> DeepSeekV4MTPBlock.Config:
+    """Preserve the transformed MoE and parallel layouts, with an uncompressed window."""
+    block = copy.deepcopy(spec.layers[-1])
+    attn = block.attention
+    if spec.released_layout:
+        from .flavors import _make_mtp_inner_block
+
+        rope = ComplexRoPE.Config(
+            dim=attn.rope_head_dim, max_context_length=spec.max_context_length, theta=10000.0
+        )
+        attention = _make_mtp_inner_block(block, rope).attention
+        attention.layer_id = len(spec.layers) + depth
+    else:
+        attention = dataclasses.replace(
+            attn,
+            layer_type="sliding_attention",
+            compress_rate=0,
+            compressor=None,
+            indexer=None,
+            indexer_loss_coeff=0.0,
+            preserve_dtype_params=("attn_sink",),
+            use_gather_kernel=False,
+            inner_attention=SlidingWindowAttention.Config(
+                window_size=attn.sliding_window,
+                compress_ratio=1,
+                softmax_scale=attn.head_dim**-0.5,
+                sharding_config=dsa_inner_attention_sharding_config(compress_ratio=1),
+            ),
+        )
+    router = getattr(block.feed_forward, "router", None)
+    if router is not None:
+        # Router IDs count MoE layers only, excluding a possible dense prefix.
+        router.layer_id += depth + 1
+        if router.layer_id < router.n_hash_layers:
+            raise ValueError("DeepSeek V4 MTP expects non-hash prediction layers")
+        router.sharding_config = deepseek_v4_router_sharding_config(
+            layer_id=router.layer_id, n_hash_layers=router.n_hash_layers
+        )
+
+    def projection() -> Linear.Config:
+        return Linear.Config(
+            in_features=spec.dim,
+            out_features=spec.dim,
+            bias=False,
+            param_init=_LINEAR_INIT,
+            sharding_config=replicated_state_sharding_config("weight"),
+        )
+
+    def norm() -> RMSNorm.Config:
+        return RMSNorm.Config(
+            normalized_shape=spec.dim,
+            eps=spec.norm_eps,
+            param_init=_NORM_INIT,
+            sharding_config=replicated_state_sharding_config("weight"),
+        )
+
+    sharding = mtp_block_sharding_config()
+    sharding.state_shardings.update(transformer_block_sharding_config().state_shardings)
+    return DeepSeekV4MTPBlock.Config(
+        dim=spec.dim,
+        hc_mult=spec.hc_mult,
+        hc_sinkhorn_iters=block.hc_sinkhorn_iters,
+        sinkhorn=block.sinkhorn,
+        hc_eps=spec.hc_eps,
+        norm_eps=spec.norm_eps,
+        attention=attention,
+        attention_norm=block.attention_norm,
+        ffn_norm=block.ffn_norm,
+        feed_forward=block.feed_forward,
+        e_proj=projection(),
+        h_proj=projection(),
+        enorm=norm(),
+        hnorm=norm(),
+        mtp_norm=norm(),
+        hc_head=HcHead.Config(
+            dim=spec.dim,
+            hc_mult=spec.hc_mult,
+            norm_eps=spec.norm_eps,
+            eps=spec.hc_eps,
+            param_init={
+                "hc_fn": partial(nn.init.normal_, std=0.02),
+                "hc_base": nn.init.zeros_,
+                "hc_scale": nn.init.ones_,
+            },
+            sharding_config=mtp_hc_head_sharding_config(),
+        ),
+        preserve_dtype_params=tuple(sharding.state_shardings),
+        sharding_config=sharding,
+    )
+
+
+def enable_mtp(spec: DeepSeekV4Model.Config, *, flavor: str | None = None) -> DeepSeekV4Model.Config:
+    """Enable the prediction depths declared by this architecture."""
+    if spec.mtp_layers:
+        raise ValueError("DeepSeek V4 MTP layers already configured")
+    if spec.num_nextn_predict_layers < 1:
+        raise ValueError(f"DeepSeek V4 flavor {flavor!r} has no prediction layers")
+    layers = [_prediction_block(spec, depth) for depth in range(spec.num_nextn_predict_layers)]
+    return dataclasses.replace(spec, mtp_layers=layers)
+
+
 def _make_model_config(
     *,
     dim: int,
@@ -666,60 +775,32 @@ def _16b(
     )
 
 
-def _flash(
-    attn_backend, moe_comm_backend, non_blocking_capacity_factor=None, parallelism: ParallelismConfig | None = None
-):
-    # DeepSeek-V4-Flash (confirmed config.json).
-    return _make_model_config(
-        parallelism=parallelism,
-        dim=4096,
-        n_layers=43,
-        n_dense_layers=2,
-        vocab_size=129280,
-        n_heads=64,
-        q_lora_rank=1024,
-        o_lora_rank=1024,
-        o_groups=8,
-        moe_hidden_dim=2048,
-        dense_hidden_dim=8192,
-        num_experts=256,
-        num_shared_experts=1,
-        top_k=6,
-        num_hash_layers=3,
-        routed_scaling_factor=1.5,
-        max_seq_len=4096,
-        attn_backend=attn_backend,
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-    )
+def _native(
+    flavor: str,
+    attn_backend: str,
+    moe_comm_backend: str,
+    non_blocking_capacity_factor: float | None = None,
+    parallelism: ParallelismConfig | None = None,
+) -> DeepSeekV4Model.Config:
+    """Use the released sparse attention layout and the selected EP dispatcher."""
+    from .flavors import build_model_config
 
+    if attn_backend != "flex":
+        raise ValueError("DeepSeek V4 sparse attention does not accept an attention backend override")
+    config = build_model_config(flavor, parallelism=parallelism)
+    if moe_comm_backend != "standard":
+        from titaninfra.models._tt_compat import make_token_dispatcher_config
 
-def _pro(
-    attn_backend, moe_comm_backend, non_blocking_capacity_factor=None, parallelism: ParallelismConfig | None = None
-):
-    # DeepSeek-V4-Pro / "1.6T" (confirmed config.json).
-    return _make_model_config(
-        parallelism=parallelism,
-        dim=7168,
-        n_layers=61,
-        n_dense_layers=3,
-        vocab_size=129280,
-        n_heads=128,
-        q_lora_rank=1536,
-        o_lora_rank=1024,
-        o_groups=16,
-        moe_hidden_dim=3072,
-        dense_hidden_dim=18432,
-        num_experts=384,
-        num_shared_experts=1,
-        top_k=6,
-        num_hash_layers=3,
-        routed_scaling_factor=2.5,
-        max_seq_len=4096,
-        attn_backend=attn_backend,
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-    )
+        for layer in config.layers:
+            ffn = layer.feed_forward
+            ffn.routed_experts.token_dispatcher = make_token_dispatcher_config(
+                num_experts=ffn.num_experts,
+                top_k=ffn.router.top_k,
+                comm_backend=moe_comm_backend,
+                hidden_dim=config.dim,
+                non_blocking_capacity_factor=non_blocking_capacity_factor,
+            )
+    return config
 
 
 def _16b_csa(
@@ -762,8 +843,11 @@ deepseek_v4_configs: dict[str, Callable] = {
     "debugmodel-p3-32k": _debugmodel_p3_32k,
     "16B": _16b,
     "16B-csa": _16b_csa,
-    "Flash": _flash,
-    "Pro": _pro,
+    "Flash": partial(_native, "deepseek_v4_flash"),
+    "Pro": partial(_native, "deepseek_v4_pro"),
+    "deepseek_v4_flash": partial(_native, "deepseek_v4_flash"),
+    "deepseek_v4_pro": partial(_native, "deepseek_v4_pro"),
+    "torchtitan_debugmodel": partial(_native, "debugmodel"),
 }
 
 

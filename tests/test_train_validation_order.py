@@ -18,7 +18,8 @@ from titaninfra.config import TrainConfig
                 optimizer={"name": "DistMuon", "max_nccl_ctas_for_comms": 1},
             ),
             "train.accelerator_graph='per_group' cannot run because train.data_loading='streaming' "
-            "uses dynamic microbatch groups. Set train.accelerator_graph='off'.",
+            "needs exact looping text rows or strict no_pack with explicit steps and a positive global_batch_size. "
+            "Set train.accelerator_graph='off'.",
             id="execution-before-communication",
         ),
         pytest.param(
@@ -39,7 +40,7 @@ from titaninfra.config import TrainConfig
         ),
         pytest.param(
             dict(
-                data_loading="full_preload",
+                use_torchtitan_npu=True,
                 logging={"checkpoint": {"save_last": False, "enabled": False}},
                 last_save_model_only=True,
                 optimizer={"adamw_moment_cpu_offload_fraction": 0.5},
@@ -49,7 +50,7 @@ from titaninfra.config import TrainConfig
         ),
         pytest.param(
             dict(
-                data_loading="full_preload",
+                use_torchtitan_npu=True,
                 optimizer={"adamw_moment_cpu_offload_fraction": 0.5},
                 vision_training={},
             ),
@@ -63,14 +64,14 @@ from titaninfra.config import TrainConfig
             id="vision-before-seed",
         ),
         pytest.param(
-            dict(deterministic_training=True, data_loading="full_preload", num_workers=1),
+            dict(deterministic_training=True, data_loading="full_preload", prefetch_depth=1),
             "deterministic_training requires a training seed",
-            id="seed-before-workers",
+            id="seed-before-prefetch",
         ),
         pytest.param(
-            dict(data_loading="full_preload", num_workers=1, grain_max_bytes=0),
+            dict(data_loading="full_preload", prefetch_depth=1, grain_max_bytes=0),
             "train.grain_max_bytes requires train.data_loading='streaming'. Omit it for full_preload and RL.",
-            id="limits-before-workers",
+            id="limits-before-prefetch",
         ),
         pytest.param(
             dict(grain_trim_alignment=128, loss_num_chunks=2),
@@ -78,14 +79,14 @@ from titaninfra.config import TrainConfig
             id="alignment-before-loss",
         ),
         pytest.param(
-            dict(grain_end_policy="cycle", optimizer={"name": "DistMuon"}),
-            "cycle requires data_loading='streaming', explicit steps and exact budgets",
+            dict(grain_budget_policy="cumulative", grain_end_policy="drop_last", optimizer={"name": "DistMuon"}),
+            "cumulative requires grain_end_policy='strict' or 'infinite'",
             id="input-budget-before-dist-muon",
         ),
         pytest.param(
             dict(optimizer={"name": "DistMuon"}, async_checkpoint="async"),
-            "Grain requires AdamW or MuonAdamW or explicit Mini DistMuon settings",
-            id="grain-optimizer-before-recovery",
+            "Grain requires synchronous full checkpoints",
+            id="named-matrices-still-require-sync-recovery",
         ),
         pytest.param(
             dict(async_checkpoint="async", keep_latest_k=1),
@@ -133,7 +134,6 @@ def test_inactive_fields_report_the_selected_optimizer_before_parent_checks(opti
     [
         pytest.param(
             dict(
-                data_loading="full_preload",
                 optimizer={
                     "adamw_moment_cpu_offload_fraction": 0.5,
                     "state_dtype": "bf16",
@@ -151,7 +151,10 @@ def test_inactive_fields_report_the_selected_optimizer_before_parent_checks(opti
             id="precision-before-vision",
         ),
         pytest.param(
-            dict(grain_end_policy="cycle", optimizer={"name": "DistMuon", "muon_scale_factor": 1.0}),
+            dict(
+                grain_budget_policy="cumulative", grain_end_policy="drop_last",
+                optimizer={"name": "DistMuon", "muon_scale_factor": 1.0},
+            ),
             ("optimizer", "DistMuon"),
             "K3 DistMuon fixes muon_scale_factor=0.2, muon_ns_dtype='bf16' and muon_include_router=True",
             id="dist-muon-before-input-budget",
@@ -243,14 +246,16 @@ def test_nested_rollout_edit_preserves_the_input_context_and_error_location():
     before = recipe.model_dump_json()
     fields = recipe.train.model_fields_set.copy()
     with pytest.raises(ValidationError) as error:
-        recipe.model_copy(update={"train": {"grain_planner_window": 16, "num_workers": 1}})
+        recipe.model_copy(update={"train": {"grain_planner_window": 16, "prefetch_depth": 1}})
     assert [(item["loc"], item["msg"]) for item in error.value.errors()] == [
-        (("train",), "Value error, grain_planner_window=16 requires data_loading='streaming'")
+        (("train",), "Value error, Remove train.grain_planner_window. Grain manages the planning window internally.")
     ]
-    with pytest.raises(ValidationError, match="full_preload and RL require train.num_workers=0"):
+    with pytest.raises(ValidationError, match="num_workers"):
         recipe.train.num_workers = 1
+    with pytest.raises(ValidationError, match="prefetch_depth"):
+        recipe.train.prefetch_depth = 1
     assert recipe.model_dump_json() == before and recipe.train.model_fields_set == fields
     edited = recipe.model_copy(update={"train": {"logging": {"metrics": {"interval": 3}}}})
     assert edited.train.log_interval == 3 and "log_interval" not in edited.train.model_fields_set
-    assert edited.train.receives_rollouts and not edited.train.uses_grain and edited.train.num_workers == 0
-    assert "data_loading" not in edited.model_dump()["train"]
+    assert edited.train.receives_rollouts and not edited.train.uses_grain
+    assert {"data_loading", "num_workers"}.isdisjoint(edited.model_dump()["train"])

@@ -7,64 +7,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 import spmd_types as spmd
 import torch
-from torchtitan.components.loss import IGNORE_INDEX, CrossEntropyLoss, Loss
-from torchtitan.config import PrecisionConfig
+import torch_remat as remat
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
-    annotate_input_spmd_types,
     spmd_dense_sp_enabled,
     spmd_mesh_group,
 )
-from torchtitan.models.base.model import FlopsEstimator
-from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.attention import (
     AttentionMetadataMap,
     FlexAttentionMetadata,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.mtp import MTPDecoder as TorchTitanMTPDecoder
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.norm import residual_sum_and_norm
 
-
-def roll_mtp_sequence(
-    sequence: torch.Tensor,
-    *,
-    shift: int,
-    fill_value: int | bool,
-    positions: torch.Tensor | None = None,
-    padding_mask: torch.Tensor | None = None,
-    return_valid_mask: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Left-roll an MTP sequence without crossing documents or padding."""
-    seq_len = sequence.shape[0]
-    if shift <= 0 or shift > seq_len:
-        raise ValueError(f"MTP roll shift must be in [1, {seq_len}], got {shift}.")
-
-    shifted = torch.full_like(sequence, fill_value)
-    valid_mask = torch.zeros_like(sequence, dtype=torch.bool)
-    source = sequence[shift:]
-    valid_tokens = torch.ones_like(source, dtype=torch.bool)
-    if positions is not None:
-        valid_tokens &= positions[shift:seq_len] == positions[: seq_len - shift] + shift
-    if padding_mask is not None:
-        valid_tokens &= ~padding_mask[: seq_len - shift] & ~padding_mask[shift:seq_len]
-    with spmd.no_typecheck():
-        valid_mask[: seq_len - shift] = valid_tokens
-    shifted[: seq_len - shift] = torch.where(
-        valid_mask[: seq_len - shift], source, shifted[: seq_len - shift]
-    )
-
-    if return_valid_mask:
-        return shifted, valid_mask
-    return shifted
+from titaninfra.speculative.builtin import MTPCrossEntropyLoss as MTPCrossEntropyLoss
+from titaninfra.speculative.builtin import preprocess_mtp_inputs, roll_mtp_sequence
 
 
 def get_mtp_token_counts(
@@ -155,15 +122,21 @@ class MTPTransformerBlock(TransformerBlock):
         h = self.eh_proj(
             torch.cat([self.enorm(mtp_input_embed), self.hnorm(prev_embed)], dim=-1)
         )
-        h = h + self.attention(self.attention_norm(h), attention_metadata, positions)
+        # Bare residual additions read the projection and both sublayer outputs.
+        remat.recompute_needs_tensor(h)
+        attn_out = self.attention(self.attention_norm(h), attention_metadata, positions)
+        remat.recompute_needs_tensor(attn_out)
+        h, ffn_input = residual_sum_and_norm(h, attn_out, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
-            h = h + self.feed_forward(
-                self.ffn_norm(h),
+            ffn_out = self.feed_forward(
+                ffn_input,
                 padding_mask_T=mtp_padding_mask_T,
                 aux_loss_denominator=aux_loss_denominator,
             )
         else:
-            h = h + self.feed_forward(self.ffn_norm(h))
+            ffn_out = self.feed_forward(ffn_input)
+        remat.recompute_needs_tensor(ffn_out)
+        h = h + ffn_out
         return h, maybe_gather_tp_input(self.mtp_norm, self.mtp_norm(h))
 
     def _maybe_shard_mtp_valid_mask_across_tp(
@@ -184,128 +157,25 @@ class MTPTransformerBlock(TransformerBlock):
         )
 
 
-class MTPDecoder(Decoder):
-    """Decoder variant that owns MTP layers.
+# Qwen3.5 and V3 share the same predictor. Keep both public names on one class.
+DeepSeekV3MTPBlock = MTPTransformerBlock
 
-    MTP is kept as model behavior: the main decoder consumes the normal input
-    sequence, and each MTP layer predicts one extra depth from preprocessed
-    shifted token embeddings.
-    """
 
-    mtp_layers: ModuleList[MTPTransformerBlock] | None
+class MTPDecoder(TorchTitanMTPDecoder):
+    """Use the pinned FSDP and rematerialization lifecycle for prediction layers."""
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Decoder.Config):
+    class Config(TorchTitanMTPDecoder.Config):
         mtp_layers: list[MTPTransformerBlock.Config] = field(default_factory=list)
 
-        def build_flops_estimator(
-            self,
-            model: Module,
-            *,
-            seq_len: int,
-            excluded_submodules: tuple[Module | None, ...] = (),
-        ) -> FlopsEstimator:
-            decoder_estimate = super(MTPDecoder.Config, self).build_flops_estimator(
-                model, seq_len=seq_len, excluded_submodules=excluded_submodules
-            )
-            model = cast(MTPDecoder, model)
-            repeated_head_flops_per_token = (
-                6
-                * len(self.mtp_layers)
-                * sum(param.numel() for param in model.lm_head.parameters())
-            )
-            return lambda input_dict: (
-                decoder_estimate(input_dict)
-                + repeated_head_flops_per_token * input_dict["input"].numel()
-            )
-
     def __init__(self, config: Config):
+        if not all(isinstance(layer, MTPTransformerBlock.Config) for layer in config.mtp_layers):
+            raise ValueError("MTPDecoder requires MTPTransformerBlock.Config layers")
         super().__init__(config)
         if not config.mtp_layers:
+            # Preserve the original headless model's attribute and module tree.
+            del self.mtp_layers
             self.mtp_layers = None
-            return
-
-        self.mtp_layers = ModuleList()
-        for layer_config in config.mtp_layers:
-            if not isinstance(layer_config, MTPTransformerBlock.Config):
-                raise ValueError(
-                    "MTPDecoder requires Config.mtp_layers to contain "
-                    "MTPTransformerBlock.Config instances."
-                )
-            self.mtp_layers.append(layer_config.build())
-
-    def _apply_fsdp(
-        self,
-        *,
-        parallelism_context: ParallelismContext,
-        precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
-    ) -> None:
-        if not self.mtp_layers:
-            return super()._apply_fsdp(
-                parallelism_context=parallelism_context,
-                precision=precision,
-                parallelism=parallelism,
-            )
-        mtp_layer_keys = []
-        try:
-            first_mtp_layer_id = len(self.layers)
-            for i, layer in enumerate(self.mtp_layers):
-                key = str(first_mtp_layer_id + i)
-                self.layers[key] = layer
-                mtp_layer_keys.append(key)
-            super()._apply_fsdp(
-                parallelism_context=parallelism_context,
-                precision=precision,
-                parallelism=parallelism,
-            )
-        finally:
-            for key in mtp_layer_keys:
-                del self.layers[key]
-
-        from torch.distributed.fsdp import FSDPModule
-        from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
-        from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
-
-        decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
-        explicit_prefetch = (
-            parallelism_context.ep > 1 or parallelism.fsdp_unshard_in_current_stream
-        )
-        if explicit_prefetch:
-            decoder_layers[-1].set_modules_to_forward_prefetch(
-                [
-                    cast(FSDPModule, self.tok_embeddings),
-                    cast(FSDPModule, self.mtp_layers[0]),
-                ]
-            )
-
-        def complete_head_forward(module: Module, _, output: Any) -> Any:
-            if self._skip_lm_head:
-                return complete_fsdp_grouped_forward(cast(FSDPModule, module), output)
-            return output
-
-        cast(Module, self.norm).register_forward_hook(complete_head_forward)
-
-        reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-            parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
-        )
-        if self.enable_weight_tying or not reshard_after_forward:
-            return
-
-        embedding = cast(FSDPModule, self.tok_embeddings)
-        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
-
-        def keep_unsharded(*_) -> None:
-            embedding.set_reshard_after_forward(False)
-            embedding.set_modules_to_forward_prefetch([])
-
-        def reshard(*_) -> None:
-            embedding.reshard()
-            embedding.set_reshard_after_forward(True)
-            embedding.set_modules_to_forward_prefetch(forward_prefetch)
-
-        cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
-        self.mtp_layers[-1].register_forward_hook(reshard)
 
     def preprocess_inputs(
         self,
@@ -322,86 +192,57 @@ class MTPDecoder(Decoder):
         dict[str, Any],
         dict[str, Any],
     ]:
-        """Prepare aligned pairs before applying CP sharding and annotations."""
-        del kwargs
-        loss_kwargs = input_dict.pop("loss_kwargs", {})
-        tokens = input_dict["input"]
-        labels = input_dict["labels"]
-        positions = input_dict.get("positions")
-        padding_mask = input_dict.get("padding_mask")
-        if self.mtp_layers is not None and positions is None:
-            raise ValueError("MTP input preprocessing requires positions.")
-
-        depths = (
-            range(1, len(self.mtp_layers) + 1)
-            if self.mtp_layers is not None
-            else range(0)
+        return preprocess_mtp_inputs(
+            self,
+            input_dict,
+            parallelism_context=parallelism_context,
+            parallelism=parallelism,
+            max_num_documents=max_num_documents,
+            global_routing_token_counts=global_routing_token_counts,
+            **kwargs,
         )
-        input_shardings = decoder_input_sharding()
-        for depth in depths:
-            mtp_input_tokens, mtp_input_valid_mask = roll_mtp_sequence(
-                tokens,
-                shift=depth,
-                positions=positions,
+
+    def _embed_mtp_main_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Allow multimodal decoders to attach vision work only to the main stream."""
+        return self.tok_embeddings(tokens)
+
+    def _mtp_seed_hidden(self, before_norm: torch.Tensor, normalized: torch.Tensor) -> torch.Tensor:
+        """V3 seeds the predictor from the final transformer residual stream."""
+        return before_norm
+
+    def _forward_layers(
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap | None,
+        *,
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominators: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Embed ``tokens`` and run the main decoder layers.
+
+        Returns the hidden state before the final norm. On a later PP stage,
+        ``tokens`` is already the previous stage's hidden state.
+        """
+        h = self._embed_mtp_main_tokens(tokens) if self.tok_embeddings is not None else tokens
+        with spmd.no_typecheck():
+            main_aux_loss_denominator = (
+                None if aux_loss_denominators is None else aux_loss_denominators[0]
+            )
+        for layer in self.layers.values():
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
+            h = layer(
+                h,
+                layer_attention_metadata,
+                positions,
                 padding_mask=padding_mask,
-                fill_value=0,
-                return_valid_mask=True,
+                aux_loss_denominator=main_aux_loss_denominator,
             )
-            mtp_labels = roll_mtp_sequence(
-                labels,
-                shift=depth,
-                positions=positions,
-                padding_mask=padding_mask,
-                fill_value=IGNORE_INDEX,
-                return_valid_mask=False,
-            )
-            input_dict[f"mtp_input_tokens_{depth}"] = mtp_input_tokens
-            input_dict[f"mtp_labels_{depth}"] = mtp_labels
-            input_dict[f"mtp_input_valid_mask_{depth}"] = mtp_input_valid_mask
-            input_shardings[f"mtp_input_tokens_{depth}"] = input_shardings["input"]
-            input_shardings[f"mtp_labels_{depth}"] = input_shardings["labels"]
-            input_shardings[f"mtp_input_valid_mask_{depth}"] = input_shardings["input"]
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
-        input_dict.update(loss_kwargs)
-
-        if positions is not None:
-            attention_metadata = self._get_attention_metadata(
-                positions=positions,
-                padding_mask=padding_mask,
-                max_num_documents=max_num_documents,
-            )
-            input_dict["attention_metadata"] = attention_metadata
-
-        if parallelism_context.cp_enabled:
-            input_dict = self._cp_shard(
-                input_dict,
-                input_shardings=input_shardings,
-                parallelism_context=parallelism_context,
-                parallelism=parallelism,
-            )
-        input_dict = annotate_input_spmd_types(
-            parallelism_context, input_dict, input_shardings
-        )
-
-        loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
-        main_tokens = input_dict.pop("input")
-        main_labels = input_dict.pop("labels")
-        input_dict["aux_loss_denominators"] = global_routing_token_counts
-        if self.mtp_layers is None:
-            return main_tokens, main_labels, input_dict, loss_kwargs
-
-        input_tokens = (
-            main_tokens,
-            *(input_dict.pop(f"mtp_input_tokens_{depth}") for depth in depths),
-        )
-        loss_labels = (
-            main_labels,
-            *(input_dict.pop(f"mtp_labels_{depth}") for depth in depths),
-        )
-        input_dict["mtp_input_valid_masks"] = tuple(
-            input_dict.pop(f"mtp_input_valid_mask_{depth}") for depth in depths
-        )
-        return input_tokens, loss_labels, input_dict, loss_kwargs
+        return h
 
     def forward(
         self,
@@ -412,8 +253,9 @@ class MTPDecoder(Decoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
-    ):
-        if self.mtp_layers is None:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        # Reference-policy scoring needs just the main branch of an enabled model.
+        if self.mtp_layers is None or (isinstance(tokens, torch.Tensor) and mtp_input_valid_masks is None):
             if not isinstance(tokens, torch.Tensor):
                 raise ValueError("A decoder without MTP expects one token tensor.")
             return super().forward(
@@ -437,34 +279,20 @@ class MTPDecoder(Decoder):
 
         main_tokens, *mtp_input_tokens = tokens
 
-        # Keep this aligned with Decoder.forward(), but preserve the pre-norm
-        # hidden state because MTP consumes the last decoder-layer output.
-        h = self.tok_embeddings(main_tokens)
         if (
             aux_loss_denominators is not None
             and aux_loss_denominators.numel() != len(self.mtp_layers) + 1
         ):
             raise ValueError("Expected one aux-loss denominator per MTP objective.")
-        with spmd.no_typecheck():
-            main_aux_loss_denominator = (
-                None if aux_loss_denominators is None else aux_loss_denominators[0]
-            )
-        for layer in self.layers.values():
-            layer_attention_metadata = (
-                None
-                if attention_metadata is None
-                else attention_metadata.get(type(layer.attention.inner_attention))
-            )
-            h = layer(
-                h,
-                layer_attention_metadata,
-                positions,
-                padding_mask=padding_mask,
-                aux_loss_denominator=main_aux_loss_denominator,
-            )
-
-        prev_depth_hidden = h
-        h = self._pre_lm_head_norm_and_gather(h)
+        before_norm = self._forward_layers(
+            main_tokens,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
+        h = self._pre_lm_head_norm_and_gather(before_norm)
+        prev_depth_hidden = self._mtp_seed_hidden(before_norm, h)
 
         mtp_outputs = []
         for depth, (layer, depth_tokens, mtp_input_valid_mask) in enumerate(
@@ -500,104 +328,7 @@ class MTPDecoder(Decoder):
             mtp_outputs.append(mtp_output)
 
         outputs = (h, *mtp_outputs)
-        if self._skip_lm_head:
-            predictions = outputs
-        else:
-            predictions = tuple(
-                self.lm_head(item) if self.lm_head is not None else item
-                for item in outputs
-            )
-        return predictions
-
-
-class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
-    """DeepSeek-V3 weighted multi-term cross-entropy objective."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Loss.Config):
-        mtp_scale: float = 0.3
-        global_vocab_size: int | None = None
-
-    def __init__(self, config: Config):
-        self.cross_entropy_loss = CrossEntropyLoss(
-            CrossEntropyLoss.Config(global_vocab_size=config.global_vocab_size)
-        )
-        self.mtp_scale = config.mtp_scale
-        self.monitor_builtin_mtp = False
-
-    def __call__(
-        self,
-        pred: tuple[torch.Tensor, ...],
-        labels: tuple[torch.Tensor, ...],
-        global_loss_token_counts: torch.Tensor | None = None,
-        **loss_inputs: Any,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Compute the weighted objective from aligned prediction/label pairs."""
-        del loss_inputs
-        if not isinstance(pred, tuple) or not isinstance(labels, tuple):
-            raise ValueError(
-                "MTPCrossEntropyLoss expects prediction and labels tuples."
-            )
-        if len(pred) != len(labels):
-            raise ValueError(
-                "MTPCrossEntropyLoss requires one labels tensor per prediction, "
-                f"got {len(pred)} predictions and {len(labels)} labels."
-            )
-        num_mtp_layers = len(pred) - 1
-        if num_mtp_layers <= 0:
-            raise ValueError(
-                "MTPCrossEntropyLoss expects a main prediction and at least one auxiliary "
-                "prediction."
-            )
-        mtp_weight = self.mtp_scale / num_mtp_layers
-        if global_loss_token_counts is not None and global_loss_token_counts.ndim != 1:
-            raise ValueError(
-                "MTPCrossEntropyLoss requires a per-objective "
-                "global_loss_token_counts vector."
-            )
-        if (
-            global_loss_token_counts is not None
-            and global_loss_token_counts.numel() != len(pred)
-        ):
-            raise ValueError(
-                "MTPCrossEntropyLoss requires one denominator per prediction, "
-                f"got {global_loss_token_counts.numel()} for {len(pred)} predictions."
-            )
-        if global_loss_token_counts is None:
-            loss_token_counts: tuple[torch.Tensor | None, ...] = (None,) * len(pred)
-        else:
-            with spmd.no_typecheck():
-                loss_token_counts = tuple(
-                    count.clamp_min(1) for count in global_loss_token_counts.unbind()
-                )
-        main_loss, _ = self.cross_entropy_loss(pred[0], labels[0], loss_token_counts[0])
-        mtp_loss = pred[0].new_zeros((), dtype=torch.float32)
-        if spmd.is_type_checking():
-            mtp_loss = spmd.mutate_type(
-                mtp_loss,
-                src=spmd.R,
-                dst={"dp": spmd.P, "cp": spmd.P, "tp": spmd.I},
-            )
-        for depth, (mtp_pred, mtp_labels) in enumerate(
-            zip(pred[1:], labels[1:], strict=True), 1
-        ):
-            depth_loss, _ = self.cross_entropy_loss(
-                mtp_pred,
-                mtp_labels,
-                loss_token_counts[depth],
-            )
-            mtp_loss = mtp_loss + depth_loss * mtp_weight
-        loss = main_loss + mtp_loss
-        if not self.monitor_builtin_mtp or not self.mtp_scale:
-            return loss, {}
-
-        from titaninfra.monitoring.mtp_builtin import _ACTIVE, _LOSS
-
-        with torch.no_grad(), spmd.no_typecheck():
-            if global_loss_token_counts is None:
-                supervised = torch.stack([target.ne(IGNORE_INDEX).any() for target in labels[1:]]).any()
-            else:
-                supervised = global_loss_token_counts[1:].gt(0).any()
-            # Use the existing weighted term. Its DP/CP contributions are
-            # already divided by the corresponding global depth denominators.
-            return loss, {_LOSS: mtp_loss.detach(), _ACTIVE: supervised.to(dtype=torch.int32)}
+        if self._skip_lm_head or self.lm_head is None:
+            return outputs
+        # Run the shared projection once to avoid FSDP gathering it per depth.
+        return self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])

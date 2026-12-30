@@ -1,10 +1,8 @@
-"""
-titaninfra-owned Trainer/TrainingEngine extensions.
+"""Offline training and shared extensions to TorchTitan's training engine.
 
-TitanInfra supports unmetered batch iteration, batch validation and MoE auxiliary-loss
-step scaling plus sequence-position injection in TrainingEngine. The helpers
-for process-group timeout compatibility and optional all-reduce toggling remain
-independent of this override surface.
+OfflineTrainer binds the request on run() and inherits the native training
+loop. TrainingEngine handles sequence positions, MoE loss scaling and
+prediction updates. TorchTitan owns gradient synchronization across groups.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Iterator
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -19,9 +18,21 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Self
+
     from torchtitan.components.data.types import TrainingMicrobatch
-    from torchtitan.trainer import Trainer as _TorchTitanTrainer
-    from torchtitan.training_engine import TrainingEngine as _TorchTitanTrainingEngine
+
+    from titaninfra.checkpointing.grain import Transaction
+    from titaninfra.config import ModelConfig, StreamConfig, TrainConfig
+    from titaninfra.data.block_metrics import BlockWindow
+    from titaninfra.data.grain_workers import Group
+    from titaninfra.engine.grain import _GrainCapture
+    from titaninfra.engine.inkling2_mtp import SupervisedDraft
+    from titaninfra.engine.mtp_objective import BuiltinMTPObjective
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+    from titaninfra.monitoring.update_dispatch import UpdateDispatch
+    from titaninfra.trainer import TrainResult
 
 logger = logging.getLogger(__name__)
 
@@ -88,23 +99,6 @@ def install_torch_dist_set_timeout_compat() -> None:
     dist.set_timeout = _set_timeout_via_method
 
 
-def _set_microbatch_all_reduce(model_parts, *, is_last_microbatch, enabled):
-    """Toggle HSDP cross-node all-reduce for FSDP modules during GAS.
-
-    Disabled mode is a no-op. Enabled mode suppresses reduction for intermediate
-    microbatches and enables it for the last one. Objects without the FSDP
-    method are ignored. This optional optimization is not currently wired into
-    the new TrainingEngine and has no effect on numerical semantics.
-    """
-    if not enabled:
-        return
-    want = is_last_microbatch  # Reduce only for the last microbatch.
-    for part in model_parts:
-        fn = getattr(part, "set_requires_all_reduce", None)
-        if fn is not None:
-            fn(want, recurse=True)
-
-
 def _microbatch_to_legacy_2d(
     microbatch: TrainingMicrobatch, *, local_batch_size: int, seq_len: int
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -127,12 +121,12 @@ def _microbatch_to_legacy_2d(
 
 
 try:
-    from torchtitan.trainer import Trainer as _TorchTitanTrainer
+    from torchtitan.trainer import Trainer as TorchTitanTrainer
     from torchtitan.training_engine import ForwardBackwardResult
-    from torchtitan.training_engine import TrainingEngine as _TorchTitanTrainingEngine
+    from torchtitan.training_engine import TrainingEngine as TorchTitanTrainingEngine
 except ImportError:
-    _TorchTitanTrainer = None
-    _TorchTitanTrainingEngine = None
+    TorchTitanTrainer = None
+    TorchTitanTrainingEngine = None
 
 
 @dataclass
@@ -148,9 +142,9 @@ class _OpenTrainingUpdate:
     microbatch_groups: int = 0
 
 
-if _TorchTitanTrainingEngine is not None:
+if TorchTitanTrainingEngine is not None:
 
-    class TitanInfraTrainingEngine(_TorchTitanTrainingEngine):
+    class TrainingEngine(TorchTitanTrainingEngine):
         """Add MoE auxiliary-loss support with microbatch-safe timing.
 
         Sequence positions are set immediately before each microbatch forward,
@@ -160,7 +154,18 @@ if _TorchTitanTrainingEngine is not None:
         """
 
         _moe_aux_plugin: Any = None
+        builtin_mtp: BuiltinMTPObjective | None = None
+        builtin_mtp_metrics: dict[str, float | int]
+        mini_draft: SupervisedDraft | None = None
+        grain_group: Group | None = None
+        mini_draft_metrics: dict[str, float | int | str]
+        monitor_mini_draft: bool = False
         kernel_override_receipt: dict[str, object] | None = None
+
+        @property
+        def draft_only(self) -> bool:
+            """Use the bound decoder's training request, independent of target LR or gradient flags."""
+            return getattr(getattr(self.mini_draft, "draft", None), "draft_only", False)
 
         def load_checkpoint(self) -> bool:
             loaded = super().load_checkpoint()
@@ -177,21 +182,17 @@ if _TorchTitanTrainingEngine is not None:
 
             seed = TorchTitanSeed.start()
             super()._initialize_distributed_runtime()
-            self.parallelism_context = _share_parallelism_context(
-                self.parallelism_context, self.config.parallelism
-            )
-            from torchtitan.distributed import utils as dist_utils
+            native = self.parallelism_context
+            self.parallelism_context = _share_parallelism_context(native, self.config.parallelism)
+            if self.parallelism_context is not native:
+                # The engine seeded this rank and configured the new mesh.
+                # Only a reused mesh may still have the previous job's timeout.
+                from torchtitan.distributed import utils as dist_utils
 
-            dist_utils.set_pg_timeouts(
-                timeout=timedelta(seconds=self.config.comm.init_timeout_seconds),
-                parallelism_context=self.parallelism_context,
-            )
-            dist_utils.set_determinism(
-                self.parallelism_context,
-                self.device,
-                self.config.debug,
-                distinct_seed_mesh_axes=self.config.debug.distinct_seed_mesh_axes,
-            )
+                dist_utils.set_pg_timeouts(
+                    timeout=timedelta(seconds=self.config.comm.init_timeout_seconds),
+                    parallelism_context=self.parallelism_context,
+                )
             self.compiler_seed_change = seed.observed(torch.initial_seed()) if seed is not None else None
 
         def _non_pp_forward_backward_microbatch(
@@ -205,6 +206,41 @@ if _TorchTitanTrainingEngine is not None:
             aux_plugin = self._moe_aux_plugin
             if aux_plugin is not None and getattr(aux_plugin, "_aux_scope", "global") == "sequence":
                 aux_plugin.set_positions(model_kwargs.get("positions"), model_kwargs.get("padding_mask"))
+            if self.builtin_mtp is not None:
+                if not isinstance(labels, tuple):
+                    raise ValueError("Built-in MTP requires shifted targets from the model")
+                targets = self.builtin_mtp.targets(labels[0], model_kwargs, loss_kwargs)
+                # The bound chunker splits loss kwargs along T. Shift the full
+                # microbatch first so predictions can cross a chunk boundary.
+                loss_kwargs = {**loss_kwargs, "mtp_weights": targets.weights}
+                loss_kwargs.pop("mtp_target_mask", None)
+                model_kwargs = {**model_kwargs, "mtp_input_valid_masks": targets.routing.unbind(1)}
+            elif self.mini_draft is not None:
+                if not isinstance(labels, torch.Tensor):
+                    raise ValueError("Detached Mini training requires the main labels only")
+                loss_kwargs = dict(loss_kwargs)
+                self.mini_draft.record(
+                    labels=labels, positions=model_kwargs["positions"], padding_mask=model_kwargs["padding_mask"],
+                    loss_weights=loss_kwargs.get("loss_weights"),
+                    mtp_target_mask=loss_kwargs.pop("mtp_target_mask", None),
+                )
+                if self.draft_only:
+                    from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
+
+                    # The eager engine still aggregates real target CE for the
+                    # finite check. ChunkedLossWrapper also skips inner backwards.
+                    with torch.no_grad(), self.parallelism_context.activate_spmd(
+                        typechecking=self.config.debug.spmd_typechecking,
+                    ):
+                        try:
+                            predictions = self.model_parts[0](inputs, **model_kwargs)
+                            loss, self.loss_metrics = self.loss_fn(predictions, labels, **loss_kwargs)
+                            del predictions
+                        finally:
+                            # The loss may call a grouped head once per chunk.
+                            # Finish the whole group before the next microbatch.
+                            post_validate_fsdp_for_accelerator_graph(self.model_parts)
+                    return loss
             return super()._non_pp_forward_backward_microbatch(
                 inputs=inputs, labels=labels, model_kwargs=model_kwargs, loss_kwargs=loss_kwargs,
             )
@@ -225,6 +261,8 @@ if _TorchTitanTrainingEngine is not None:
                 or self._accelerator_graph_per_microbatch_group_enabled
                 or self.sdc_replayer is not None
                 or self._moe_aux_plugin is not None
+                or self.builtin_mtp is not None
+                or self.mini_draft is not None
                 or self._apply_bias_schedule is not None
             ):
                 raise ValueError("split backward requires one eager policy objective with PP=CP=1")
@@ -275,7 +313,28 @@ if _TorchTitanTrainingEngine is not None:
             update = self._open_training_update
             if update is None or not microbatch_groups:
                 raise ValueError("split backward requires an open update and at least one microbatch group")
-            denominator = torch.as_tensor(update.provisional_denominator, device=self.device)
+            # The last backward of each dispatch finishes FSDP and HSDP
+            # reductions. FSDP accumulates the newly reduced result into .grad.
+            result = self._run_eager_groups(
+                microbatch_groups,
+                update.provisional_denominator,
+                global_routing_token_counts,
+            )
+            if update.accumulated_loss is None:
+                update.accumulated_loss = result.loss.detach().clone()
+            else:
+                update.accumulated_loss.add_(result.loss.detach())
+            update.microbatch_groups += len(microbatch_groups)
+            return result
+
+        def _run_eager_groups(
+            self,
+            microbatch_groups: list[list[TrainingMicrobatch]],
+            global_loss_token_counts: int | torch.Tensor,
+            global_routing_token_counts: torch.Tensor,
+        ) -> ForwardBackwardResult:
+            """Reuse TorchTitan's eager microbatch loop below the per-step target gradient reset."""
+            denominator = torch.as_tensor(global_loss_token_counts, device=self.device)
             routing_counts = global_routing_token_counts.to(self.device)
             self._forward_backward_num_flops = 0
             self.num_accumulation_steps = len(microbatch_groups)
@@ -284,16 +343,10 @@ if _TorchTitanTrainingEngine is not None:
                 step_inputs = microbatch_groups
             else:
                 step_inputs = self._preprocess_microbatch_groups(
-                    microbatch_groups, global_routing_token_counts=routing_counts,
+                    microbatch_groups,
+                    global_routing_token_counts=routing_counts,
                 )
-            # The last backward of each dispatch finishes FSDP and HSDP
-            # reductions. FSDP accumulates the newly reduced result into .grad.
             loss, loss_metrics = self._run_forward_backward(step_inputs, denominator)
-            if update.accumulated_loss is None:
-                update.accumulated_loss = loss.detach().clone()
-            else:
-                update.accumulated_loss.add_(loss.detach())
-            update.microbatch_groups += len(microbatch_groups)
             return ForwardBackwardResult(loss, loss_metrics, num_flops=self._forward_backward_num_flops)
 
         def finalize_gradients(self, loss_token_count: int) -> None:
@@ -336,15 +389,123 @@ if _TorchTitanTrainingEngine is not None:
             self.loss = update.loss
             self._open_training_update = None
 
+        def _frozen_draft_target(self) -> torch.nn.Module:
+            if self.optim is not None and self.optim is not self.mini_draft:
+                raise ValueError("draft_only requires no target optimizer or scheduler")
+            if (
+                self.mini_draft is None
+                or not self.mini_draft.grain
+                or self.builtin_mtp is not None
+                or self._moe_aux_plugin is not None
+                or self._apply_bias_schedule is not None
+                or self.sdc_replayer is not None
+                or self._forward_backward_accelerator_graph_enabled
+                or self._accelerator_graph_per_microbatch_group_enabled
+                or self.parallelism_context.pp_enabled
+                or self.parallelism_context.cp_enabled
+                or self.parallelism_context.tp_enabled
+                or len(self.model_parts) != 1
+            ):
+                raise ValueError("draft_only requires one eager Grain target with PP=CP=TP=1")
+            target = self.model_parts[0]
+            if any(m.training for m in target.modules()) or any(
+                p.requires_grad or p.grad is not None for p in target.parameters()
+            ):
+                raise ValueError("draft_only requires a frozen target in evaluation mode without gradients")
+            if not 0 <= self.mini_draft.draft.version <= self.num_completed_steps:
+                raise ValueError("draft_only version exceeds the completed data steps")
+            return target
+
+        def _forward_draft_only(
+            self,
+            draft: SupervisedDraft,
+            microbatch_groups: list[list[TrainingMicrobatch]],
+            global_loss_token_counts: int | torch.Tensor,
+            global_routing_token_counts: torch.Tensor,
+        ) -> ForwardBackwardResult:
+            """Read frozen features in the normal eager loop and update only the private decoder."""
+            from titaninfra.data.grain_workers import run_local
+
+            def prepare():
+                if not microbatch_groups or not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+                    raise ValueError("draft_only requires microbatches and enabled gradients for the draft")
+                draft.receipt(0)
+                return self._frozen_draft_target()
+
+            try:
+                # Fail on every rank before a peer enters a target all-gather.
+                target = run_local(self.grain_group, prepare)
+                self.garbage_collector.run(self.num_completed_steps + 1)
+                with draft.capture(target, 0), torch.no_grad():
+                    result = self._run_eager_groups(
+                        microbatch_groups,
+                        global_loss_token_counts,
+                        global_routing_token_counts,
+                    )
+                    self.loss = result.loss
+                    finite = torch.isfinite(self.loss).all().int()
+                    if self.grain_group.size > 1:
+                        # The private optimizer synchronizes all decoder replicas.
+                        torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
+                    if not bool(finite):
+                        raise FloatingPointError("Nonfinite draft_only target loss")
+                # The private optimizer mutates here. optim_step only commits
+                # the resulting version once all replicas agree.
+                observe = vars(self).get("_observe_grain_optimizer")
+                with observe() if observe is not None else nullcontext():
+                    self._update_mini_draft(draft, result, policy_version=0)
+                return result
+            except BaseException:
+                draft.abort()
+                raise
+
+        def _update_mini_draft(
+            self,
+            draft: SupervisedDraft,
+            result: ForwardBackwardResult,
+            *,
+            policy_version: int,
+        ) -> None:
+            self.mini_draft_metrics = draft.update(self.model_parts[0], policy_version)
+            if self.monitor_mini_draft:
+                from titaninfra.monitoring.mtp_builtin import _ACTIVE, _LOSS
+
+                # The detached objective already holds the global value.
+                # Trainer sums this term over all waves and the loss mesh.
+                mesh = self.parallelism_context.get_optional_mesh("loss")
+                owner = mesh is None or mesh.get_local_rank() == 0
+                row = result.loss_metrics[0][0]
+                value = float(self.mini_draft_metrics["mtp/loss"]) if owner else 0.0
+                row[_LOSS] = torch.tensor(value, device=self.device)
+                row[_ACTIVE] = torch.tensor(int(self.mini_draft_metrics["mtp/updated"]), device=self.device)
+
         def forward_backward(
             self,
             *,
             microbatch_groups: list[list[TrainingMicrobatch]],
             global_loss_token_counts: int | torch.Tensor,
             global_routing_token_counts: torch.Tensor,
-        ):
+        ) -> ForwardBackwardResult:
             if self._open_training_update is not None:
                 raise RuntimeError("single-call backward cannot run during a split update")
+            draft = self.mini_draft
+            if draft is not None and self.draft_only:
+                return self._forward_draft_only(
+                    draft,
+                    microbatch_groups,
+                    global_loss_token_counts,
+                    global_routing_token_counts,
+                )
+            if self.builtin_mtp is not None:
+                if draft is not None:
+                    raise ValueError("Cannot train a detached and built-in MTP head together")
+                global_loss_token_counts, global_routing_token_counts = self.builtin_mtp.global_counts(
+                    microbatch_groups,
+                    main_loss_count=global_loss_token_counts,
+                    main_routing_count=global_routing_token_counts,
+                    context=self.parallelism_context,
+                    device=self.device,
+                )
             # TorchTitan registers its bias pre-hook before trainer setup.
             if self._apply_bias_schedule is not None:
                 self._apply_bias_schedule(self.num_completed_steps + 1)
@@ -353,16 +514,46 @@ if _TorchTitanTrainingEngine is not None:
                 gvt = torch.as_tensor(global_loss_token_counts)
                 main_gvt = gvt if gvt.ndim == 0 else gvt[0]
                 aux_plugin.set_step_scale(gvt=main_gvt, gas=len(microbatch_groups))
-            result = super().forward_backward(
-                microbatch_groups=microbatch_groups,
-                global_loss_token_counts=global_loss_token_counts,
-                global_routing_token_counts=global_routing_token_counts,
-            )
+            with draft.capture(self.model_parts[0], self.num_completed_steps) if draft is not None else nullcontext():
+                result = super().forward_backward(
+                    microbatch_groups=microbatch_groups,
+                    global_loss_token_counts=global_loss_token_counts,
+                    global_routing_token_counts=global_routing_token_counts,
+                )
+            if self.builtin_mtp is not None:
+                result = self.builtin_mtp.finish(self, result, global_loss_token_counts)
+            elif draft is not None and self.grain_group is None:
+                # Grain defers the private step until staging and the global
+                # target finite check succeed. Standalone engines own it here.
+                self._update_mini_draft(draft, result, policy_version=self.num_completed_steps)
             if aux_plugin is not None:
                 loss_mesh = self.parallelism_context.get_optional_mesh("loss")
                 loss_pg = loss_mesh.get_group() if loss_mesh is not None else None
                 aux_plugin.reduce_and_cache_counts(loss_pg=loss_pg)
             return result
+
+        def optim_step(self) -> torch.Tensor:
+            if self.mini_draft is None:
+                return super().optim_step()
+            try:
+                if self.draft_only:
+                    self._frozen_draft_target()
+                    if self.mini_draft.draft.pending is None:
+                        raise RuntimeError("draft_only requires a pending private update before commit")
+                    # The private step already clipped and applied its gradients.
+                    # A consumed batch can have no eligible future labels. In
+                    # that case only the trainer's data cursor advances.
+                    grad_norm = torch.as_tensor(self.mini_draft_metrics["mtp/grad_norm"], device=self.device)
+                    self.mini_draft.commit(policy_version=0)
+                    self.num_completed_steps += 1
+                    return grad_norm
+                self.mini_draft.draft.validate_commit(self.num_completed_steps + 1)
+                grad_norm = super().optim_step()
+                self.mini_draft.commit(policy_version=self.num_completed_steps)
+            except BaseException:
+                self.mini_draft.abort()
+                raise
+            return grad_norm
 
 
 def _unmetered_microbatches(batches):
@@ -373,18 +564,104 @@ def _unmetered_microbatches(batches):
     raise DataloaderExhaustedError()
 
 
-if _TorchTitanTrainer is not None:
+if TorchTitanTrainer is not None:
 
-    class TitanInfraTrainer(_TorchTitanTrainer):
-        """Run the optional batch validator before yielding microbatches.
+    class OfflineTrainer(TorchTitanTrainer):
+        """Prepare an offline recipe on run(), then use TorchTitan's native training loop."""
 
-        The validator belongs to Trainer because it inspects raw training
-        batches rather than model execution. engine_cls also enables the MoE
-        auxiliary-loss overrides. A missing validator is a pass-through.
-        """
-
-        engine_cls = TitanInfraTrainingEngine
+        engine_cls = TrainingEngine
         _batch_validator: Any = None
+
+        if TYPE_CHECKING:
+            # Assigned together in grain.build after the runtime is bound.
+            grain_target: int
+            grain_trim_alignment: int | None
+            grain_key: str
+            output: OrdinaryRunOutput
+            transaction: Transaction
+            # Installed by monitoring or on the first measured step.
+            update_dispatch: UpdateDispatch
+            _grain_blocks: BlockWindow
+            _grain_window: dict[str, int]
+
+        def __init__(
+            self,
+            model: ModelConfig,
+            train: TrainConfig,
+            streams: list[StreamConfig],
+            *,
+            hf_ckpt_path: str | None = None,
+            task_name: str | None = None,
+            _batch_validator: Callable | None = None,
+        ) -> None:
+            self._model_config = model
+            self._train_config = train
+            self._streams = streams
+            self._hf_ckpt_path = hf_ckpt_path
+            self._task_name = task_name
+            self._batch_validator = _batch_validator
+            self._started = False
+
+        def run(self) -> TrainResult:
+            """Validate, bind the requested plan and execute one training run."""
+            from titaninfra.compile_cache.launch import training_cache
+            from titaninfra.engine.pretrain import run_train
+            from titaninfra.planning.inputs import resolve_grain_training
+            from titaninfra.trainer import (
+                _bind_training_plan,
+                _build_training_inputs,
+                _validate_training_inputs,
+                _validate_training_request,
+            )
+
+            if self._started:
+                raise RuntimeError("OfflineTrainer.run() already started. Construct a new trainer for another run.")
+            self._started = True
+            model, train = self._model_config, self._train_config
+            _validate_training_request(model, train)
+            train = resolve_grain_training(train, self._streams)
+            binding = _bind_training_plan(model, train, self._streams)
+            with training_cache(model, train):
+                train, streams = _build_training_inputs(train, self._streams)
+                _validate_training_inputs(model, train, streams)
+                return run_train(
+                    model, train, streams, self._hf_ckpt_path, self._task_name or train.task_name,
+                    _batch_validator=self._batch_validator, _trainer=self,
+                    **({"_binding": binding} if binding is not None else {}),
+                )
+
+        @classmethod
+        def _from_runtime_config(cls, config, *, engine_cls=None) -> Self:
+            """Bind an already-resolved TorchTitan config for low-level engine checks."""
+            return cls.__new__(cls)._bind_runtime(config, engine_cls=engine_cls)
+
+        def _bind_runtime(self, config, *, engine_cls=None) -> Self:
+            # Engine selection is per instance. Never modify defaults on the shared class.
+            if engine_cls is not None:
+                self.engine_cls = engine_cls
+            self._started = True
+            super().__init__(config)
+            return self
+
+        def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
+            if getattr(self, "grain_target", None) is not None:
+                from titaninfra.engine.grain import dense_step, update
+
+                # grain.build sets grain_target only after binding OfflineTrainingEngine.
+                engine: _GrainCapture = self.engine
+                return engine.grain_train_step(update, self, dense_step, data_iterator)
+
+            loader = self.dataloader
+            plan = getattr(loader, "quota_plan", None)
+            if (
+                plan is not None
+                and loader.dp_world_size > 1
+                and getattr(self.metrics_processor, "scalars_enabled", True)
+            ):
+                from titaninfra.engine._preload_tail import train_quota_step
+
+                return train_quota_step(self, super().train_step, data_iterator)
+            return super().train_step(data_iterator)
 
         def microbatch_generator(
             self, data_iterable: Iterable[TrainingMicrobatch]
@@ -399,17 +676,20 @@ if _TorchTitanTrainer is not None:
                 if getattr(self.metrics_processor, "scalars_enabled", True)
                 else _unmetered_microbatches(data_iterable)
             )
-            for microbatch in batches:
-                validator = self._batch_validator
-                if validator is not None:
-                    step = self.engine.num_completed_steps + 1
-                    input_dict, labels = _microbatch_to_legacy_2d(
-                        microbatch, local_batch_size=local_batch_size, seq_len=seq_len,
-                    )
-                    if hasattr(data_iterable, "prepare_step"):
-                        from functools import partial
+            # Closing the outer iterator must also unwind the metered
+            # generator that still owns the final image batch.
+            with closing(batches):
+                for microbatch in batches:
+                    validator = self._batch_validator
+                    if validator is not None:
+                        step = self.engine.num_completed_steps + 1
+                        input_dict, labels = _microbatch_to_legacy_2d(
+                            microbatch, local_batch_size=local_batch_size, seq_len=seq_len,
+                        )
+                        if hasattr(data_iterable, "prepare_step"):
+                            from functools import partial
 
-                        data_iterable.group.collect(partial(validator, step, input_dict, labels))
-                    else:
-                        validator(step, input_dict, labels)
-                yield microbatch
+                            data_iterable.group.collect(partial(validator, step, input_dict, labels))
+                        else:
+                            validator(step, input_dict, labels)
+                    yield microbatch

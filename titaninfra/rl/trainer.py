@@ -118,10 +118,10 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from titaninfra.config import AsyncConfig, PipelinedConfig, RLConfig, SyncConfig
-from titaninfra.config._pipeline import validate_rl_mesh
+from titaninfra.config import AsyncConfig, GRPOConfig, PipelinedConfig, RLConfig, SyncConfig
 from titaninfra.config.datasets import _LEGACY_DATASET_CONFIGS
 from titaninfra.config.gym import normalize_trusted_path
+from titaninfra.config.task_pair import screened_draw_ids
 from titaninfra.rl.diagnostics.metrics_projection import step_receipts
 from titaninfra.rl.diagnostics.rollouts import (
     paired_prompt_metrics,
@@ -135,8 +135,10 @@ from titaninfra.rl.scheduling.pipelined import PipelineCommit
 from titaninfra.rl.types import Completion, RolloutGroup, RolloutStatus, Sample
 
 if TYPE_CHECKING:
+    from titaninfra.config import AdamWConfig, DistMuonConfig
     from titaninfra.monitoring.lifecycle import RunIdentity
     from titaninfra.monitoring.output import RunOutput
+    from titaninfra.planning.inputs import RLInputPlan
     from titaninfra.planning.plan import Candidate
     from titaninfra.planning.shapes import ShapeReport
     from titaninfra.rl.metrics_export import RLMetricsExporter
@@ -199,6 +201,7 @@ def _default_runtime_factory(
     *,
     run_identity: RunIdentity | None = None,
     planned_shapes: ShapeReport | None = None,
+    planned_draft: AdamWConfig | DistMuonConfig | None = None,
 ) -> MonarchRuntime:
     """Build the real Monarch-backed RL runtime.
 
@@ -208,11 +211,13 @@ def _default_runtime_factory(
     """
     from titaninfra.rl.runtime.monarch import build_runtime
 
-    options = {}
+    options: dict[str, Any] = {}
     if run_identity is not None:
         options["run_identity"] = run_identity
     if planned_shapes is not None:
         options["planned_shapes"] = planned_shapes
+    if planned_draft is not None:
+        options["planned_draft"] = planned_draft
     return build_runtime(config, hf_ckpt_path, **options)
 
 
@@ -288,6 +293,57 @@ def _validated_initial_state(raw_state: Any, total_steps: int) -> dict[str, Any]
             base[key] = value
         validated["totals"] = base
     return validated
+
+
+def _check_image_cursor(
+    state: Mapping[str, Any], ids: tuple[str, ...], consecutive_empty: int, *, algorithm: GRPOConfig,
+) -> None:
+    """Each draw consumes every prompt. Only nonempty draws publish a new policy."""
+    draws, cursor = state["step_serial"], state["data_cursor"]
+    version, totals = state["policy_version"], state["totals"]
+    prompts, siblings = algorithm.num_prompts_per_step, algorithm.group_size
+    slots_per_draw = prompts * siblings
+    if (
+        not 0 <= version <= draws
+        or cursor != prompts * draws
+        or cursor > len(ids)
+        or totals["pending"]
+        or totals["accepted"] + totals["excluded"] != siblings * cursor
+        or not 2 * version <= totals["accepted"] <= slots_per_draw * version
+        or consecutive_empty > draws - version
+    ):
+        raise ValueError("Screened image checkpoint has inconsistent data_cursor, draw count, version or totals")
+
+
+def _check_image_commit(result: StepResult, previous: int) -> None:
+    """A screened GRPO update needs at least two admitted siblings and one publication."""
+    counts = (result.accepted, result.excluded, result.pending)
+    versions = (result.committed_version,)
+    if result.optimizer_updated:
+        versions += (result.trained_version, result.published_version)
+    expected = previous + int(result.optimizer_updated is True)
+    if (
+        any(type(count) is not int or count < 0 for count in counts)
+        or result.pending
+        or result.accepted == 1
+        or bool(result.accepted) is not result.optimizer_updated
+        or result.policy_age not in (None, 0)
+        or (
+            not result.optimizer_updated
+            and (result.trained_version is not None or result.published_version is not None)
+        )
+        or any(type(version) is not int or version != expected for version in versions)
+    ):
+        raise RuntimeError("Screened image draw disagrees with the committed policy or admission")
+
+
+def _ordered_image_samples(iterator: Iterator[Sample], ids: tuple[str, ...]) -> Iterator[Sample]:
+    # Check the skipped prefix too. Stop at the final requested ID without
+    # probing the source for another record or drawing another prompt.
+    for expected, sample in zip(ids, iterator, strict=False):
+        if not isinstance(sample, Sample) or sample.sample_id != expected:
+            raise ValueError(f"Screened image stream does not match ordered train_ids at {expected!r}")
+        yield sample
 
 
 def _skip_samples(
@@ -400,7 +456,7 @@ def _take_samples(
     return tuple(samples)
 
 
-def _fixed_batch_samples(config: RLConfig) -> tuple[Sample, ...]:
+def _fixed_batch_samples(config: RLConfig, *, prompt_groups: int | None = None) -> tuple[Sample, ...]:
     """Materialize one unique batch to reuse with fresh rollouts on every update."""
     iterator = _resolve_dataset_iterator(
         config.environment.dataset,
@@ -408,7 +464,7 @@ def _fixed_batch_samples(config: RLConfig) -> tuple[Sample, ...]:
     )
     samples = _take_samples(
         iterator,
-        config.algorithm.num_prompts_per_step,
+        config.algorithm.num_prompts_per_step if prompt_groups is None else prompt_groups,
         0,
         config.environment.dataset,
     )
@@ -541,7 +597,7 @@ def _run_rollout_test_preflight(
     success_known = 0
     step_records: list[dict[str, Any]] = []
     prompts_per_step = config.algorithm.num_prompts_per_step
-    expected_rewards = config.algorithm.group_size * prompts_per_step
+    expected_rewards = config.train.global_batch_size
     max_truncation_rate = rollout_test.max_truncation_rate
     total_truncated = 0
     total_rollouts = 0
@@ -958,7 +1014,9 @@ class _FixedEvaluator:
             "expected_rewards": self._algorithm.group_size * len(self._snapshot),
             "summary": summary,
         }
-        geometry = evaluation.dataset == "titaninfra.rl.datasets.geometry3k:tasks"
+        from titaninfra.rl.datasets.geometry3k import is_geometry3k_dataset
+
+        geometry = is_geometry3k_dataset(evaluation.dataset)
         if evaluation.seed is not None and (
             geometry or (self._record_artifacts and all(len(r.turns) <= 1 for g in groups for r in g.rollouts))
         ):
@@ -1123,6 +1181,7 @@ def _resolve_run_effort(config: RLConfig) -> RLConfig:
     """
     if (
         config.model.name != "inkling2_loop/Mini"
+        or config.generator.image_inputs
         or config.rollout.effort is not None
         or config.renderer.reasoning_effort is not None
     ):
@@ -1180,8 +1239,13 @@ class RLTrainer:
             and constructing this facade has no side effects (no factory
             call, no filesystem access) until :meth:`run` starts.
 
-    :meth:`run` treats ``config.train.steps`` as the total update target
-    across runs. It validates the runtime's ``initial_state`` resume record
+    Screened image GRPO consumes each ordered prompt once, in draws of
+    ``algorithm.num_prompts_per_step``. Its ``config.train.steps`` counts draws
+    across runs, including empty draws. ``RLResult.steps`` still counts only
+    this invocation's updates.
+
+    For other recipes, :meth:`run` treats ``config.train.steps`` as the total
+    update target across runs. It validates the runtime's ``initial_state`` resume record
     first — ``policy_version`` / ``data_cursor`` / ``step_serial`` plus the
     persisted ``totals`` when present — and fails loud on any violation. The
     loop then runs until the persisted version plus this run's updates
@@ -1224,6 +1288,7 @@ class RLTrainer:
         self._uses_default_runtime = runtime_factory is None
         self._cache_workers_stopped = False
         self._admitted: Candidate | None = None
+        self._inputs: RLInputPlan
         self._plan_devices: dict[int, str] = {}
 
     def run(self) -> RLResult:
@@ -1250,14 +1315,29 @@ class RLTrainer:
     def _validated_recipe(self) -> RLConfig:
         """Check edits before reading recovery state. A dict round trip loses omitted-field provenance."""
         snapshot = RLConfig.model_validate(self._config.model_copy(deep=True))
-        validate_rl_mesh(snapshot)
+        if snapshot.model.lora is not None and self._uses_default_runtime:
+            # The standalone merged reference cannot publish distributed training shards.
+            raise ValueError("model.lora requires a verified merged policy publisher for online RL")
+        if snapshot.mtp is not None and self._uses_default_runtime:
+            from titaninfra.config.mtp import validate_mtp_assets
+
+            validate_mtp_assets(snapshot.mtp)
         return snapshot
 
     def _bind_allocation(self, snapshot: RLConfig) -> None:
-        """Bind the controller allocation and retain the device mapping for worker verification."""
+        """Use the admitted input plan or resolve the same policy for a direct launch."""
         from titaninfra.planning.admission import bind_launch
+        from titaninfra.planning.inputs import RLInputPlan, plan_inputs
 
         self._admitted = bind_launch(rl=snapshot)
+        inputs = (
+            self._admitted.inputs
+            if self._admitted is not None
+            else plan_inputs(snapshot.model, snapshot.train, dp=None, rl=snapshot)
+        )
+        if not isinstance(inputs, RLInputPlan) or inputs.prompt_groups is None or inputs.group_size is None:
+            raise ValueError("RL execution requires a rollout input plan with prompt groups and group size.")
+        self._inputs = inputs
         if not self._uses_default_runtime and self._admitted is None:
             return
 
@@ -1294,7 +1374,9 @@ class RLTrainer:
         if not self._uses_default_runtime:
             return self._runtime_factory(self._config, self._hf_ckpt_path)
         shapes = self._admitted.shapes if self._admitted is not None else None
-        options = {"planned_shapes": shapes} if shapes is not None and shapes.layouts else {}
+        options: dict[str, Any] = {"planned_shapes": shapes} if shapes is not None and shapes.layouts else {}
+        if self._admitted is not None and self._config.mtp is not None and self._config.mtp.detached:
+            options["planned_draft"] = self._admitted.draft_optimizer
         return self._runtime_factory(self._config, self._hf_ckpt_path, run_identity=output.identity, **options)
 
     def _verify_runtime(self, runtime: MonarchRuntime, output: RunOutput, exporter: RLMetricsExporter) -> None:
@@ -1375,7 +1457,8 @@ class RLTrainer:
         further rows. A ``SyncConfig`` schedule drives
         sequential ``runtime.run_step`` calls over one lazy dataset iterator
         until the persisted version plus this run's updates reaches
-        ``train.steps``. A ``PipelinedConfig`` schedule drives the on-policy
+        ``train.steps``. The finite screened recipe stops on the committed
+        draw serial instead. A ``PipelinedConfig`` schedule drives the on-policy
         pipeline through ``runtime.prepare_step`` / ``commit_prepared`` /
         ``wait_checkpoint``: the next batch's rollout overlaps the current
         commit's deferred DCP save, a manifest entry lands only after the
@@ -1425,27 +1508,37 @@ class RLTrainer:
         runtime = None
         run_dir = output.paths.attempt_root
         parquet = None
+        lance = None
         digest = output.state["resolved_config_sha256"]
         rollout_test_record: dict[str, Any] | None = None
         step_index = -1
         failure_recorded = False
-        group_mode = isinstance(config.schedule, AsyncConfig) and config.schedule.group_mode
+        inputs = self._inputs
+        group_mode = inputs.update_target == "eligible_groups"
+        target_groups, group_size = inputs.prompt_groups, inputs.group_size
+        candidate_limit = inputs.max_candidate_groups if inputs.update_target == "bounded_refill" else None
+        draw_limit = inputs.draw_limit
+        horizon = train.steps if draw_limit is None else draw_limit
         step_records: list[dict[str, Any]] = []
         failures: list[dict[str, Any]] = []
         totals = {"accepted": 0, "excluded": 0, "pending": 0}
         initial_version = 0
         initial_data_cursor = 0
+        initial_draw_serial = None
         interrupted = None
         evaluator: _FixedEvaluator | None = None
         samples: tuple[Sample, ...] = ()
         try:
+            image_ids = screened_draw_ids(config)
+            if draw_limit != (train.steps if image_ids is not None else None):
+                raise ValueError("The bound RL draw limit disagrees with the screened training input.")
             runtime = self._build_runtime(output)
             # Register ownership before receipt checks so RunOutput closes even a rejected runtime.
             output.resource = runtime
             output.state["runtime"] = "initialized"
             self._verify_runtime(runtime, output, exporter)
             raw_state = getattr(runtime, "initial_state", None)
-            initial_state = _validated_initial_state(raw_state, train.steps)
+            initial_state = _validated_initial_state(raw_state, horizon)
             group_state = (raw_state or {}).get("async_group_state", {}) if group_mode else {}
             if group_mode:
                 interrupted = group_state.get("pending_groups", [])
@@ -1453,16 +1546,20 @@ class RLTrainer:
                 interrupted = (raw_state or {}).get("async_state", {}).get("in_flight", [])
             initial_version = initial_state["policy_version"]
             initial_data_cursor = initial_state["data_cursor"]
-            target_groups = config.algorithm.num_prompts_per_step
-            candidate_limit = getattr(config.algorithm, "max_candidate_groups", None)
             max_empty = config.schedule.max_consecutive_empty_steps
             consecutive_empty = (
                 restored_empty_steps(raw_state or {}, max_empty) if isinstance(config.schedule, SyncConfig) else 0
             )
             totals = dict(initial_state["totals"])
+            if image_ids is not None:
+                initial_draw_serial = initial_state["step_serial"]
+                _check_image_cursor(initial_state, image_ids, consecutive_empty, algorithm=config.algorithm)
             # Step indexes continue from the persisted serial: the first new
             # call lands at index step_serial.
-            step_index = initial_state["step_serial"] - 1
+            # A bad skipped image prefix is a pre-loop failure, not a new
+            # execution of the last draw from the parent checkpoint.
+            if image_ids is None:
+                step_index = initial_state["step_serial"] - 1
             logger.info(
                 "RL run starting: run_dir=%s steps=%d initial_policy_version=%d "
                 "initial_data_cursor=%d global_batch_size=%d "
@@ -1478,15 +1575,18 @@ class RLTrainer:
             updates = 0
             iterator: Iterator[Sample] | None = None
             fixed_samples: tuple[Sample, ...] | None = None
-            if initial_version < train.steps:
+            initial_progress = initial_state["step_serial"] if draw_limit is not None else initial_version
+            if initial_progress < horizon:
                 # An already-complete checkpoint reads no data at all.
                 if config.environment.dataset_mode == "fixed_batch":
-                    fixed_samples = _fixed_batch_samples(config)
+                    fixed_samples = _fixed_batch_samples(config, prompt_groups=target_groups)
                 else:
                     iterator = _resolve_dataset_iterator(
                         config.environment.dataset,
                         config.environment.dataset_kwargs,
                     )
+                    if image_ids is not None:
+                        iterator = _ordered_image_samples(iterator, image_ids)
                     _skip_samples(iterator, initial_data_cursor, config.environment.dataset)
                 if config.rollout_test is not None:
                     # Preflight before the loop: a dedicated iterator keeps
@@ -1512,6 +1612,10 @@ class RLTrainer:
                             "error": str(exc),
                         }
                         raise
+
+            def interval_due(version: int) -> bool:
+                return evaluator is not None and version % config.evaluation.interval == 0
+
             def run_evaluation(version: int) -> None:
                 """Evaluate ``version`` and export the new manifest records.
 
@@ -1540,6 +1644,10 @@ class RLTrainer:
                 for record in evaluator.records[before:]:
                     exporter.export_evaluation(record)
 
+            def evaluate_once(version: int) -> None:
+                if evaluator is not None and version not in evaluator.evaluated_versions:
+                    run_evaluation(version)
+
             if config.evaluation is not None:
                 # Fixed evaluation: its own dataset iterator snapshots the
                 # fixed prompts (never the training iterator), independent of
@@ -1554,6 +1662,10 @@ class RLTrainer:
                     run_evaluation(initial_version)
             diagnostics = output.schedule.rl
             record_rollouts = diagnostics.record_rollouts
+            if diagnostics.rollout_lance:
+                from titaninfra.rl.diagnostics.lance_driver import LanceDelivery
+
+                lance = LanceDelivery(output, self._hf_ckpt_path)
             if diagnostics.rollout_parquet:
                 from titaninfra.rl.diagnostics.parquet import RolloutParquetWriter
 
@@ -1572,8 +1684,7 @@ class RLTrainer:
             ) -> StepResult:
                 """Validate one finished step and record its evidence.
 
-                Shared by the synchronous and pipeline branches so both close
-                the same hard contracts before a step enters the manifest:
+                All schedules close the same contracts before a step enters the manifest:
                 the runtime must return a real ``StepResult``; its counts must
                 close (``accepted + excluded + pending == group_size *
                 consumed_groups``); with ``logging.rl.record_rollouts``
@@ -1591,8 +1702,8 @@ class RLTrainer:
                     + step_result.excluded
                     + step_result.pending
                 )
-                expected_groups = len(batch) if group_mode or candidate_limit is not None else target_groups
-                expected_slots = config.algorithm.group_size * expected_groups
+                expected_groups = target_groups if inputs.update_target == "fixed_draw" else len(batch)
+                expected_slots = group_size * expected_groups
                 if resolved != expected_slots:
                     # Count closure is a hard contract: a malformed StepResult
                     # fails loud instead of entering the manifest totals.
@@ -1604,6 +1715,8 @@ class RLTrainer:
                         "(algorithm.group_size * consumed prompt groups); "
                         "the runtime returned a malformed StepResult"
                     )
+                if image_ids is not None and step_result.state is RunState.COMMITTED:
+                    _check_image_commit(step_result, initial_version + updates)
                 record = _step_record(index, batch, step_result)
                 if source_positions is not None:
                     record["source_positions"] = list(source_positions)
@@ -1615,6 +1728,8 @@ class RLTrainer:
                         candidate_budget_exhausted=len(batch) == candidate_limit,
                     )
                 step_records.append(record)
+                if lance is not None:
+                    lance.submit(index + 1, step_result, drawn_groups=len(batch))
                 if parquet is not None:
                     groups = getattr(step_result, "rollout_groups", None)
                     if groups is not None:
@@ -1650,7 +1765,7 @@ class RLTrainer:
                 return step_result
 
             def note_empty_step(index: int, step_result: StepResult) -> None:
-                """Bookkeep one COMMITTED-but-vacuous step (both branches).
+                """Bookkeep one COMMITTED-but-vacuous step.
 
                 An empty step consumes data but produces no optimizer update:
                 it never counts toward the update target, and only a bounded
@@ -1662,9 +1777,9 @@ class RLTrainer:
                 nonlocal consecutive_empty, failure_recorded
                 consecutive_empty += 1
                 groups = target_groups
-                if group_mode or candidate_limit is not None:
-                    groups = step_result.excluded // config.algorithm.group_size
-                expected_slots = config.algorithm.group_size * groups
+                if inputs.update_target != "fixed_draw":
+                    groups = step_result.excluded // group_size
+                expected_slots = group_size * groups
                 reward_mean = _zero_variance_reward_mean(
                     step_result,
                     expected_groups=groups,
@@ -1695,7 +1810,46 @@ class RLTrainer:
                     failure_recorded = True
                     raise RuntimeError(f"RL step {index + 1}: {error_text}")
 
+            def account_step(result: StepResult, *, stop_reason: str = "") -> bool:
+                """Count a recorded update once. Each schedule still owns its next action."""
+                nonlocal updates, consecutive_empty, failure_recorded
+                if result.state is not RunState.COMMITTED:
+                    if isinstance(config.schedule, AsyncConfig):
+                        # The async exception itself is the manifest error, including a sealed input.
+                        detail = result.error or ("async group update failed" if group_mode else "async commit failed")
+                        raise RuntimeError(f"{stop_reason}: {detail}" if stop_reason else detail)
+                    detail = result.error or f"terminal state {result.state.value!r}"
+                    failures.append({"index": step_index, "error": detail})
+                    failure_recorded = True
+                    raise RuntimeError(f"RL step {step_index + 1} of {train.steps} failed: {detail}")
+                if (
+                    draw_limit is not None
+                    and step_index + 1 == draw_limit
+                    and result.committed_version > 0
+                    and train.logging.save_weights
+                    and result.checkpoint_saved is not True
+                ):
+                    raise RuntimeError("Screened image final draw has no durable checkpoint receipt")
+                if not result.optimizer_updated:
+                    note_empty_step(step_index, result)
+                    return False
+                updates += 1
+                consecutive_empty = 0
+                return True
+
+            def draw_batch(index: int) -> tuple[Sample, ...]:
+                if fixed_samples is not None:
+                    return fixed_samples
+                assert iterator is not None
+                return _take_samples(iterator, target_groups, index, config.environment.dataset)
+
             def checkpoint_options() -> dict[str, bool]:
+                if draw_limit is not None:
+                    # The final draw may be empty. The controller still has to
+                    # persist the last real update and the consumed cursor.
+                    if train.logging.save_weights and step_index + 1 == draw_limit:
+                        return {"force_checkpoint": True}
+                    return {}
                 schedule = getattr(train.logging, "checkpoint", None)
                 if (
                     train.logging.save_weights
@@ -1729,6 +1883,36 @@ class RLTrainer:
 
                 return runtime.run_step(samples, refill=refill, **checkpoint_options())
 
+            def commit_prepared(prepared, *, lookahead_samples: tuple[Sample, ...] | None = None) -> PipelineCommit:
+                if lookahead_samples is None:
+                    commit = runtime.commit_prepared(prepared, **checkpoint_options())
+                else:
+                    commit = runtime.commit_prepared(prepared, lookahead_samples=lookahead_samples)
+                if not isinstance(commit, PipelineCommit):
+                    raise TypeError(
+                        "runtime.commit_prepared must return PipelineCommit, "
+                        f"got {type(commit).__name__}"
+                    )
+                if not isinstance(commit.result, StepResult):
+                    raise TypeError(
+                        "runtime.commit_prepared must carry a StepResult, "
+                        f"got {type(commit.result).__name__}"
+                    )
+                return commit
+
+            def finish_pipeline_step(commit: PipelineCommit) -> StepResult:
+                # Only the durable reply can enter the manifest. Its failure takes precedence
+                # over a cancelled or failed lookahead, which must never be awaited again.
+                result = runtime.wait_checkpoint(commit)
+                if not isinstance(result, StepResult):
+                    raise TypeError(
+                        "runtime.wait_checkpoint must return StepResult, "
+                        f"got {type(result).__name__}"
+                    )
+                record_step_result(step_index, samples, result)
+                account_step(result)
+                return result
+
             def run_pipeline() -> None:
                 """Drive the on-policy pipeline loop (PipelinedConfig only).
 
@@ -1744,38 +1928,19 @@ class RLTrainer:
                 then attributed to the next step. An already-complete resume
                 prepares nothing.
                 """
-                nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
+                nonlocal step_index, samples
                 if initial_version + updates >= train.steps:
                     # An already-complete checkpoint reads no data at all.
                     return
                 step_index += 1
-                samples = (
-                    fixed_samples
-                    if fixed_samples is not None
-                    else _take_samples(
-                        iterator,
-                        config.algorithm.num_prompts_per_step,
-                        step_index,
-                        config.environment.dataset,
-                    )
-                )
+                samples = draw_batch(step_index)
                 # The first batch has no previous commit to overlap with, so
                 # its prepare is awaited immediately; the controller
                 # identity-checks the resolved PreparedBatch at commit time.
                 prepared = runtime.prepare_step(samples).result()
                 while initial_version + updates < train.steps:
-                    commit = runtime.commit_prepared(prepared, **checkpoint_options())
-                    if not isinstance(commit, PipelineCommit):
-                        raise TypeError(
-                            "runtime.commit_prepared must return PipelineCommit, "
-                            f"got {type(commit).__name__}"
-                        )
+                    commit = commit_prepared(prepared)
                     hinted = commit.result
-                    if not isinstance(hinted, StepResult):
-                        raise TypeError(
-                            "runtime.commit_prepared must carry a StepResult, "
-                            f"got {type(hinted).__name__}"
-                        )
                     # The next batch starts only when this commit claimed
                     # COMMITTED (born-fresh), more updates are needed after
                     # it, and an empty outcome would not already exhaust the
@@ -1795,23 +1960,10 @@ class RLTrainer:
                     next_samples: tuple[Sample, ...] = ()
                     next_handle = None
                     next_error: Exception | None = None
-                    eval_due = (
-                        evaluator is not None
-                        and bool(hinted.optimizer_updated)
-                        and (initial_version + updates + 1) % config.evaluation.interval == 0
-                    )
+                    eval_due = hinted.optimizer_updated and interval_due(initial_version + updates + 1)
                     if should_prepare:
                         try:
-                            next_samples = (
-                                fixed_samples
-                                if fixed_samples is not None
-                                else _take_samples(
-                                    iterator,
-                                    config.algorithm.num_prompts_per_step,
-                                    next_index,
-                                    config.environment.dataset,
-                                )
-                            )
+                            next_samples = draw_batch(next_index)
                             if not eval_due:
                                 next_handle = runtime.prepare_step(next_samples)
                         except Exception as exc:
@@ -1821,40 +1973,9 @@ class RLTrainer:
                             # the next step, exactly like a prepare future
                             # that fails at ``.result()``.
                             next_error = exc
-                    step_result = runtime.wait_checkpoint(commit)
-                    if not isinstance(step_result, StepResult):
-                        raise TypeError(
-                            "runtime.wait_checkpoint must return StepResult, "
-                            f"got {type(step_result).__name__}"
-                        )
-                    record_step_result(step_index, samples, step_result)
-                    if step_result.state is not RunState.COMMITTED:
-                        # A failed durable wait (or a commit whose transaction
-                        # failed before the barrier) stops the run; the
-                        # in-flight next prepare's cancellation is the same
-                        # failure, never re-awaited here.
-                        error_text = (
-                            step_result.error
-                            or f"terminal state {step_result.state.value!r}"
-                        )
-                        failures.append({"index": step_index, "error": error_text})
-                        failure_recorded = True
-                        raise RuntimeError(
-                            f"RL step {step_index + 1} of {train.steps} failed: "
-                            f"{error_text}"
-                        )
-                    if step_result.optimizer_updated:
-                        updates += 1
-                        consecutive_empty = 0
-                        if (
-                            eval_due
-                            and evaluator is not None
-                            and step_result.committed_version
-                            not in evaluator.evaluated_versions
-                        ):
-                            run_evaluation(step_result.committed_version)
-                    else:
-                        note_empty_step(step_index, step_result)
+                    step_result = finish_pipeline_step(commit)
+                    if eval_due and step_result.optimizer_updated:
+                        evaluate_once(step_result.committed_version)
                     if initial_version + updates >= train.steps:
                         break
                     step_index = next_index
@@ -1891,21 +2012,12 @@ class RLTrainer:
                 attributed to the next step's sample identity. An
                 already-complete resume prepares nothing.
                 """
-                nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
+                nonlocal step_index, samples
                 if initial_version + updates >= train.steps:
                     # An already-complete checkpoint reads no data at all.
                     return
                 step_index += 1
-                samples = (
-                    fixed_samples
-                    if fixed_samples is not None
-                    else _take_samples(
-                        iterator,
-                        config.algorithm.num_prompts_per_step,
-                        step_index,
-                        config.environment.dataset,
-                    )
-                )
+                samples = draw_batch(step_index)
                 # The first batch has no in-flight train to overlap with, so
                 # its prepare is awaited immediately, exactly like age 0.
                 prepared = runtime.prepare_step(samples).result()
@@ -1926,16 +2038,7 @@ class RLTrainer:
                         and consecutive_empty + 1 <= max_empty
                     ):
                         try:
-                            next_samples = (
-                                fixed_samples
-                                if fixed_samples is not None
-                                else _take_samples(
-                                    iterator,
-                                    config.algorithm.num_prompts_per_step,
-                                    next_index,
-                                    config.environment.dataset,
-                                )
-                            )
+                            next_samples = draw_batch(next_index)
                             lookahead_samples = next_samples
                         except Exception as exc:
                             # Deferred, never swallowed: the current commit
@@ -1943,50 +2046,8 @@ class RLTrainer:
                             # next batch's failure is then attributed to the
                             # next step, exactly like a failed lookahead.
                             next_error = exc
-                    if lookahead_samples is None:
-                        commit = runtime.commit_prepared(prepared, **checkpoint_options())
-                    else:
-                        commit = runtime.commit_prepared(
-                            prepared, lookahead_samples=lookahead_samples
-                        )
-                    if not isinstance(commit, PipelineCommit):
-                        raise TypeError(
-                            "runtime.commit_prepared must return PipelineCommit, "
-                            f"got {type(commit).__name__}"
-                        )
-                    hinted = commit.result
-                    if not isinstance(hinted, StepResult):
-                        raise TypeError(
-                            "runtime.commit_prepared must carry a StepResult, "
-                            f"got {type(hinted).__name__}"
-                        )
-                    step_result = runtime.wait_checkpoint(commit)
-                    if not isinstance(step_result, StepResult):
-                        raise TypeError(
-                            "runtime.wait_checkpoint must return StepResult, "
-                            f"got {type(step_result).__name__}"
-                        )
-                    record_step_result(step_index, samples, step_result)
-                    if step_result.state is not RunState.COMMITTED:
-                        # A failed durable wait (or a commit whose transaction
-                        # failed before the barrier) stops the run; the
-                        # discarded lookahead's cancellation is the same
-                        # failure, never re-raised as a second exception.
-                        error_text = (
-                            step_result.error
-                            or f"terminal state {step_result.state.value!r}"
-                        )
-                        failures.append({"index": step_index, "error": error_text})
-                        failure_recorded = True
-                        raise RuntimeError(
-                            f"RL step {step_index + 1} of {train.steps} failed: "
-                            f"{error_text}"
-                        )
-                    if step_result.optimizer_updated:
-                        updates += 1
-                        consecutive_empty = 0
-                    else:
-                        note_empty_step(step_index, step_result)
+                    commit = commit_prepared(prepared, lookahead_samples=lookahead_samples)
+                    finish_pipeline_step(commit)
                     if initial_version + updates >= train.steps:
                         break
                     step_index = next_index
@@ -2005,16 +2066,7 @@ class RLTrainer:
                         # same next samples through the public bridge (the
                         # next batch is born under the unchanged version).
                         if not next_samples:
-                            next_samples = (
-                                fixed_samples
-                                if fixed_samples is not None
-                                else _take_samples(
-                                    iterator,
-                                    config.algorithm.num_prompts_per_step,
-                                    step_index,
-                                    config.environment.dataset,
-                                )
-                            )
+                            next_samples = draw_batch(step_index)
                             samples = next_samples
                         prepared = runtime.prepare_step(next_samples).result()
 
@@ -2023,7 +2075,7 @@ class RLTrainer:
 
                 from titaninfra.rl.scheduling.async_controller import AsyncDrainError
 
-                nonlocal step_index, updates, samples, consecutive_empty
+                nonlocal step_index, samples
                 queue = deque()
                 while initial_version + updates < train.steps:
                     step_index += 1
@@ -2035,16 +2087,7 @@ class RLTrainer:
                         interval = config.evaluation.interval
                         window = min(window, interval - current_version % interval)
                     while runtime.in_flight_count < window:
-                        batch = (
-                            fixed_samples
-                            if fixed_samples is not None
-                            else _take_samples(
-                                iterator,
-                                config.algorithm.num_prompts_per_step,
-                                step_index + len(queue),
-                                config.environment.dataset,
-                            )
-                        )
+                        batch = draw_batch(step_index + len(queue))
                         runtime.submit_step(batch)
                         queue.append(batch)
                     samples = queue[0]
@@ -2059,21 +2102,13 @@ class RLTrainer:
                         raise
                     record_step_result(step_index, samples, result)
                     queue.popleft()
-                    if result.state is not RunState.COMMITTED:
-                        raise RuntimeError(result.error or "async commit failed")
-                    if not result.optimizer_updated:
-                        note_empty_step(step_index, result)
-                        continue
-                    updates += 1
-                    consecutive_empty = 0
-                    version = result.committed_version
-                    if evaluator is not None and version % config.evaluation.interval == 0:
-                        run_evaluation(version)
+                    if account_step(result) and interval_due(result.committed_version):
+                        run_evaluation(result.committed_version)
 
             def run_async_groups() -> None:
                 from titaninfra.rl.scheduling.async_controller import AsyncDrainError, AsyncStepResult
 
-                nonlocal step_index, updates, samples, consecutive_empty
+                nonlocal step_index, samples
                 if initial_version + updates >= train.steps:
                     return
                 assert iterator is not None
@@ -2178,67 +2213,26 @@ class RLTrainer:
                         continue
 
                     result = record_group_result(result)
-                    if result.state is not RunState.COMMITTED:
-                        detail = result.error or "async group update failed"
-                        if stop_reason:
-                            detail = f"{stop_reason}: {detail}"
-                        raise RuntimeError(detail)
-                    if not result.optimizer_updated:
-                        note_empty_step(step_index, result)
-                        continue
-                    updates += 1
-                    consecutive_empty = 0
-                    attempts = len(pending)
+                    if account_step(result, stop_reason=stop_reason):
+                        attempts = len(pending)
 
             def run_sync() -> None:
-                nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
+                nonlocal step_index, samples
 
-                while initial_version + updates < train.steps:
+                if draw_limit is not None:
+                    step_index = initial_state["step_serial"] - 1
+                while (step_index + 1 if draw_limit is not None else initial_version + updates) < horizon:
                     step_index += 1
                     samples = ()
-                    if fixed_samples is not None:
-                        samples = fixed_samples
-                    else:
-                        samples = _take_samples(
-                            iterator,
-                            config.algorithm.num_prompts_per_step,
-                            step_index,
-                            config.environment.dataset,
-                        )
+                    samples = draw_batch(step_index)
                     result = (
                         runtime.run_step(samples, **checkpoint_options())
                         if candidate_limit is None
                         else run_with_refill(candidate_limit)
                     )
                     step_result = record_step_result(step_index, samples, result)
-                    if step_result.state is not RunState.COMMITTED:
-                        # Infra failures never become policy reward: the failed
-                        # step is recorded verbatim and the run stops here.
-                        error_text = (
-                            step_result.error
-                            or f"terminal state {step_result.state.value!r}"
-                        )
-                        failures.append({"index": step_index, "error": error_text})
-                        failure_recorded = True
-                        raise RuntimeError(
-                            f"RL step {step_index + 1} of {train.steps} failed: {error_text}"
-                        )
-                    if step_result.optimizer_updated:
-                        updates += 1
-                        consecutive_empty = 0
-                        if (
-                            evaluator is not None
-                            and step_result.committed_version
-                            % config.evaluation.interval
-                            == 0
-                            and step_result.committed_version
-                            not in evaluator.evaluated_versions
-                        ):
-                            # A real optimizer update reached an interval
-                            # boundary: evaluate the freshly committed version.
-                            run_evaluation(step_result.committed_version)
-                    else:
-                        note_empty_step(step_index, step_result)
+                    if account_step(step_result) and interval_due(step_result.committed_version):
+                        evaluate_once(step_result.committed_version)
 
             if group_mode:
                 run_async_groups()
@@ -2255,13 +2249,13 @@ class RLTrainer:
             final_policy_version = (
                 step_records[-1]["committed_version"] if step_records else initial_version
             )
-            if (
-                evaluator is not None
-                and final_policy_version not in evaluator.evaluated_versions
-            ):
-                # Normal completion: the final version is evaluated once if
-                # no evaluation just covered it. Failed runs never reach this.
-                run_evaluation(final_policy_version)
+            if image_ids is not None and final_policy_version == 0:
+                message = "Screened image GRPO exhausted train_ids without an optimizer update"
+                failures.append({"index": step_index, "error": message})
+                failure_recorded = True
+                raise RuntimeError(message)
+            # Only normal completion may evaluate an uncovered final version.
+            evaluate_once(final_policy_version)
             if parquet is not None:
                 parquet.close()
             manifest_path = _write_manifest(
@@ -2277,6 +2271,8 @@ class RLTrainer:
                 evaluator.records if evaluator is not None else None,
                 interrupted,
                 parquet.counts if parquet is not None else None,
+                lance.close() if lance is not None else None,
+                initial_draw_serial=initial_draw_serial,
             )
             logger.info(
                 "RL run finished: run_dir=%s updates=%d/%d final_policy_version=%d totals=%s",
@@ -2296,6 +2292,8 @@ class RLTrainer:
                 final_policy_version=final_policy_version,
             )
         except BaseException as exc:
+            if lance is not None:
+                lance.close(aborted=True)
             if parquet is not None:
                 try:
                     parquet.close(aborted=True)
@@ -2362,6 +2360,8 @@ class RLTrainer:
                         evaluator.records if evaluator is not None else None,
                         interrupted,
                         parquet.counts if parquet is not None else None,
+                        lance.close(aborted=True) if lance is not None else None,
+                        initial_draw_serial=initial_draw_serial,
                     )
                 except BaseException:
                     try:
@@ -2387,6 +2387,9 @@ def _write_manifest(
     evaluation_records: list[dict[str, Any]] | None = None,
     interrupted: list[dict[str, Any]] | None = None,
     parquet_counts: dict[str, int] | None = None,
+    lance_counts: dict[str, Any] | None = None,
+    *,
+    initial_draw_serial: int | None = None,
 ) -> Path:
     """Write the run manifest and return its path.
 
@@ -2415,6 +2418,15 @@ def _write_manifest(
         "failures": list(failures),
         "step_results": list(step_records),
     }
+    if initial_draw_serial is not None:
+        committed = [row for row in step_records if row["state"] == RunState.COMMITTED.value]
+        manifest.update(
+            target_draws=config.train.steps,
+            initial_step_serial=initial_draw_serial,
+            final_step_serial=initial_draw_serial + len(committed),
+            final_data_cursor=initial_data_cursor + sum(len(row["sample_ids"]) for row in committed),
+            effective_updates=sum(int(row["optimizer_updated"]) for row in committed),
+        )
     # A positive initial version is a restored checkpoint replayed to the
     # generators before the runtime is ready. A cold start has no receipts.
     manifest["save_weights"] = config.train.logging.save_weights
@@ -2435,6 +2447,8 @@ def _write_manifest(
         manifest["rollout_test"] = dict(rollout_test_record)
     if parquet_counts is not None:
         manifest["rollout_parquet"] = parquet_counts
+    if lance_counts is not None:
+        manifest["rollout_lance"] = lance_counts
     path = run_dir / "manifest.json"
     path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",

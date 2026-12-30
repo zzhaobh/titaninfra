@@ -62,6 +62,80 @@ def test_bind_only_dense_activations_and_preserve_meta_model(dense):
         apply_kernel_overrides(model, fused)
 
 
+def _bound_activation(dense):
+    from titaninfra.kernels.overrides import apply_kernel_overrides
+
+    model, spec = dense
+    ff = apply_kernel_overrides(model, spec).layers[0].feed_forward
+    return ff.activation_fn.build(), ff.w13.out_features
+
+
+def test_bound_swiglu_fake_forward_backward_trace(dense):
+    import torch
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    activation, width = _bound_activation(dense)
+
+    def step(x, dy):
+        # Like w13's output, the activation input must be a disposable intermediate.
+        y = activation(x.clone())
+        return y, torch.autograd.grad(y, x, dy)[0]
+
+    x = torch.empty(5, 2, width, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.empty(5, width, dtype=x.dtype)
+    graph = make_fx(step, tracing_mode="fake")(x, dy).graph
+    forward = torch.ops.torchtitan.silu_and_mul.default
+    backward = torch.ops.torchtitan.silu_and_mul_backward_.default
+    calls = [node for node in graph.nodes if node.target in (forward, backward)]
+    assert [node.target for node in calls] == [forward, backward]
+    assert not forward._schema.is_mutable and forward._schema.returns[0].alias_info is None
+    assert [a.name for a in backward._schema.arguments if a.alias_info and a.alias_info.is_write] == ["gate_up"]
+    for node, expected in ((calls[0], dy), (calls[1].args[1], x)):
+        value = node.meta["val"]
+        assert value.shape == expected.shape and value.stride() == expected.stride()
+        assert value.dtype == expected.dtype and value.device == expected.device
+
+
+@pytest.mark.cuda
+def test_bound_swiglu_opcheck_and_gradient(dense):
+    import torch
+
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        pytest.skip("requires one CUDA device with the upstream Triton implementation")
+    from torchtitan_recipes.overrides.fused_swiglu import silu_and_mul_op
+
+    from titaninfra.rl.backends.vllm.qwen3_swiglu import _Execution, _Forward
+
+    activation, width = _bound_activation(dense)
+    backward = torch.ops.torchtitan.silu_and_mul_backward_.default
+    x = torch.linspace(-2, 2, 5 * 2 * width, device="cuda").view(5, 2, width)
+    dy = torch.linspace(-0.5, 0.5, 5 * width, device=x.device).view(5, width)
+    checks = ("test_schema", "test_faketensor")
+    torch.library.opcheck(silu_and_mul_op, (x,), test_utils=checks)
+    torch.library.opcheck(backward, (dy, x.clone()), test_utils=checks)
+    # opcheck copies inputs into leaves. Check registration separately from execution.
+    x.requires_grad_()
+    torch.library.opcheck(silu_and_mul_op, (x,), test_utils=("test_autograd_registration",))
+    with pytest.raises(ValueError, match="not a leaf tensor"):
+        silu_and_mul_op(x)
+
+    reference = torch.nn.functional.silu(x[:, 0]) * x[:, 1]
+    expected = torch.autograd.grad(reference, x, dy)[0]
+    gate_up = x.clone()
+    y = activation(gate_up)
+    assert torch.equal(gate_up, x)
+    assert y.is_contiguous() and y.untyped_storage().data_ptr() != gate_up.untyped_storage().data_ptr()
+    actual = torch.autograd.grad(y, x, dy)[0]
+    torch.testing.assert_close(y, reference)
+    torch.testing.assert_close(actual, expected)
+    assert torch.equal(gate_up, actual)
+
+    # The worker sees flattened BF16 projection rows, the trainer sees the two projections.
+    pair = x.detach().bfloat16()
+    worker = _Forward(silu_and_mul_op, width, pair.device, _Execution())
+    assert torch.equal(worker(pair.flatten(1)), activation(pair))
+
+
 def test_mini_situglu_never_matches_plain_swiglu(dense):
     from torchtitan.models.common.activation import SiTUGLU
 

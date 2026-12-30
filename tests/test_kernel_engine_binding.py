@@ -13,10 +13,11 @@ from titaninfra.engine import pretrain
 from titaninfra.engine.kernel_binding import observe_kernel_overrides
 
 
-def test_build_applies_override_once_after_transforms_and_regions(monkeypatch):
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+def test_build_applies_override_once_after_transforms_and_regions(monkeypatch, loading):
     from titaninfra.config import FusedSwiGLU, KernelConfig, _regions
 
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config(data_loading=loading)
     model = make_test_model_config(name="qwen3/8B")
     monkeypatch.setattr(type(model), "to_torchtitan_parallelism_config", lambda self: None)
     spec = NS()
@@ -46,8 +47,8 @@ def test_build_applies_override_once_after_transforms_and_regions(monkeypatch):
     monkeypatch.setitem(sys.modules, "titaninfra.kernels.overrides", NS(apply_kernel_overrides=apply))
     assert pretrain.build_model_spec(model, train) is bound
     assert calls == [("regions", transformed), ("override", transformed)]
-    with pytest.raises(ValueError, match="Grain|full_preload"):
-        pretrain.build_model_spec(model, make_test_train_config(data_loading="streaming"))
+    with pytest.raises(ValueError, match="Grain FusedSwiGLU"):
+        pretrain.build_model_spec(model.model_copy(update={"tp": 2}), make_test_train_config(data_loading="streaming"))
     assert calls[-1] == ("regions", transformed)
 
 
@@ -178,7 +179,10 @@ def test_checkpoint_restore_rechecks_actual_callable(engine, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    worker = module.TitanInfraTrainingEngine()
+    assert module.TorchTitanTrainingEngine is Base
+    assert issubclass(module.TrainingEngine, Base)
+    assert module.OfflineTrainer.engine_cls is module.TrainingEngine
+    worker = module.TrainingEngine()
     vars(worker).update(vars(engine))
     worker.kernel_override_receipt = observe_kernel_overrides(worker, rank=3)
     with pytest.raises(ValueError, match="layers.0.feed_forward.activation_fn"):
@@ -199,6 +203,10 @@ def test_pinned_qwen3_build_precedes_real_pipeline_split():
     model = make_test_model_config(
         name="qwen3/8B", pp=2, num_pp_microbatches=2, kernels=KernelConfig(overrides=(FusedSwiGLU(),))
     )
+    # Keep the reference split until Grain qualifies this in-place
+    # activation under PP. The native Grain path must still reject it.
+    with pytest.raises(ValueError, match="Grain FusedSwiGLU"):
+        pretrain.build_model_spec(model, make_test_train_config())
     tree = pretrain.build_model_spec(model, make_test_train_config(data_loading="full_preload"))
     validate_pipeline_stages(model, tree)
     with torch.device("meta"):

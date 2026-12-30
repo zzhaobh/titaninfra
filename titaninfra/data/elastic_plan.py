@@ -78,19 +78,57 @@ class ShortWindow(ValueError):
 
 
 class Crossing(ValueError):
-    """The next whole row overshoots the budget."""
+    """Reaching the next boundary requires overshooting the budget."""
 
 
 class FiniteTail(ValueError):
     """A verified nonempty suffix cannot fill an update."""
 
 
-def _prefix(rows: Iterable[PackedRow], step: int, target: int) -> StepPlan | tuple[PackedRow, ...]:
-    """Return an exact update or the incomplete suffix when iteration stops."""
+def _prefix(
+    rows: Iterable[PackedRow],
+    step: int,
+    target: int,
+    *,
+    count_rows: bool = False,
+    group_rows: int = 1,
+    denominator: int = 1,
+    max_rows: int | None = None,
+) -> StepPlan | tuple[PackedRow, ...]:
+    """Stop at an exact boundary or the nearest allowed group to target / denominator."""
+    _count("group_rows", group_rows, 1)
+    _count("denominator", denominator, 1)
+    if type(count_rows) is not bool or (count_rows and group_rows != 1):
+        raise ValueError("count_rows requires individual rows")
+    if max_rows is None:
+        _count("target", target, 1)
+        if denominator != 1:
+            raise ValueError("a fractional group target requires max_rows")
+    else:
+        _count("max_rows", max_rows, group_rows)
+        if group_rows == 1 or max_rows % group_rows:
+            raise ValueError("max_rows must reserve a positive number of complete groups")
+        if type(target) is not int:
+            raise ValueError("the remaining group target must be an integer numerator")
     prefix = []
     total = 0
+    lower = 0
     for row in rows:
-        after = total + row.input_tokens
+        after = total + (1 if count_rows else row.input_tokens)
+        if group_rows > 1:
+            # Positive row lengths can prove the previous nonempty group wins
+            # even before the next group is complete. Replay it from probes.
+            if lower and (lower + after) * denominator >= 2 * target:
+                raise Crossing(f"crossing: {step=} {target=} shorter grouped prefix={lower}")
+            prefix.append(row)
+            total = after
+            if len(prefix) % group_rows == 0:
+                # Take at least one group even after a finite overshoot.
+                # Never probe into the rows reserved for later updates.
+                if total * denominator >= target or len(prefix) == max_rows:
+                    return StepPlan(step, tuple(prefix))
+                lower = total
+            continue
         if after > target:
             raise Crossing(f"crossing: {step=} {target=} reachable={total},{after} offending={row}")
         prefix.append(row)
@@ -125,6 +163,64 @@ def build_step_plan(rows: Iterable[PackedRow], *, step: int, target: int, finite
     raise _incomplete(result, step, target, finite)
 
 
+def _placement_costs(plan: StepPlan) -> list[tuple[int, int]]:
+    # Both shares have a common denominator (total_work * global_input_tokens).
+    work = [r.input_tokens + r.segment_squares + r.visual_patches for r in plan.rows]
+    total_work = sum(work)
+    return [(r.input_tokens * total_work, work[i] * plan.global_input_tokens) for i, r in enumerate(plan.rows)]
+
+
+def _rank_stripes(
+    order: list[int], costs: list[tuple[int, int]], dp: int,
+) -> Iterator[tuple[int, int, int]]:
+    """Assign each stripe once per rank, favoring lighter accumulated loads."""
+    loads = [(0, 0)] * dp
+
+    def projected(rank: int, index: int) -> tuple[int, int, int]:
+        tokens = loads[rank][0] + costs[index][0]
+        compute = loads[rank][1] + costs[index][1]
+        return max(tokens, compute), tokens + compute, rank
+
+    for offset in range(0, len(order), dp):
+        available = set(range(dp))
+        for index in order[offset : offset + dp]:
+            rank = min(available, key=lambda r, i=index: projected(r, i))
+            available.remove(rank)
+            tokens, compute = loads[rank]
+            loads[rank] = tokens + costs[index][0], compute + costs[index][1]
+            yield rank, offset // dp, index
+
+
+def place_record_pairs(plan: StepPlan, *, dp: int) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Pair extremes within one sealed update of complete, two-record microbatches."""
+    _count("dp", dp, 1)
+    if len(plan.rows) % (2 * dp):
+        raise ValueError("Balanced record pairs require complete DP waves")
+    costs = _placement_costs(plan)
+    # Length comes first for one-row fit. For equal lengths, pair expensive
+    # attention and vision work with cheaper records. Both stable sorts take
+    # ties in increasing logical row_id, including repeated source records.
+    shortest = iter(sorted(range(len(costs)), key=costs.__getitem__))
+    used = set()
+    pairs = []
+    for i in sorted(range(len(costs)), key=costs.__getitem__, reverse=True):
+        if i in used:
+            continue
+        used.add(i)
+        j = next(index for index in shortest if index not in used)
+        used.add(j)
+        pairs.append((min(i, j), max(i, j)))
+
+    # Group similar summed lengths so a long pair need not force another
+    # wave to expand. Use the same token and compute shares for rank loads.
+    totals = [(costs[i][0] + costs[j][0], costs[i][1] + costs[j][1]) for i, j in pairs]
+    order = sorted(range(len(pairs)), key=lambda i: (-totals[i][0], -totals[i][1], pairs[i]))
+    grid: list[list[tuple[int, int]]] = [[] for _ in range(dp)]
+    for rank, _, index in _rank_stripes(order, totals, dp):
+        grid[rank].append(pairs[index])
+    return tuple(tuple(waves) for waves in grid)
+
+
 def place_rows(
     plan: StepPlan, *, dp: int, local_batch_size: int = 1, pipeline_microbatches: int = 1
 ) -> tuple[tuple[tuple[int | None, ...], ...], ...]:
@@ -140,27 +236,11 @@ def place_rows(
     groups = (len(plan.rows) + group_size - 1) // group_size
     slots = groups * pipeline_microbatches * local_batch_size
 
-    # Both shares have a common denominator (total_work * global_input_tokens).
-    work = [r.input_tokens + r.segment_squares + r.visual_patches for r in plan.rows]
-    total_work = sum(work)
-    costs = [(r.input_tokens * total_work, work[i] * plan.global_input_tokens) for i, r in enumerate(plan.rows)]
+    costs = _placement_costs(plan)
     order = sorted(range(len(costs)), key=lambda i: (-max(costs[i]), -sum(costs[i]), plan.rows[i].row_id))
-    loads = [(0, 0)] * dp
     grid: list[list[int | None]] = [[None] * slots for _ in range(dp)]
-
-    def projected(rank: int, index: int) -> tuple[int, int, int]:
-        tokens = loads[rank][0] + costs[index][0]
-        compute = loads[rank][1] + costs[index][1]
-        return max(tokens, compute), tokens + compute, rank
-
-    for offset in range(0, len(order), dp):
-        available = set(range(dp))
-        for index in order[offset : offset + dp]:
-            rank = min(available, key=lambda r, i=index: projected(r, i))
-            available.remove(rank)
-            tokens, compute = loads[rank]
-            loads[rank] = tokens + costs[index][0], compute + costs[index][1]
-            grid[rank][offset // dp] = index
+    for rank, stripe, index in _rank_stripes(order, costs, dp):
+        grid[rank][stripe] = index
     return tuple(
         tuple(tuple(rank[i : i + local_batch_size]) for i in range(0, slots, local_batch_size)) for rank in grid
     )
@@ -236,6 +316,7 @@ class StepScheduler:
         target: int,
         mode: Literal["strict", "drop_last", "infinite"] = "strict",
         cursor: Cursor | None = None,
+        committed_input_tokens: int | None = None,
     ) -> None:
         _count("target", target, 1)
         if mode not in ("strict", "drop_last", "infinite"):
@@ -248,7 +329,12 @@ class StepScheduler:
             raise TypeError("cursor must be a Cursor")
         if mode != "infinite" and self._cursor.epoch:
             raise ValueError("finite modes require epoch=0")
-        if self._cursor.epoch + self._cursor.offset > self._cursor.step * target:
+        # A rounded cumulative prefix can be above its nominal token target.
+        if committed_input_tokens is None:
+            committed_input_tokens = self._cursor.step * target
+        else:
+            _count("committed_input_tokens", committed_input_tokens)
+        if self._cursor.epoch + self._cursor.offset > committed_input_tokens:
             raise ValueError("cursor exceeds committed input budget")
         self._pending: tuple[StepPlan, Cursor] | None = None
         self._done = False
@@ -265,7 +351,12 @@ class StepScheduler:
     def plan(self) -> StepPlan | None:
         return self._plan(self._target)
 
-    def _plan(self, target: int) -> StepPlan | None:
+    def _plan(
+        self, target: int, *, count_rows: bool = False, group_rows: int = 1,
+        denominator: int = 1, max_rows: int | None = None,
+    ) -> StepPlan | None:
+        if max_rows is not None and self._mode != "strict":
+            raise ValueError("a reserved row budget requires strict finite scheduling")
         if self._done:
             return None
         if self._pending:
@@ -296,7 +387,12 @@ class StepScheduler:
                     raise ValueError(f"empty epoch={epoch} step={c.step}")
                 epoch, offset = epoch + 1, 0
 
-        result = _prefix(candidates(), c.step, target)
+        # A repeated no_pack update stops at a record boundary. StepPlan
+        # still measures the actual post-shift tokens of the selected rows.
+        result = _prefix(
+            candidates(), c.step, target, count_rows=count_rows, group_rows=group_rows,
+            denominator=denominator, max_rows=max_rows,
+        )
         if isinstance(result, StepPlan):
             self._pending = result, Cursor(c.step + 1, epoch, offset, last)
             return result

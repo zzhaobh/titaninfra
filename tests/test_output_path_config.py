@@ -107,7 +107,7 @@ def test_resume_explicit_id_and_legacy_first_priority(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("new_layout", [False, True])
 def test_training_checks_explicit_attempt_and_legacy_readers(tmp_path, monkeypatch, new_layout):
-    from titaninfra.tools.training_checks import _read_wandb_summary, check_wandb_offline_metrics
+    from titaninfra.diagnostics.training_checks import _read_wandb_summary, check_wandb_offline_metrics
 
     _, identity = _identity(tmp_path)
     root = identity.paths.attempt_root if new_layout else tmp_path / "legacy"

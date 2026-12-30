@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -14,11 +14,19 @@ import msgspec
 from PIL import Image, UnidentifiedImageError
 
 from titaninfra.config import StreamConfig
+from titaninfra.config.data import is_finite_record_stream
 from titaninfra.config.message_mask import block_multiplier
 from titaninfra.data.error_wire import pack_error, unpack_error
-from titaninfra.data.grain_sources import JSONL_MEDIA_ERROR, RawRow, row_has_media
+from titaninfra.data.grain_sources import (
+    JSONL_MEDIA_ERROR,
+    RawRow,
+    message_parts,
+    reject_video,
+    row_has_media,
+    video_media,
+)
 from titaninfra.data.message_family import THINKING_2506
-from titaninfra.data.multimodal.image_processor import preprocess_image
+from titaninfra.data.multimodal.image_processor import normalized_kimi_pixels, preprocess_image
 from titaninfra.data.multimodal.mm_doc_iter import _build_interleaved_doc
 from titaninfra.data.multimodal.mml import _IMG_MARKER_RE, parse_mml_text
 from titaninfra.data.multimodal.vision_tokens import _resolve_vision_token_ids
@@ -47,6 +55,14 @@ class Occurrence(NamedTuple):
     index: int
 
 
+class InterleavedChunk(NamedTuple):
+    """Exclusive offset in unshifted packed rows, with this row's supervision and patch counts."""
+
+    stop: int
+    labels: int
+    patches: int
+
+
 @dataclass(frozen=True)
 class Outcome:
     occurrence: Occurrence
@@ -54,6 +70,7 @@ class Outcome:
     reason: str | None
     digest: str
     document: Document | None
+    chunks: tuple[InterleavedChunk, ...] = ()
 
     @property
     def record_id(self) -> tuple[str, int]:
@@ -203,7 +220,12 @@ def _decode(raw, config, size=None):
         raise DocumentRejected("image_aspect_ratio")
     policy = config.resolution_policy
     try:
-        return preprocess_image(raw, family=family, min_pixels=policy.min_pixels, max_pixels=policy.max_pixels)
+        pixels, grid = preprocess_image(
+            raw, family=family, min_pixels=policy.min_pixels, max_pixels=policy.max_pixels
+        )
+        if family == "kimi_vl":
+            pixels = normalized_kimi_pixels(pixels)
+        return pixels, grid
     except RuntimeError as exc:
         if str(exc).startswith(
             (
@@ -308,23 +330,50 @@ def _interleaved_layout(data, config) -> InterleavedLayout:
     return InterleavedLayout(segments, images, positions, sizes)
 
 
+def _interleaved_sources(layout: InterleavedLayout):
+    for i, raw in enumerate(layout.images):
+        yield raw, None if layout.sizes is None else layout.sizes[i]
+
+
+def check_interleaved_stream(config):
+    if (
+        config.data_type != "text"
+        or config.resolution_policy is None
+        or config.pack_strategy.value != "full_sample"
+        or config.choose is not None
+        or config.repeat is not None
+    ):
+        raise ValueError("continuous interleaved chunks require full_sample image text without record quotas")
+
+
 def _decode_interleaved_images(layout: InterleavedLayout, config) -> list[tuple[Any, Any]]:
     """Decode every medium of an interleaved row."""
-    return [
-        _decode(raw, config, None if layout.sizes is None else layout.sizes[i]) for i, raw in enumerate(layout.images)
-    ]
+    return [_decode(raw, config, size) for raw, size in _interleaved_sources(layout)]
 
 
-def _interleaved(data, tokenizer, config, seq_len):
+def _interleaved_vocabulary(tokenizer, config):
     ids = _resolve_vision_token_ids(_vision_tokenizer(tokenizer))
     header = _image_header(tokenizer)
-    if bool(header) != (image_family(config) == "kimi_vl"):
+    family = image_family(config)
+    if bool(header) != (family == "kimi_vl") or (ids[1] == 200054) != (family == "inkling2_loop"):
         raise ValueError("image family and tokenizer mismatch")
-    layout = _interleaved_layout(data, config)
-    decoded = _decode_interleaved_images(layout, config)
+    return ids, header
+
+
+def _assemble_interleaved(
+    segments: list[str],
+    positions: list[int],
+    decoded: list,
+    tokenizer: Any,
+    config: StreamConfig,
+    vocabulary: tuple[tuple[int, int, int], tuple[int, ...]],
+    seq_len: int | None,
+) -> MMDoc:
+    """Keep the same complete image spans and admission limit on both worker paths."""
+    ids, header = vocabulary
     doc = _build_interleaved_doc(
-        layout.segments,
-        layout.positions,
+        segments,
+        positions,
         decoded,
         tokenizer,
         ids,
@@ -334,9 +383,18 @@ def _interleaved(data, tokenizer, config, seq_len):
     )
     if not doc or len(doc.tokens) < 2:
         raise DocumentRejected("too_short")
-    if len(doc.tokens) > seq_len + 1:
+    if seq_len is not None and len(doc.tokens) > seq_len + 1:
         raise DocumentRejected("overlength")
     return doc
+
+
+def _interleaved(data, tokenizer, config, seq_len):
+    vocabulary = _interleaved_vocabulary(tokenizer, config)
+    layout = _interleaved_layout(data, config)
+    decoded = _decode_interleaved_images(layout, config)
+    return _assemble_interleaved(
+        layout.segments, layout.positions, decoded, tokenizer, config, vocabulary, seq_len
+    )
 
 
 def _validate_projection(row, config):
@@ -358,7 +416,85 @@ def _validate_projection(row, config):
         raise ValueError(f"incomplete projection: {sorted(missing)}")
 
 
-def _validate_vision(doc, tokenizer):
+def _supervised_ends(tokens, media, width, length):
+    """Repair an empty-target row with the furthest feasible cut for each suffix."""
+    # ends[i] is positive iff [i, length) can be covered. A cut may not
+    # fall inside an image. A row [i, j) needs a shifted label in (i, j].
+    ends = [0] * (length + 1)
+    ends[length] = length
+    image = len(media) - 1
+    target = length + 1
+    stop = length
+    for start in range(length - 1, -1, -1):
+        if start + 1 < len(tokens) and tokens[start + 1][1] != -100:
+            target = start + 1
+        if image >= 0:
+            begin, end, _ = media[image]
+            if begin < start < end:
+                continue
+            if start == begin:
+                image -= 1
+        # Moving left can only decrease the upper bound. Skip invalid
+        # suffixes once across the entire record, even for a long text run.
+        stop = min(stop, start + width)
+        while stop >= target and not ends[stop]:
+            stop -= 1
+        if stop >= target:
+            ends[start] = stop
+    if not ends[0]:
+        raise DocumentRejected("overlength_no_supervised_split")
+    return ends
+
+
+def _interleaved_chunks(tokens, media, tokenizer, width):
+    """Plan every cut before exposing the first row. All offsets here refer to model inputs."""
+    # A record with no trailing text or EOS still needs its closing marker as
+    # an input. Its final target is masked in the packer.
+    terminal_image = bool(media) and media[-1][1] == len(tokens)
+    if not terminal_image and len(tokens) <= width + 1:
+        return ()
+    if any(end - begin > width for begin, end, _ in media):
+        raise DocumentRejected("overlength")
+    length = len(tokens) if terminal_image else len(tokens) - 1
+    paragraph = tokenizer.encode("\n\n", add_bos=False, add_eos=False) if length > width else ()
+    chunks = []
+    repaired = None
+    start = image = 0
+    while start < length:
+        stop = min(start + width, length) if repaired is None else repaired[start]
+        patches = 0
+        while image < len(media) and media[image][1] <= stop:
+            patches += media[image][2]
+            image += 1
+        if image < len(media) and media[image][0] < stop:
+            # Keep the next image and its caption together on the next row.
+            stop = media[image][0]
+        elif repaired is None and paragraph and stop < length:
+            # Prefer a nearby paragraph break in the trailing text. Never
+            # move a cut back into a media span or tokenize the text again.
+            lo = max(start, stop - width // 4, media[image - 1][1] if image else 0)
+            for end in range(stop, lo + len(paragraph) - 1, -1):
+                if [tok for tok, _ in tokens[end - len(paragraph) : end]] == paragraph:
+                    stop = end
+                    break
+        # The last token supplies only a target. It becomes the next row's
+        # first input, so every shifted text label is supervised exactly once.
+        labels = sum(label != -100 for _, label in tokens[start + 1 : stop + 1])
+        if not labels and length > width:
+            # The next global step could consist of this one fragment.
+            # Rebalance before the first row is visible to the sampler.
+            if repaired is not None:
+                raise ValueError("interleaved supervision plan drift")
+            repaired = _supervised_ends(tokens, media, width, length)
+            start = image = 0
+            chunks.clear()
+            continue
+        chunks.append(InterleavedChunk(stop + len(chunks) + 1, labels, patches))
+        start = stop
+    return tuple(chunks)
+
+
+def _validate_vision(doc, tokenizer, *, chunk_width=None):
     start, pad, end = _resolve_vision_token_ids(_vision_tokenizer(tokenizer))
     tokens = doc.tokens if isinstance(doc, MMDoc) else doc
     pixels, grids = doc.images if isinstance(doc, MMDoc) else (None, [])
@@ -368,6 +504,7 @@ def _validate_vision(doc, tokenizer):
     if header:
         reserved += (header[-1],)
     cursor = patches = 0
+    media = []
     for grid in grids:
         count = math.prod(grid)
         if len(grid) != 3 or min(grid) <= 0 or any(x % merge for x in grid[1:]):
@@ -378,11 +515,16 @@ def _validate_vision(doc, tokenizer):
         span = [start, *header] + [pad] * (count // (merge * merge)) + [end]
         if [tuple(t[:2]) for t in tokens[cursor : cursor + len(span)]] != [(x, -100) for x in span]:
             raise DocumentRejected("image_span")
+        if chunk_width is not None:
+            media.append((cursor, cursor + len(span), count))
         cursor += len(span)
     if any(t[0] in reserved for t in tokens[cursor:]):
         raise DocumentRejected("image_span")
     if patches != (0 if pixels is None else pixels.shape[0]):
         raise ValueError("image patch count mismatch")
+    if chunk_width is not None:
+        return _interleaved_chunks(tokens, media, tokenizer, chunk_width)
+    return ()
 
 
 def _kimi_weights(messages, tokenizer):
@@ -469,7 +611,7 @@ def kimi_chat_images(messages, *, thinking=False):
     return images
 
 
-def _kimi_chat(sample, config, tokenizer, seq_len):
+def _kimi_chat(sample, config, tokenizer, seq_len, *, image_audit=None):
     import torch
 
     from titaninfra.data.sft.dispatch import tokenize_sample
@@ -514,11 +656,36 @@ def _kimi_chat(sample, config, tokenizer, seq_len):
         ):
             raise DocumentRejected("invalid_messages")
         blocks = user["blocks"]
-        decoded = []
+        images = []
     else:
         images = kimi_chat_images(messages, thinking=thinking)
-        decoded = [_decode(raw, config) for raw in images]
         blocks = messages[0]["blocks"]
+    wire = tokenizer.apply_chat_template(
+        [dict(role="user", content=blocks), dict(role="assistant", content=answer)],
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    chunks = wire.split("<|media_pad|>")
+    if len(chunks) != len(images) + 1:
+        raise DocumentRejected("image_span")
+    plan = None
+    if images and config.image_budget is not None:
+        from titaninfra.data.multimodal.image_budget import ImageBudgetExceeded, budget_image_bytes
+
+        # The template above already contains one cell for each view plus
+        # the entire response. Reserve all non-image tokens before resizing.
+        measured = len(tokenizer.encode(wire, add_special_tokens=False))
+        policy = config.resolution_policy
+        try:
+            images, plan = budget_image_bytes(
+                images, config.image_budget, family="kimi_vl", token_limit=seq_len + 1,
+                measure_tokens=lambda _: measured, min_pixels=policy.min_pixels, max_pixels=policy.max_pixels,
+            )
+        except ImageBudgetExceeded as exc:
+            raise DocumentRejected("image_budget") from exc
+        if plan is None or len(images) != len(chunks) - 1:
+            raise ValueError("Kimi image budget did not preserve every view")
+    decoded = [_decode(raw, config) for raw in images]
     grids = [tuple(grid.tolist()) for _, grid in decoded]
     parts = []
     pads = []
@@ -529,14 +696,6 @@ def _kimi_chat(sample, config, tokenizer, seq_len):
             grid = grids[len(pads)]
             pads.append("<|media_pad|>" * (math.prod(grid) // 4))
             parts.append("<|media_start|>image<|media_content|>" + pads[-1] + "<|media_end|>")
-    wire = tokenizer.apply_chat_template(
-        [dict(role="user", content=blocks), dict(role="assistant", content=answer)],
-        tokenize=False,
-        add_generation_prompt=False,
-    )
-    chunks = wire.split("<|media_pad|>")
-    if len(chunks) != len(grids) + 1:
-        raise DocumentRejected("image_span")
     expanded = chunks[0] + "".join(p + c for p, c in zip(pads, chunks[1:], strict=True))
     encoded = tokenize_sample(
         {"messages": [dict(role="user", content="".join(parts)), dict(role="assistant", content=answer)]},
@@ -546,6 +705,14 @@ def _kimi_chat(sample, config, tokenizer, seq_len):
     )
     if list(encoded.input_ids) != tokenizer.encode(expanded, add_special_tokens=False):
         raise DocumentRejected("image_span")
+    if plan is not None:
+        if grids != [decision.grid_thw for decision in plan.decisions]:
+            raise ValueError("Kimi image grid disagrees with the image budget plan")
+        expected_length = measured - len(images) + plan.visual_tokens
+        if len(encoded.input_ids) != expected_length or expected_length > seq_len + 1:
+            raise ValueError("Kimi rendered length disagrees with the image budget plan")
+        if image_audit is not None:
+            image_audit.update(plan.audit(), image_sha256=[hashlib.sha256(raw).hexdigest() for raw in images])
     if len(encoded.input_ids) > seq_len + 1:
         raise DocumentRejected("overlength")
     target = []
@@ -579,7 +746,7 @@ def _document(data, config, tokenizer, seq_len, ordinal, *, image_audit=None):
                 or config.family == THINKING_2506
                 or config.resolution_policy is not None
             ):
-                return _kimi_chat(sample, config, tokenizer, seq_len)
+                return _kimi_chat(sample, config, tokenizer, seq_len, image_audit=image_audit)
             if (
                 config.message_mask is None
                 and config.sft_mask_mode == "manual"
@@ -628,8 +795,9 @@ def _validate_window_args(config: StreamConfig, seq_len: int, epoch: int, start_
         config.data_type == "messages"
         and config.resolution_policy is not None
         and config.pack_strategy.value != "full_sample"
+        and not is_finite_record_stream(config)
     ):
-        raise ValueError("image messages require full_sample")
+        raise ValueError("image messages require full_sample or finite no_pack with choose or repeat")
 
 
 def _business_id(data: dict) -> str | int | None:
@@ -707,22 +875,14 @@ def split_text_row(
     return SplitTextResult(occurrence, business_id, prepared=prepared, alignment_messages=alignment)
 
 
-def split_image_row(row: RawRow, occurrence: Occurrence, config: StreamConfig, seq_len: int) -> SplitImageResult:
-    """Extract and decode every image of one multimodal message row."""
-    if getattr(config, "image_budget", None) is not None:
-        raise ValueError("image_budget requires whole-row message encoding")
-    _reject_jsonl_media(row, config)
-    family = config.family or config.tokenizer_name
-    try:
-        sample = _messages(row.data, config.messages_key, family=family)
-        settings = _messages_settings(config, seq_len, strict=True)
-        prepared_sample = _prepare_messages_row(sample, settings)
-        if prepared_sample is None:
-            raise DocumentRejected("invalid_messages")
-        decoded = [_decode(raw, config) for raw in _message_images_of(prepared_sample, settings)]
-    except Exception as exc:
-        return SplitImageResult(occurrence, error=pack_error(exc))
-    return SplitImageResult(occurrence, decoded=decoded)
+def message_image_sources(data: dict, config: StreamConfig, *, seq_len: int | None) -> list[bytes]:
+    """Project the same ordered images for admission and split decode, before rendering tokens."""
+    sample = _messages(data, config.messages_key, family=config.family or config.tokenizer_name)
+    settings = _messages_settings(config, seq_len, strict=True)
+    prepared_sample = _prepare_messages_row(sample, settings)
+    if prepared_sample is None:
+        raise DocumentRejected("invalid_messages")
+    return _message_images_of(prepared_sample, settings)
 
 
 @dataclass(frozen=True)
@@ -743,6 +903,112 @@ class SplitInterleavedImage:
     occurrence: Occurrence
     decoded: list | None = None
     error: tuple | None = None
+
+
+class ImageTask(NamedTuple):
+    """A single medium. Resolve its stream settings on the executor."""
+
+    occurrence: Occurrence
+    index: int
+    raw: bytes
+    size: list | dict | None = None
+
+
+@dataclass(frozen=True)
+class ImageParts:
+    """The owner retains the row layout and any projection failure."""
+
+    occurrence: Occurrence
+    images: tuple[tuple[bytes, list | dict | None], ...]
+    error: tuple | None
+    interleaved: bool
+
+    def tasks(self) -> Iterator[ImageTask]:
+        for i, (raw, size) in enumerate(self.images):
+            yield ImageTask(self.occurrence, i, raw, size)
+
+    def _result(self, *, decoded=None, error=None):
+        result_type = SplitInterleavedImage if self.interleaved else SplitImageResult
+        return result_type(self.occurrence, decoded=decoded, error=error)
+
+
+def split_image_parts(row: RawRow, occurrence: Occurrence, config: StreamConfig, seq_len: int | None) -> ImageParts:
+    """Project the same media as native row decode, without opening pixel buffers."""
+    if getattr(config, "image_budget", None) is not None:
+        raise ValueError("image_budget requires whole-row message encoding")
+    _reject_jsonl_media(row, config)
+    if (row.digest, row.index, config.resolve_stream_id()) != (
+        occurrence.snapshot,
+        occurrence.index,
+        occurrence.stream_id,
+    ):
+        raise ValueError("native occurrence drift")
+    interleaved = config.data_type == "text"
+    try:
+        if interleaved:
+            images = tuple(_interleaved_sources(_interleaved_layout(row.data, config)))
+        else:
+            images = tuple((raw, None) for raw in message_image_sources(row.data, config, seq_len=seq_len))
+    except Exception as exc:
+        return ImageParts(occurrence, (), pack_error(exc), interleaved)
+    return ImageParts(occurrence, images, None, interleaved)
+
+
+def decode_image_part(raw: bytes, config: StreamConfig, size=None):
+    """Preserve the native decoder's deterministic transforms and error types."""
+    try:
+        return _decode(raw, config, size), None
+    except Exception as exc:
+        return None, pack_error(exc)
+
+
+def decode_image_task(task: ImageTask, config: StreamConfig):
+    """Keep the occurrence and media index independent of executor and completion order."""
+    if task.occurrence.stream_id != config.resolve_stream_id():
+        raise ValueError("image task stream mismatch")
+    return task.occurrence, task.index, decode_image_part(task.raw, config, task.size)
+
+
+def join_image_parts(
+    parts: ImageParts, results: Iterable[tuple[Occurrence, int, tuple]]
+) -> SplitImageResult | SplitInterleavedImage:
+    """Check the delivery before selecting the first error in original media order."""
+    ordered = {}
+    for occurrence, index, (image, error) in results:
+        if occurrence != parts.occurrence:
+            raise ValueError("native occurrence drift")
+        if type(index) is not int or not 0 <= index < len(parts.images) or index in ordered:
+            raise ValueError("invalid or duplicate image index")
+        if (image is None) == (error is None):
+            raise ValueError("invalid image task result")
+        ordered[index] = (image, error)
+    if parts.error is not None:
+        return parts._result(error=parts.error)
+    if len(ordered) != len(parts.images):
+        raise ValueError("missing image task result")
+    decoded = []
+    for i in range(len(ordered)):
+        image, error = ordered[i]
+        if error is not None:
+            return parts._result(error=error)
+        decoded.append(image)
+    return parts._result(decoded=decoded)
+
+
+def _decode_row_parts(parts: ImageParts, config: StreamConfig):
+    """On one worker, stop opening images after the first failure as before."""
+    results = []
+    for task in parts.tasks():
+        image, error = decode_image_part(task.raw, config, task.size)
+        if error is not None:
+            return parts._result(error=error)
+        results.append((task.occurrence, task.index, (image, error)))
+    return join_image_parts(parts, results)
+
+
+def split_image_row(row: RawRow, occurrence: Occurrence, config: StreamConfig, seq_len: int) -> SplitImageResult:
+    """Extract and decode every image of one multimodal message row."""
+    return _decode_row_parts(split_image_parts(row, occurrence, config, seq_len), config)
 
 
 def split_interleaved_text_row(row: RawRow, occurrence: Occurrence, config: StreamConfig) -> SplitInterleavedText:
@@ -766,13 +1032,7 @@ def split_interleaved_text_row(row: RawRow, occurrence: Occurrence, config: Stre
 
 def split_interleaved_image_row(row: RawRow, occurrence: Occurrence, config: StreamConfig) -> SplitInterleavedImage:
     """Decode every medium of a structured interleaved row."""
-    _reject_jsonl_media(row, config)
-    try:
-        layout = _interleaved_layout(row.data, config)
-        decoded = _decode_interleaved_images(layout, config)
-    except Exception as exc:
-        return SplitInterleavedImage(occurrence, error=pack_error(exc))
-    return SplitInterleavedImage(occurrence, decoded=decoded)
+    return _decode_row_parts(split_image_parts(row, occurrence, config, None), config)
 
 
 def split_interleaved_finish(
@@ -782,9 +1042,19 @@ def split_interleaved_finish(
     business_id: str | int | None,
     text: SplitInterleavedText,
     image: SplitInterleavedImage,
+    *,
+    seq_len: int | None = None,
+    continuous_interleaved: bool = False,
 ) -> Outcome:
     """Merge the text and image sides of one structured interleaved row."""
+    if text.occurrence != occurrence or image.occurrence != occurrence or text.business_id != business_id:
+        raise ValueError("native occurrence drift")
+    if continuous_interleaved:
+        check_interleaved_stream(config)
+        if type(seq_len) is not int or seq_len < 1:
+            raise ValueError("continuous interleaved chunks require a positive sequence length")
     reason = doc = None
+    chunks = ()
     try:
         if text.error is not None:
             raise unpack_error(text.error)
@@ -792,18 +1062,16 @@ def split_interleaved_finish(
             raise unpack_error(image.error)
         if text.segments is None or text.positions is None or image.decoded is None:
             raise ValueError("split row state missing")
-        ids = _resolve_vision_token_ids(_vision_tokenizer(tokenizer))
-        header = _image_header(tokenizer)
-        doc = _build_interleaved_doc(
+        doc = _assemble_interleaved(
             text.segments,
             text.positions,
             image.decoded,
             tokenizer,
-            ids,
-            spatial_merge_size=1 if ids[1] == 200054 else 2,
-            add_bos_eos=config.add_bos_eos,
-            image_header=header,
+            config,
+            _interleaved_vocabulary(tokenizer, config),
+            None if continuous_interleaved else seq_len,
         )
+        chunks = _validate_vision(doc, tokenizer, chunk_width=seq_len if continuous_interleaved else None)
     except DocumentRejected as exc:
         doc = None
         reason = str(exc)
@@ -816,7 +1084,7 @@ def split_interleaved_finish(
     except Exception as exc:
         exc.add_note(f"{occurrence!r} business_id={business_id!r}")
         raise
-    return Outcome(occurrence, business_id, reason, _digest(occurrence, business_id, reason, doc), doc)
+    return Outcome(occurrence, business_id, reason, _digest(occurrence, business_id, reason, doc), doc, chunks)
 
 
 def split_finish_window(
@@ -835,10 +1103,9 @@ def split_finish_window(
         if occs:
             _validate_window_args(config, seq_len, occs[0].epoch, occs[0].ordinal)
         outcomes: list[Outcome] = []
-        for text_result, image_result in zip(text_group, image_group, strict=True):
-            occurrence = text_result.occurrence
+        for occurrence, text_result, image_result in zip(occs, text_group, image_group, strict=True):
             business_id = text_result.business_id
-            if image_result.occurrence != occurrence:
+            if text_result.occurrence != occurrence or image_result.occurrence != occurrence:
                 raise ValueError("native occurrence drift")
             reason = doc = None
             try:
@@ -911,33 +1178,20 @@ def unsupported_media_reason(data, config) -> str | None:
     document layer call this, so a row is never rejected by one and accepted
     by the other.
     """
-    if config.data_type != "messages" or config.resolution_policy is None:
+    reject_video(data)
+    if config.data_type != "messages":
         return None
-    messages = data.get(config.messages_key)
-    if isinstance(messages, str):
-        try:
-            messages = json.loads(messages)
-        except json.JSONDecodeError:
-            return None
-    if not isinstance(messages, list):
-        return None
-    for message in messages:
-        if not isinstance(message, dict):
+    reason = None
+    for part in message_parts(data.get(config.messages_key)):
+        if video_media(part) or video_media(part.get("source")):
+            raise ValueError("unsupported video in message blocks")
+        if config.resolution_policy is None or part.get("source") is not None:
             continue
-        for key in ("blocks", "content"):
-            parts = message.get(key)
-            if not isinstance(parts, list):
-                continue
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                if part.get("source") is not None:
-                    continue
-                if part.get("type") in ("image", "image_url", "input_image", "video", "media") or any(
-                    part.get(k) is not None for k in ("image", "image_url", "media_bytes", "image_base64")
-                ):
-                    return "unsupported encoded message media"
-    return None
+        if part.get("type") in ("image", "image_url", "input_image", "media") or any(
+            part.get(k) is not None for k in ("image", "image_url", "media_bytes", "image_base64")
+        ):
+            reason = "unsupported encoded message media"
+    return reason
 
 
 def process_window(
@@ -949,6 +1203,7 @@ def process_window(
     epoch: int,
     start_ordinal: int,
     image_budget_audit: Callable[[dict], None] | None = None,
+    continuous_interleaved: bool = False,
 ) -> list[Outcome]:
     """Process a contiguous logical draw range; ordinal counts rejected draws too.
 
@@ -956,6 +1211,8 @@ def process_window(
     A null reason means admission. Release documents after packing the window.
     """
     _validate_window_args(config, seq_len, epoch, start_ordinal)
+    if continuous_interleaved:
+        check_interleaved_stream(config)
     if image_budget_audit is not None and config.image_budget is None:
         raise ValueError("image budget audit requires an explicit image budget")
     sid = config.resolve_stream_id()
@@ -966,6 +1223,7 @@ def process_window(
         occurrence = Occurrence(row.digest, sid, epoch, ordinal, row.index)
         business_id = _business_id(row.data)
         reason = doc = None
+        chunks = ()
         audit = {} if image_budget_audit is not None else None
         try:
             _reject_jsonl_media(row, config)
@@ -974,12 +1232,14 @@ def process_window(
             unsupported = unsupported_media_reason(row.data, config)
             if unsupported is not None:
                 raise DocumentRejected(unsupported)
-            if audit is None:
+            if continuous_interleaved:
+                doc = _interleaved(row.data, tokenizer, config, None)
+            elif audit is None:
                 doc = _document(row.data, config, tokenizer, seq_len, ordinal)
             else:
                 doc = _document(row.data, config, tokenizer, seq_len, ordinal, image_audit=audit)
             if config.resolution_policy is not None:
-                _validate_vision(doc, tokenizer)
+                chunks = _validate_vision(doc, tokenizer, chunk_width=seq_len if continuous_interleaved else None)
         except DocumentRejected as exc:
             doc = None
             reason = str(exc)
@@ -992,7 +1252,7 @@ def process_window(
         except Exception as exc:
             exc.add_note(f"{occurrence!r} business_id={business_id!r}")
             raise
-        result = Outcome(occurrence, business_id, reason, _digest(occurrence, business_id, reason, doc), doc)
+        result = Outcome(occurrence, business_id, reason, _digest(occurrence, business_id, reason, doc), doc, chunks)
         if image_budget_audit is not None and reason is None and audit:
             image_budget_audit(
                 {

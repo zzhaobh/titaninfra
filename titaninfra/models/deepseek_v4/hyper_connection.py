@@ -21,7 +21,7 @@ def hc_split_sinkhorn(
     iters: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split the mix projection into (pre, post, comb).
+    """Preserve the original local checkpoints' row-final Sinkhorn iteration.
 
     mixes: [..., (2 + hc_mult) * hc_mult]  (already RMS-scaled by caller)
     hc_scale: [3]  gates for (pre, post, comb); hc_base: [(2 + hc_mult) * hc_mult]
@@ -90,6 +90,7 @@ def hc_pre_fn(
     hc_mult: int,
     iters: int,
     eps: float,
+    sinkhorn: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reduce ``hc_mult`` copies to one. x: [B,L,hc,d] -> ([B,L,d], post, comb).
 
@@ -102,7 +103,12 @@ def hc_pre_fn(
     # hc_fn is fp32-authored but FSDP2 mixed precision casts params to the bf16
     # compute dtype; the HC math is all-fp32, so cast the weight to match x.
     mixes = torch.nn.functional.linear(x, hc_fn.float()) * rsqrt
-    pre, post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult, iters, eps)
+    if sinkhorn is None:
+        pre, post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult, iters, eps)
+    else:
+        # The released operator adds eps after the first row softmax and
+        # finishes on a column reduction. Keep it inside the fused pre-op.
+        pre, post, comb = sinkhorn(mixes.float(), hc_scale.float(), hc_base.float())
     y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=2)
     return y.to(dtype), post, comb
 

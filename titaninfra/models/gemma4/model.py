@@ -4,11 +4,12 @@ weight tying, logit softcapping, and position-based document masks.
 The custom forward carries two RoPE cache choices and uses per-layer
 inner_attention types to select metadata."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 import torch.nn as nn
 import torch_remat as remat
+from torchtitan.config import derive
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
@@ -263,6 +264,9 @@ class Gemma4TransformerBlock(TransformerBlock):
       x = (residual + post_feedforward_layernorm(mlp_out + moe_out)) × layer_scalar
     """
 
+    # Part of the model state even though it has no optimizer slot.
+    frozen_layer_scalar = "layer_scalar"
+
     @dataclass(kw_only=True, slots=True)
     class Config(TransformerBlock.Config):
         moe: Gemma4MoE.Config  # pyrefly: ignore [bad-override] (base TransformerBlock.Config no longer declares `moe`; this family needs both feed_forward AND moe simultaneously, not either/or)
@@ -271,6 +275,17 @@ class Gemma4TransformerBlock(TransformerBlock):
         post_feedforward_layernorm_1: RMSNorm.Config | None = None
         pre_feedforward_layernorm_2: RMSNorm.Config | None = None
         post_feedforward_layernorm_2: RMSNorm.Config | None = None
+
+        def __post_init__(self) -> None:
+            norms = (
+                self.pre_feedforward_layernorm,
+                self.post_feedforward_layernorm_1,
+                self.pre_feedforward_layernorm_2,
+                self.post_feedforward_layernorm_2,
+                self.post_feedforward_layernorm,
+            )
+            if any(norm is None or norm.normalized_shape != self.moe.router.dim for norm in norms):
+                raise ValueError("Gemma4 needs dense, routed and combined output norms at the residual width")
 
     def __init__(self, config: Config):
         super().__init__()
@@ -296,7 +311,7 @@ class Gemma4TransformerBlock(TransformerBlock):
         self.post_feedforward_layernorm_2 = config.post_feedforward_layernorm_2.build()
 
         self.layer_scalar = nn.Parameter(torch.ones(1), requires_grad=False)
-        self._param_init = {"layer_scalar": nn.init.ones_}
+        self._param_init = {self.frozen_layer_scalar: nn.init.ones_}
 
     def forward(
         self,
@@ -420,6 +435,27 @@ class Gemma4TransformerBlock(TransformerBlock):
 # Gemma4 Model
 # ========================================
 
+
+class Gemma4LMHead(Linear):
+    """Apply the configured vocabulary soft-cap to both full and chunked logits."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Linear.Config):
+        softcap: float
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.softcap = config.softcap
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        logits = super().forward(input)
+        if self.softcap <= 0:
+            return logits
+        # Keep the projection dtype and the original rematerialization boundary.
+        remat.recompute_needs_tensor(logits)
+        return torch.tanh(logits / self.softcap) * self.softcap
+
+
 class Gemma4Model(Decoder):
     """Gemma4 model with hybrid attention, parallel MLP+MoE, and softcapping."""
 
@@ -478,7 +514,20 @@ class Gemma4Model(Decoder):
         )
 
     def __init__(self, config: Config):
+        # ChunkedLossWrapper calls lm_head directly. Preserve the single model
+        # setting and the tied weight's original name, placement and initializer.
+        if type(config.lm_head) is Linear.Config:
+            head = derive(config.lm_head, Gemma4LMHead.Config, softcap=config.final_logit_softcapping)
+        elif isinstance(config.lm_head, Gemma4LMHead.Config) and config.lm_head._owner is Gemma4LMHead:
+            # Preserve the freezing behavior of a TorchTitan-transformed
+            # head. Deriving a plain config would discard its build method.
+            head = replace(config.lm_head, softcap=config.final_logit_softcapping)
+        else:
+            raise ValueError("Gemma4 needs a vocabulary projection that preserves its logit soft-cap")
+        config = replace(config, lm_head=head)
         super().__init__(config)
+        if type(self.lm_head) is not Gemma4LMHead or self.lm_head.softcap != config.final_logit_softcapping:
+            raise ValueError("Gemma4 vocabulary projection must preserve its logit soft-cap")
         # Keep the Python float's float64 value so the forward-time cast has
         # exactly the same input and rounding mode as torch.tensor(float, dtype=...).
         # A non-persistent buffer follows model device migration without adding a
@@ -607,19 +656,10 @@ class Gemma4Model(Decoder):
         for layer in self.layers.values():
             h = layer(h, freqs, attention_metadata, positions, padding_mask=padding_mask)
 
-        h = self.norm(h) if self.norm is not None else h
-        output = self.lm_head(h) if self.lm_head is not None else h
-
-        if self.final_logit_softcapping > 0:
-            # The divide reads the lm_head output (a remat.region output)
-            # with bare ops. Unlike the token-embedding scale multiply and
-            # the inter-layer `h` above, this one genuinely is a live region
-            # output: self.lm_head(h) is a plain Linear call with nothing
-            # bare interposed before this line reads it.
-            remat.recompute_needs_tensor(output)
-            output = torch.tanh(output / self.final_logit_softcapping) * self.final_logit_softcapping
-
-        return output
+        h = self._pre_lm_head_norm_and_gather(h)
+        if self._skip_lm_head or self.lm_head is None:
+            return h
+        return self.lm_head(h)
 
     @classmethod
     def _register_optimizer_hooks(

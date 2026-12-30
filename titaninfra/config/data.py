@@ -1,12 +1,14 @@
 """Stream-level data-source, packing, and mixing configuration.
 
-Each StreamConfig declares one text or message source. TrainConfig.data_loading
-selects the reader and scheduler, while family selects the native SFT encoder."""
+Each StreamConfig declares one text or message source. Grain plans its
+packing and exposure. The family selects the native SFT encoder."""
 
 
 import re
 import warnings
+from collections.abc import Mapping
 from enum import Enum
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urlsplit
@@ -14,6 +16,7 @@ from urllib.parse import urlsplit
 import msgspec
 from pydantic import (
     Field,
+    ValidationError,
     ValidationInfo,
     WithJsonSchema,
     field_serializer,
@@ -59,11 +62,14 @@ class PackStrategy(str, Enum):  # noqa: UP042 - Preserve the public str() repres
 
 
 class StreamConfig(ConfigModel):
-    """One Grain source with its packing and sampling policy.
+    """One data source with its packing and sampling policy.
 
-    Choose one mixing mode across training streams: proportion, repeat or choose.
+    Set the same one of proportion, choose or repeat on every training stream,
+    or omit all three for uniform packed-row draws with explicit steps.
+    Only proportion supports token mixing. Both loaders apply choose and
+    repeat to admitted records before packing on fresh runs.
     Messages and streams with a resolution policy default to full_sample.
-    Media require full_sample. Plain messages can also use no_pack.
+    Image messages can use no_pack for ordered finite Grain record batches.
     """
 
     model_config = {"arbitrary_types_allowed": True}
@@ -81,8 +87,11 @@ class StreamConfig(ConfigModel):
     resolution_policy: ResolutionPolicy | None = Field(
         default=None,
         description=(
-            "Enable image decoding and mixed batches for pretraining or messages. Requires full_sample. None "
-            "selects text only. Qwen resizes images within the pixel limits. inkling2_loop preserves the "
+            "Enable image decoding and mixed batches for pretraining or messages. Use full_sample or a "
+            "single no_pack message stream with choose/repeat and strict cumulative Grain training. None "
+            "selects text only. Qwen resizes images within the pixel limits. Kimi-VL defaults to its "
+            "4096-patch resize threshold and right/bottom padding. Non-default pixel limits select "
+            "the previous area-based resize for Kimi-VL. inkling2_loop preserves the "
             "original size and pads to a grid of 40-by-40-pixel patches."
         ),
     )
@@ -90,8 +99,8 @@ class StreamConfig(ConfigModel):
     image_budget: ImageBudgetConfig | None = Field(
         default=None,
         description=(
-            "Optional limits on image dimensions and visual tokens per image and per sample. Supported only for "
-            "Mini message streams with images enabled."
+            "Optional limits on image dimensions and visual tokens per image and per sample for "
+            "Mini or native-grid Kimi-VL image messages."
         ),
     )
 
@@ -174,10 +183,14 @@ class StreamConfig(ConfigModel):
     pack_strategy: PackStrategy = Field(
         default=PackStrategy.HARD_TRUNCATE,
         description=(
-            "Use hard_truncate for fixed-length chunks, sentence_boundary to split at punctuation, full_sample "
-            "to preserve complete examples across batches, or no_pack to pad each sample separately "
-            "with SDPA and a causal mask. Both SFT strategies drop whole conversations that exceed the "
-            "context after the next-token shift."
+            "Controls how source records may be split. Plain text defaults to hard_truncate for fixed-width "
+            "chunks. Use sentence_boundary to split "
+            "at sentence_end_tokens. Messages and streams with resolution_policy default to full_sample, "
+            "which keeps SFT examples whole. no_pack gives each record its own row. Both SFT "
+            "strategies drop conversations that exceed seq_len after the next-token shift. An ordered "
+            "no_pack message stream with choose/repeat and strict cumulative budgeting requires full "
+            "record batches, including the last batch. One update can accumulate multiple complete "
+            "groups of DP * local_batch_size records."
         ),
     )
     sentence_end_tokens: list[str] = Field(
@@ -190,15 +203,26 @@ class StreamConfig(ConfigModel):
 
     proportion: float | None = Field(
         default=None, ge=0.0, le=1.0,
-        description="Relative sampling weight. Mutually exclusive with repeat and choose.",
+        description=(
+            "Relative weight among available streams. Set proportion on every stream and specify train.steps. "
+            "Fresh multi-stream runs target nonpadding input token shares unless train.mix_unit is row. "
+            "Set train.grain_end_policy='infinite' to keep each stream's share across passes. "
+            "Use choose or repeat instead for finite record quotas."
+        ),
     )
     repeat: float | None = Field(
         default=None, gt=0.0,
-        description="Number of passes through this stream. Mutually exclusive with proportion and choose.",
+        description=(
+            "Select ceil(admitted records * repeat) occurrences before packing. Complete whole passes "
+            "before taking a fractional pass. Use repeat on every stream and omit train.steps and train.mix_unit."
+        ),
     )
     choose: int | None = Field(
         default=None, gt=0,
-        description="Grain record quota. For full_preload, a sampling weight requiring explicit steps.",
+        description=(
+            "Select this many admitted records without replacement before packing. Use choose on every "
+            "stream and omit train.steps and train.mix_unit. Grain infers the update count from packing."
+        ),
     )
 
     stream_id: str | None = Field(
@@ -296,6 +320,8 @@ class StreamConfig(ConfigModel):
     @classmethod
     def _resolve_message_options(cls, data):
         """Resolve family defaults before validating explicit message options."""
+        if isinstance(data, Mapping) and "cache_policy" in data:
+            raise ValueError("Remove StreamConfig.cache_policy from the recipe. Grain manages caching automatically.")
         if isinstance(data, dict):
             if "epoch_size_margin" in data:
                 raise ValueError("retired data option is not supported: epoch_size_margin")
@@ -308,7 +334,7 @@ class StreamConfig(ConfigModel):
                     if data.get("data_type") != "messages":
                         raise ValueError("truncate_at_last_segment is not supported for text")
                     if data.get("image_budget") is not None:
-                        raise ValueError("image_budget requires Inkling messages without truncation")
+                        raise ValueError("image_budget requires complete image messages without truncation")
                     warnings.warn(
                         "truncate_at_last_segment is retired. Remove it from StreamConfig. "
                         "SFT now drops overlong conversations in full.",
@@ -326,26 +352,28 @@ class StreamConfig(ConfigModel):
                 data = {"sft_mask_mode": "manual", **data}
         return data
 
-    @field_validator("image_budget")
-    @classmethod
-    def _validate_minimum_image(cls, value: ImageBudgetConfig | None) -> ImageBudgetConfig | None:
-        if value is not None:
-            Inkling2ImageBudgetConfig.model_validate(value.model_dump())
-        return value
-
     @model_validator(mode="after")
     def _validate_image_budget(self) -> "StreamConfig":
         if self.image_budget is None:
             return self
-        if (
-            (self.family or self.tokenizer_name) != "inkling2_loop"
-            or self.data_type != "messages"
-            or self.resolution_policy is None
-            or self.pack_strategy != PackStrategy.FULL_SAMPLE
-        ):
-            raise ValueError(
-                "image_budget requires Inkling messages, resolution_policy and untruncated full_sample packing"
-            )
+        from titaninfra.data.multimodal.image_processor import uses_kimi_grid
+
+        policy = self.resolution_policy
+        family = self.family or self.tokenizer_name
+        if self.data_type != "messages" or policy is None:
+            raise ValueError("image_budget requires complete image messages with resolution_policy")
+        if family == "inkling2_loop":
+            try:
+                Inkling2ImageBudgetConfig.model_validate(self.image_budget.model_dump())
+            except ValidationError as exc:
+                # The family is resolved after field validation. Keep the
+                # same path as errors raised directly by the nested budget.
+                errors = [dict(item, loc=("image_budget", *item["loc"])) for item in exc.errors(include_url=False)]
+                raise ValidationError.from_exception_data(type(self).__name__, errors) from exc
+        elif not uses_kimi_grid(family, policy.min_pixels, policy.max_pixels):
+            raise ValueError("image_budget requires complete image messages with Mini or native Kimi-VL grid")
+        elif self.sft_mask_mode != "manual":
+            raise ValueError("Kimi-VL image_budget requires manual masking and a complete trajectory")
         if self.validate_template_alignment:
             raise ValueError("image_budget is incompatible with tokenizer-only validate_template_alignment")
         return self
@@ -378,9 +406,14 @@ class StreamConfig(ConfigModel):
             raise ValueError("cache_limit applies only to remote sources. Set remote or omit cache_limit.")
         if self.remote == self.local:
             raise ValueError("local must be a dedicated cache directory separate from the remote source")
-        if self.resolution_policy is not None and self.pack_strategy != PackStrategy.FULL_SAMPLE:
+        if (
+            self.resolution_policy is not None
+            and self.pack_strategy != PackStrategy.FULL_SAMPLE
+            and not is_finite_record_stream(self)
+        ):
             raise ValueError(
-                f"resolution_policy requires pack_strategy='full_sample', got {self.pack_strategy.value!r}"
+                "resolution_policy requires pack_strategy='full_sample' or finite no_pack messages "
+                f"with choose/repeat, got {self.pack_strategy.value!r}"
             )
         if self.data_type == "messages":
             if self.text_key != "text":
@@ -460,6 +493,97 @@ class StreamConfig(ConfigModel):
         return parts[-1] if parts else "unknown"
 
 
+def supports_prepack(stream: StreamConfig) -> bool:
+    """Only deterministic whole-message layouts can reuse a complete packed row."""
+    return (
+        stream.data_type == "messages"
+        and stream.resolution_policy is None
+        and not stream.validate_template_alignment
+        and stream.pack_strategy in (PackStrategy.NO_PACK, PackStrategy.FULL_SAMPLE)
+    )
+
+
+def is_finite_record_stream(stream: StreamConfig) -> bool:
+    """Recognize the stream side of ordered record batches, independent of loader and mesh."""
+    return (
+        stream.data_type == "messages"
+        and stream.pack_strategy == PackStrategy.NO_PACK
+        and (stream.choose is not None or stream.repeat is not None)
+    )
+
+
+def is_repeating_record_stream(stream: StreamConfig) -> bool:
+    """An unweighted source of individual records for an explicit infinite schedule."""
+    return (
+        stream.data_type in ("text", "messages")
+        and stream.pack_strategy == PackStrategy.NO_PACK
+        and stream.resolution_policy is None
+        and stream.proportion is None
+        and stream.choose is None
+        and stream.repeat is None
+    )
+
+
+def is_finite_text_quota(streams: list[StreamConfig]) -> bool:
+    """Plain text that can use the finite whole-row cumulative budget after selection."""
+    return bool(streams) and all(
+        s.data_type == "text"
+        and (
+            s.pack_strategy == PackStrategy.HARD_TRUNCATE
+            or (len(streams) == 1 and s.pack_strategy == PackStrategy.NO_PACK)
+        )
+        and s.resolution_policy is None
+        and (s.choose is not None or s.repeat is not None)
+        for s in streams
+    )
+
+
+def is_sentence_schedule(streams: list[StreamConfig], mode: str) -> bool:
+    """Variable sentence cuts can cross an update budget but never a media boundary."""
+    return mode == "infinite" and bool(streams) and all(
+        s.data_type == "text"
+        and s.pack_strategy == PackStrategy.SENTENCE_BOUNDARY
+        and s.resolution_policy is None
+        and s.choose is None and s.repeat is None
+        for s in streams
+    )
+
+
+def is_mixed_cpt(streams: list[StreamConfig]) -> bool:
+    """Fixed-horizon text rows and whole conversations sharing the same cumulative budget."""
+    return {s.data_type for s in streams} == {"text", "messages"} and all(
+        s.proportion is not None and s.proportion > 0 and s.choose is None and s.repeat is None
+        and (
+            (s.data_type == "text" and s.pack_strategy == PackStrategy.HARD_TRUNCATE and s.resolution_policy is None)
+            or (s.data_type == "messages" and s.pack_strategy == PackStrategy.FULL_SAMPLE)
+        )
+        for s in streams
+    )
+
+
+def supports_cumulative_rows(streams: list[StreamConfig], mode: str) -> bool:
+    """Check packed row boundaries. Ordered no_pack batches have their own geometry."""
+    if not streams:
+        return False
+    if is_finite_text_quota(streams) or is_sentence_schedule(streams, mode) or is_mixed_cpt(streams):
+        return True
+    if all(s.data_type == "messages" and s.pack_strategy == PackStrategy.FULL_SAMPLE for s in streams):
+        return True
+    # Continuous image text keeps each media span intact. Both it and the
+    # plain-text peer contribute real input positions to the same budget.
+    return (
+        mode == "infinite"
+        and any(s.resolution_policy is not None for s in streams)
+        and all(
+            s.data_type == "text" and s.choose is None and s.repeat is None
+            and s.pack_strategy == (
+                PackStrategy.FULL_SAMPLE if s.resolution_policy is not None else PackStrategy.HARD_TRUNCATE
+            )
+            for s in streams
+        )
+    )
+
+
 def _mode_of(s: "StreamConfig") -> str:
     if s.proportion is not None:
         return "proportion"
@@ -470,17 +594,17 @@ def _mode_of(s: "StreamConfig") -> str:
     return "none"
 
 
-def validate_streams_mixing_mode(streams: list["StreamConfig"]) -> None:
-    """Validate the supplied configuration."""
+def validate_streams_mixing_mode(streams: list["StreamConfig"], *, include_ids: bool = True) -> None:
+    """Keep all streams in the same mode, including when every quota is omitted."""
     if streams and all(s.proportion == 0 for s in streams):
-        raise ValueError("at least one stream must have proportion > 0")
+        raise ValueError("at least one stream must have a positive proportion")
     if len(streams) <= 1:
         return
 
     modes = {_mode_of(s) for s in streams}
     if len(modes) > 1:
         detail = ", ".join(
-            f"{s.resolve_stream_id()}={_mode_of(s)}" for s in streams
+            f"{s.resolve_stream_id()}={_mode_of(s)}" if include_ids else _mode_of(s) for s in streams
         )
         raise ValueError(
             f"所有数据流必须使用同一种混合模式（proportion / repeat / choose / 全部不设）。\n"
@@ -489,44 +613,196 @@ def validate_streams_mixing_mode(streams: list["StreamConfig"]) -> None:
         )
 
 
+def _check_mix_request(requested: str | None) -> None:
+    if requested == "loss_tokens":
+        raise ValueError(
+            "train.mix_unit='loss_tokens' is only available when resuming a saved cursor. "
+            "Omit mix_unit for default input mixing or select 'row' for packed-row sampling."
+        )
+
+
+def _validate_resolved_mix(streams: list[StreamConfig], mix_unit: str, *, check_stream_ids: bool = True) -> None:
+    if mix_unit == "row":
+        return
+    if mix_unit not in ("input_tokens", "loss_tokens"):
+        raise ValueError(f"unknown train.mix_unit={mix_unit!r}")
+    if not streams or any(s.proportion is None for s in streams):
+        raise ValueError(
+            f"train.mix_unit={mix_unit!r} requires explicit proportion on every stream. "
+            "Omit mix_unit for choose or repeat."
+        )
+    if not any(s.proportion for s in streams):
+        raise ValueError("train.mix_unit requires at least one positive proportion")
+    ids = _known_ids(streams, check_stream_ids)
+    if not all(ids) or len(set(ids)) != len(ids):
+        raise ValueError("train.mix_unit requires distinct nonempty stream IDs")
+
+
+def validate_mix_unit(streams: list[StreamConfig], mix_unit: str) -> None:
+    """Check explicit requests independently of any saved cursor."""
+    _check_mix_request(mix_unit)
+    _validate_resolved_mix(streams, mix_unit)
+
+
+def saved_preload_mix_unit(version: object, cursor: object) -> str:
+    """Read the historical sampler unit without importing the original loader or its checkpointer."""
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
+        raise ValueError("Unsupported full_preload token_loader_version")
+    if version != 4:
+        return "row"
+    if (
+        not isinstance(cursor, tuple) or len(cursor) != 6
+        or not isinstance(cursor[5], tuple) or len(cursor[5]) != 4
+        or cursor[5][0] not in ("input_tokens", "loss_tokens")
+    ):
+        raise ValueError("Invalid full_preload v4 mix_unit cursor")
+    return cursor[5][0]
+
+
+def saved_preload_v2(data: Mapping[str, object], planner: Mapping[str, object]) -> bool:
+    """Only an explicitly paired migration cursor preserves the advancing row RNG."""
+    if "preload_v2" not in data and "preload_v2" not in planner:
+        return False
+    if any(part.get("preload_v2") is not True or part.get("mix_unit", "row") != "row" for part in (data, planner)):
+        raise ValueError("Grain preload_v2 requires matching row sampler identities in the cursor and planner")
+    return True
+
+
+def saved_packed_trace(data: Mapping[str, object]) -> str | None:
+    """Pin the physical order of a verified, single-rank historical packed replay."""
+    if "packed_trace" not in data:
+        return None
+    pin = data["packed_trace"]
+    if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+        raise ValueError("Invalid Grain packed_trace receipt")
+    return pin
+
+
+def check_grain_mix_cursor(train: "TrainConfig", unit: str | None) -> None:
+    """Keep an archived recipe tied to its main cursor, including during calibration."""
+    if getattr(train, "requires_loss_token_cursor", False) and unit != "loss_tokens":
+        raise ValueError("Historical train.mix_unit requires the matching Grain loss_tokens cursor.")
+
+
+def _known_ids(streams, bound):
+    # A RecordV1 manifest can replace a directory basename during binding.
+    if bound:
+        return [s.resolve_stream_id() for s in streams]
+    return [s.stream_id for s in streams if s.stream_id is not None]
+
+
+def is_proportional_mix(streams: list[StreamConfig]) -> bool:
+    """Only explicit multi-stream shares select token compensation by default."""
+    return len(streams) > 1 and all(s.proportion is not None for s in streams)
+
+
+def grain_full_row_layout(streams: list[StreamConfig], mode: str, budget_policy: str) -> bool:
+    """A looping source can fill its last row across passes only for plain hard-truncated text."""
+    return (
+        mode == "infinite" and budget_policy == "exact" and bool(streams)
+        and all(
+            s.data_type == "text" and s.pack_strategy == PackStrategy.HARD_TRUNCATE
+            and s.resolution_policy is None and s.choose is None and s.repeat is None for s in streams
+        )
+    )
+
+
+def resolve_mix_unit(
+    streams: list[StreamConfig], requested: str | None, *, saved: str | None = None, check_stream_ids: bool = True
+) -> str:
+    """Resolve training draws. A legacy cursor supplies saved='row', a fresh run supplies None."""
+    _check_mix_request(requested)
+    if saved is not None and requested is not None and requested != saved:
+        raise ValueError(
+            f"train.mix_unit={requested!r} conflicts with saved mix_unit={saved!r}. "
+            "Start with a fresh cursor to switch units."
+        )
+    unit = saved if saved is not None else requested
+    if unit is None:
+        unit = "input_tokens" if is_proportional_mix(streams) else "row"
+    _validate_resolved_mix(streams, unit, check_stream_ids=check_stream_ids)
+    return unit
+
+
+def resolve_preload_streams(streams: list[StreamConfig]) -> list[StreamConfig]:
+    """Preserve full preload's positional identity for streams without an explicit name."""
+    effective = [
+        stream if stream.stream_id is not None
+        else stream.model_copy(update={"stream_id": f"stream_{i}_{stream.resolve_stream_id()}"})
+        for i, stream in enumerate(streams)
+    ]
+    if len({s.stream_id for s in effective}) != len(effective):
+        raise ValueError("full_preload requires distinct stream IDs")
+    return effective
+
+
 def validate_scheduling_combination(
     streams: list["StreamConfig"],
     train_config: "TrainConfig",
+    *,
+    saved_mix_unit: str | None = None,
+    check_stream_ids: bool = True,
 ) -> None:
-    """Validate the supplied configuration."""
-    if getattr(train_config, "uses_grain", False):
-        if getattr(train_config, "grain_end_policy", None) == "cycle" and any(
-            s.data_type != "text" or s.pack_strategy != PackStrategy.HARD_TRUNCATE
-            or s.resolution_policy is not None or s.choose is not None or s.repeat is not None for s in streams
-        ):
-            raise ValueError("cycle requires hard_truncate text streams without media or quotas")
-        if getattr(train_config, "grain_budget_policy", "exact") == "cumulative":
-            validate_streams_mixing_mode(streams)
+    """Validate the schedule. Before source binding, check only explicitly known IDs."""
+    validate_streams_mixing_mode(streams, include_ids=check_stream_ids)
+    # Before opening a cursor, an omitted unit may still inherit legacy row
+    # sampling. Only the loader can validate the fresh default at that point.
+    effective = streams
+    validation = getattr(train_config, "val_streams", None) or ()
+    if train_config.data_loading == "full_preload":
+        effective = resolve_preload_streams(streams)
+    if train_config.mix_unit is not None or saved_mix_unit is not None:
+        resolve_mix_unit(effective, train_config.mix_unit, saved=saved_mix_unit, check_stream_ids=check_stream_ids)
+    grain = getattr(train_config, "uses_grain", False)
+    cumulative = grain and getattr(train_config, "grain_budget_policy", "exact") == "cumulative"
+    records = cumulative and len(streams) == 1 and is_finite_record_stream(streams[0])
+    # A stream alone cannot distinguish an ordered Grain batch from an exact,
+    # validation or legacy preload reader. Keep those media paths unchanged.
+    for stream in chain(() if records else streams, validation):
+        if stream.resolution_policy is not None and stream.pack_strategy == PackStrategy.NO_PACK:
+            raise ValueError("image no_pack requires one cumulative Grain training stream with choose/repeat")
+    if grain:
+        if cumulative:
             if any(s.choose is not None or s.repeat is not None for s in streams):
                 if "steps" in train_config.model_fields_set:
                     raise ValueError("cumulative choose/repeat requires automatic steps")
                 if train_config.grain_end_policy != "strict":
                     raise ValueError("cumulative choose/repeat requires strict grain_end_policy")
-            if not streams or any(
-                s.data_type != "messages" or s.pack_strategy != PackStrategy.FULL_SAMPLE for s in streams
-            ):
-                raise ValueError("cumulative requires all training streams to use messages and full_sample")
-        for group in (streams, train_config.val_streams or []):
-            if len({s.resolve_stream_id() for s in group}) != len(group):
-                raise ValueError("duplicate Grain stream identity")
-    modes = {_mode_of(s) for s in streams}
-    mixing = modes.pop() if len(modes) == 1 else "none"
-    if mixing == "none":
-        mixing = "proportion"
-
-    if train_config.data_loading == "full_preload" and mixing != "repeat":
-        if "steps" not in train_config.model_fields_set:
-            raise ValueError(
-                "data_loading='full_preload' needs explicit steps for weighted draws "
-                "(proportion or choose). Use Grain on a supported model for exact record quotas."
+            repeating = (
+                len(streams) == 1 and is_repeating_record_stream(streams[0])
+                and train_config.grain_end_policy == "infinite"
             )
-        return
-    if mixing in ("choose", "repeat"):
+            if records or repeating:
+                if records and (train_config.shuffle or train_config.grain_phased):
+                    raise ValueError("cumulative no_pack requires shuffle=False and no calibration")
+                if repeating and (train_config.mtp is not None or train_config.grain_phased):
+                    raise ValueError("fixed-step no_pack requires ordinary training without MTP or calibration")
+                rows = train_config.global_batch_size
+                if rows <= 0 or rows % train_config.local_batch_size:
+                    raise ValueError(
+                        "cumulative no_pack requires global_batch_size to be a positive multiple of local_batch_size"
+                    )
+            elif not supports_cumulative_rows(streams, train_config.grain_end_policy):
+                raise ValueError(
+                    "cumulative requires all training streams to use messages and full_sample, "
+                    "a proportion mix of full_sample messages and hard_truncate text, "
+                    "one no_pack message stream with choose/repeat, one no_pack text or message stream "
+                    "or sentence_boundary text with explicit steps and infinite, interleaved full_sample "
+                    "text with infinite and optional hard_truncate text, "
+                    "or finite hard_truncate text or a single full-width no_pack text stream with choose/repeat"
+                )
+            elif train_config.mtp is not None:
+                if is_finite_text_quota(streams):
+                    raise ValueError("cumulative finite text does not support MTP")
+                if is_sentence_schedule(streams, train_config.grain_end_policy):
+                    raise ValueError("cumulative sentence_boundary text does not support MTP")
+                if any(s.data_type == "text" and s.resolution_policy is not None for s in streams):
+                    raise ValueError("cumulative interleaved text does not support MTP")
+        for group in (streams, validation):
+            ids = _known_ids(group, check_stream_ids)
+            if len(set(ids)) != len(ids):
+                raise ValueError("duplicate Grain stream identity")
+    if streams and _mode_of(streams[0]) in ("choose", "repeat"):
         return
 
     if "steps" not in train_config.model_fields_set:
@@ -540,5 +816,5 @@ def validate_scheduling_combination(
             "合法组合：\n"
             "  choose + auto       → 每流精确 K 条（SFT）\n"
             "  repeat + auto       → 每流精确 R 遍（CPT）\n"
-            "  proportion + steps  → 按 token 比例混合（Pretrain）"
+            "  proportion + steps  → 多流新训练默认按有效输入 token 混合，显式 mix_unit='row' 按打包行抽样"
         )

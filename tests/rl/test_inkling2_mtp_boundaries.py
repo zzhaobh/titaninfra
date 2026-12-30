@@ -1,13 +1,18 @@
 """Check Mini's real three-layer DSpark decoder at packed supervision boundaries."""
 
+import json
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.nn import functional as F
 
-from titaninfra.rl.inkling2_draft_step import DraftRows, _select_anchors
-from titaninfra.rl.inkling2_dspark import Inkling2DSparkDecoder, packed_draft_batch
+from titaninfra.speculative.anchors import _select_anchors
+from titaninfra.speculative.draft import DetachedDraft, DraftRows, train_draft_step
+from titaninfra.speculative.dspark import Inkling2DSparkDecoder, packed_draft_batch
 
 _HIDDEN = 16
 _VOCAB = 32
@@ -212,7 +217,7 @@ def test_valid_logits_ignore_invalid_labels_padding_future_and_other_document_ta
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_private_context_preserves_caller_storage_and_all_decoder_gradients(decoder_and_weights, dtype, monkeypatch):
-    from titaninfra.rl import inkling2_dspark
+    from titaninfra.speculative import dspark as inkling2_dspark
 
     decoder, weights = decoder_and_weights
     _, _, batch = _select_and_pack(_packed_rows())
@@ -244,3 +249,123 @@ def test_private_context_preserves_caller_storage_and_all_decoder_gradients(deco
     torch.testing.assert_close(inputs, snapshot, rtol=0, atol=0, equal_nan=True)
     torch.testing.assert_close(observed, expected, rtol=0, atol=0)
     assert observed["fuse_weight"].abs().sum() > 0
+
+
+def test_online_draft_binds_the_resolved_optimizer_before_publication(tmp_path):
+    from recipes.inkling2_mini import grpo
+    from titaninfra.config.mtp import MTPConfig, resolve_mtp_optimizer
+    from titaninfra.speculative.checkpoint import draft_recipe_sha256
+    from titaninfra.rl.inkling2_draft_publication import DraftBinding
+    from titaninfra.rl.services.inkling2_mtp import OnlineDraft
+
+    config = MTPConfig(raw_model_path=str(tmp_path), lr=7e-6)
+    target = grpo.config.train.optimizer
+    private = resolve_mtp_optimizer(config, target)
+    legacy = OnlineDraft(config)
+    online = OnlineDraft(config, optimizer=private)
+    assert legacy.receipt(0) == OnlineDraft(config, optimizer=resolve_mtp_optimizer(config, None)).receipt(0)
+    assert legacy.identity == draft_recipe_sha256(config)
+    assert online.receipt(0)["recipe_sha256"] == draft_recipe_sha256(config, private) != legacy.identity
+    assert online.optimizer_config.lr == online.optimizer_config.muon_lr == config.lr
+
+    with pytest.raises(ValueError, match="resolved private optimizer"):
+        OnlineDraft(config, optimizer=target)
+    # A historical binding must fail before loading raw assets or exporting any decoder tensors.
+    with pytest.raises(ValueError, match="recipe differs"):
+        DraftBinding(tmp_path, "a" * 64, legacy.identity).export(online, 0)
+
+
+def test_online_draft_probes_preserve_the_shared_update(decoder_and_weights, monkeypatch, tmp_path):
+    from titaninfra.config import MTPConfig
+    from titaninfra.models.inkling2_loop.draft_taps import DraftTaps
+    from titaninfra.rl.services import inkling2_mtp as service
+
+    decoder, weights = decoder_and_weights
+    policy = SimpleNamespace(
+        tok_embeddings=SimpleNamespace(weight=torch.nn.Parameter(weights["embed_weight"])),
+        embed_norm=SimpleNamespace(weight=torch.nn.Parameter(weights["embed_norm_weight"])),
+        lm_head=SimpleNamespace(weight=torch.nn.Parameter(weights["lm_head_weight"])),
+    )
+    config = MTPConfig(raw_model_path=str(tmp_path), anchor_chunk_size=4)
+    online = service.OnlineDraft(config, audit_gradients=True, probe_loss=True)
+    shared = DetachedDraft(config)
+    monkeypatch.setattr(service.Inkling2DSparkDecoder, "from_raw", staticmethod(lambda path, **kw: deepcopy(decoder)))
+    for draft in (online, shared):
+        draft.initialize(torch.device("cpu"))
+
+    rows = _packed_rows()
+    batch = SimpleNamespace(
+        input=torch.arange(rows.labels.numel()),
+        labels=rows.labels,
+        positions=rows.positions,
+        padding_mask=rows.document_ids < 0,
+        loss_mask=rows.action_mask,
+        advantages=torch.ones_like(rows.labels, dtype=torch.float32),
+        generator_logprobs=torch.full(rows.labels.shape, -0.25),
+    )
+    # The nonfinite score breaks a run of active actions. The new document
+    # at position 8 also starts a new single-turn response.
+    batch.generator_logprobs[5] = -torch.inf
+    active = rows.action_mask.clone()
+    active[5] = False
+    documents = torch.tensor([1] * 8 + [2] * 4 + [-1] * 2)
+    expected = replace(rows, action_mask=active, document_ids=documents, turn_ids=documents)
+    taps = [DraftTaps(rows.taps, rows.positions, batch.padding_mask)]
+    witnessed = []
+
+    def audit(decoder, optimizer, prepared, **kwargs):
+        (actual,) = prepared
+        assert actual.taps is rows.taps and actual.labels is rows.labels
+        assert torch.equal(actual.action_mask, active)
+        assert torch.equal(actual.document_ids, documents) and torch.equal(actual.turn_ids, documents)
+        witnessed.append(kwargs["loss_reference"])
+        return train_draft_step(decoder, optimizer, prepared, **kwargs)
+
+    # The replay and restore audits inject the step through the service.
+    monkeypatch.setattr(service, "train_draft_step", audit)
+    result = online.update(policy, [[batch]], taps, expected_version=0)
+    baseline = shared.update_rows(policy, lambda: [expected], expected_version=0)
+    assert not taps and len(witnessed) == 1 and witnessed[0] is not None
+    assert all(result[key] == value for key, value in baseline.items())
+    assert set(service.DRAFT_FORWARD_KEYS) <= result.keys()
+    assert result["mtp/gradient/fuse_weight/local_sha256"]
+    reference = json.loads(result["diagnostics/mtp_loss_reference"])
+    assert reference["counts"] == [4, 1, 0, 0, 0, 0, 0]
+    assert reference["loss"] == pytest.approx(baseline["mtp/loss"], rel=1e-5)
+    assert online.commit(1) == shared.commit(1) == 1
+    assert online.receipt(1) == shared.receipt(1)
+    actual, expected_state = online.state_dict(), shared.state_dict()
+    assert actual.keys() == expected_state.keys() == {"identity", "versions", "decoder", "adamw"}
+    for key in ("decoder", "identity", "versions"):
+        torch.testing.assert_close(actual[key], expected_state[key], rtol=0, atol=0)
+    assert actual["adamw"]["param_groups"] == expected_state["adamw"]["param_groups"]
+    torch.testing.assert_close(actual["adamw"]["state"], expected_state["adamw"]["state"], rtol=0, atol=0)
+    assert all(layer.weight.grad is None for layer in vars(policy).values())
+
+
+def test_online_draft_rejects_multiturn_only_for_admitted_responses(monkeypatch, tmp_path):
+    from titaninfra.config import MTPConfig
+    from titaninfra.models.inkling2_loop import draft_taps
+    from titaninfra.rl.services.inkling2_mtp import OnlineDraft
+    from titaninfra.rl.types import Completion, Rollout, RolloutGroup, RolloutStatus, Turn
+
+    draft = OnlineDraft(MTPConfig(raw_model_path=str(tmp_path)))
+    reply = Completion((2,), (-0.25,), "stop", 0, {"role": "assistant", "content": "2"}, "first")
+    first = Turn(reply, (1,))
+    partial = Turn(replace(reply, finish_reason="length"), (1,))
+    last = Turn(replace(reply, request_id="last"), (1, 2, 3))
+    kept = Rollout("sample", 0, RolloutStatus.COMPLETED, (first,))
+    # An earlier truncated turn excludes the entire response, even if the final turn completed.
+    truncated = replace(kept, turns=(partial, last))
+    rejected = replace(kept, status=RolloutStatus.ERROR_INFRA, turns=(first, last))
+    group = RolloutGroup("group", "sample", (kept, truncated, rejected))
+    assert group.candidate_indices == (0,)
+    taps = []
+    monkeypatch.setattr(draft_taps, "capture_draft_taps", lambda model: nullcontext(taps))
+    with draft.capture(object(), [group], expected_version=0) as actual:
+        assert actual is taps
+    group = replace(group, rollouts=(kept, replace(kept, turns=(first, last)), rejected))
+    assert group.candidate_indices == (0, 1)
+    with pytest.raises(ValueError, match="exactly one turn"):
+        with draft.capture(object(), [group], expected_version=0):
+            pytest.fail("an admitted multi-turn response must fail before capture")

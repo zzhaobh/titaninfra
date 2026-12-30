@@ -5,16 +5,78 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from tests.rl.public_config_fixtures import _make_config
+from tests.rl.public_config_fixtures import _dense, _make_config
 from titaninfra.compile_cache import artifacts, flashinfer, launch
+from titaninfra.config import CompileCacheConfig, KernelConfig, MoonViTSDPA, _decoder
 
 _LAUNCHER = Path(__file__).resolve().parents[1] / "scripts/tools/launch_multinode.sh"
+
+
+@pytest.mark.parametrize("case", ["renamed", "no_export"])
+def test_preparation_follows_worker_jit_across_names_and_exports(tmp_path, monkeypatch, case):
+    rl = _make_config()
+    worker = _decoder.rl_worker(rl.model)
+    assert worker.vllm_moe_jit == "flashinfer_trtllm"
+    if case == "renamed":
+        original = _decoder.decoder_shape(rl.model)
+        rl.model.name = "kimi_vl/A3B"
+        assert _decoder.decoder_shape(rl.model) == original
+    else:
+        assert worker.weight_export is not None
+        worker = replace(worker, weight_export=None)
+    monkeypatch.setattr(_decoder, "rl_worker", lambda model: worker)
+    session = launch.CacheSession(tmp_path.resolve(), "local")
+    monkeypatch.setattr(launch, "cache_session", lambda policy, profile: nullcontext(session))
+    monkeypatch.setattr(flashinfer, "prewarm_environment", lambda path: {"CUDA_VISIBLE_DEVICES": ""})
+    monkeypatch.setattr(flashinfer, "utilities_ready", lambda path, *, include_sampling: True)
+    policy = CompileCacheConfig(directory=str(tmp_path.resolve() / "local"))
+    assert launch.prepare_rl_cache(rl, policy=policy) is session
+
+
+@pytest.mark.parametrize("case", ["dense", "same_shape", "no_worker_jit", "trainer_only"])
+def test_preparation_requires_qualified_worker_and_kernels(tmp_path, monkeypatch, case):
+    rl = _make_config(model=_dense()) if case == "dense" else _make_config()
+    if case == "same_shape":
+        original = _decoder.decoder_shape(rl.model)
+        rl.model.name = "kimi_vl/A3B"
+        assert _decoder.decoder_shape(rl.model) == original
+    elif case == "no_worker_jit":
+        worker = replace(_decoder.rl_worker(rl.model), vllm_moe_jit=None)
+        assert worker.weight_export is not None
+        monkeypatch.setattr(_decoder, "rl_worker", lambda model: worker)
+    elif case == "trainer_only":
+        rl.model.kernels = KernelConfig(overrides=(MoonViTSDPA(),))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unsupported RL preparation must skip the workspace and FlashInfer builder")
+
+    monkeypatch.setattr(launch, "cache_session", unexpected)
+    monkeypatch.setattr(flashinfer, "prewarm_environment", unexpected)
+    policy = CompileCacheConfig(directory=str(tmp_path.resolve() / "local"))
+    assert launch.prepare_rl_cache(rl, policy=policy, include_sampling=True) is None
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("key", ["TRITON_CACHE_DIR", "FLASHINFER_CACHE_DIR"])
+def test_preparation_respects_external_cache_owner(tmp_path, monkeypatch, key):
+    def unexpected(*args, **kwargs):
+        pytest.fail("An externally owned cache must not be opened by automatic preparation")
+
+    monkeypatch.setattr(launch, "cache_session", unexpected)
+    rl = _make_config()
+    external = {key: str(tmp_path / "external")}
+    with patch.dict(os.environ, external, clear=True):
+        assert launch.prepare_rl_cache(rl) is None
+        assert dict(os.environ) == external
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,7 @@ from math import prod
 import pytest
 
 from tests.conftest import make_test_model_config
+from titaninfra.config import LoRAConfig
 from titaninfra.planning import shapes
 
 _MINI = "inkling2_loop/Mini"
@@ -23,6 +24,61 @@ def _trace(name, shard, **kwargs):
 
 def _by_name(report):
     return {name: layout for layout in report.layouts for name in layout.names}
+
+
+@pytest.mark.parametrize("rl", [False, True])
+def test_v4_mtp_alias_matches_direct_geometry_and_preflight(rl):
+    from tests.test_preflight_mtp import _ordinary, _policy
+    from titaninfra.config import ClusterConfig, preflight
+
+    name = "deepseek_v4/16B-csa"
+    recipe = {"rl": _policy(name)} if rl else _ordinary(name)
+    model = recipe["rl"].model if rl else recipe["model"]
+    direct = shapes.inspect_shapes(
+        model, dp_shard=2 if rl else 1, layouts=False, train=recipe.get("train"), rl=recipe.get("rl")
+    )
+    planned = preflight(cluster=ClusterConfig(gpus_per_node=3 if rl else 1), **recipe).require_valid().shapes
+    assert planned == direct
+    assert (direct.num_layers, direct.effective_layers, direct.hidden_size, direct.num_heads) == (27, 28, 2048, 16)
+    assert (direct.head_dim, direct.num_experts, direct.top_k) == (512, 64, 6)
+
+
+@pytest.mark.parametrize("flavor", ["16B-unknown", "16B-csa-extra", "debugmodel-p3-other", "Pro-csa"])
+def test_unknown_v4_mtp_suffix_never_inherits_predictors(flavor):
+    from tests.test_preflight_mtp import _ordinary
+    from titaninfra.config import ClusterConfig, preflight
+
+    recipe = _ordinary(f"deepseek_v4/{flavor}")
+    with pytest.raises(ValueError, match=flavor):
+        shapes.inspect_shapes(dp_shard=1, layouts=False, **recipe)
+    with pytest.raises(ValueError, match=flavor):
+        preflight(cluster=ClusterConfig(gpus_per_node=1), **recipe).require_valid()
+
+
+@pytest.mark.parametrize("rl", [False, True])
+def test_v4_mtp_rejects_a_lost_prediction_layer_after_transforms(monkeypatch, rl):
+    from dataclasses import replace
+
+    from tests.test_preflight_mtp import _ordinary, _policy
+    from titaninfra.engine import pretrain
+
+    name = "deepseek_v4/debugmodel-p3"
+    recipe = {"rl": _policy(name)} if rl else _ordinary(name)
+    model = recipe["rl"].model if rl else recipe["model"]
+    transform = pretrain._with_prediction_layers
+
+    def lose_one_layer(spec, config, mtp):
+        if mtp is None:
+            return transform(spec, config, mtp)
+        transformed = transform(replace(spec, num_nextn_predict_layers=2), config, mtp)
+        assert len(transformed.mtp_layers) == 2
+        return replace(transformed, mtp_layers=transformed.mtp_layers[:1])
+
+    monkeypatch.setattr(pretrain, "_with_prediction_layers", lose_one_layer)
+    with pytest.raises(ValueError, match="Expected 2 prediction layers"):
+        shapes.inspect_shapes(
+            model, dp_shard=2 if rl else 1, layouts=True, train=recipe.get("train"), rl=recipe.get("rl")
+        )
 
 
 def test_mini_counts_every_physical_weight_once_and_reuses_the_dist_muon_inventory():
@@ -161,7 +217,7 @@ def test_unknown_layouts_never_become_zero_cost_estimates():
     assert (kimi.num_heads, kimi.num_kv_heads, kimi.experts_per_rank) == (16, None, 8)
     qwen = _trace("qwen3/30B-A3B", 4, tp=2, ep=4)
     assert (qwen.num_heads, qwen.num_kv_heads, qwen.experts_per_rank) == (32, 4, 32)
-    lora = _trace(_MINI, 4, lora_rank=8)
+    lora = _trace(_MINI, 4, lora=LoRAConfig(rank=8))
     unknown = _trace("unknown/not_a_registered_flavor", 1)
     for report in (kimi, qwen, lora, unknown):
         assert report.pending and not report.layouts

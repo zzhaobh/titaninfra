@@ -20,7 +20,9 @@ def _restore(tmp_path, monkeypatch, old, new, *, tag=None, step=1, seen=None, ex
     pool = [({"input": torch.full((width,), i)}, torch.full((width,), i + 1)) for i in range(12)]
     monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: pool)
     monkeypatch.setattr(token_dataloader, "pack_stream_pool", lambda rows, *args, **kwargs: rows)
-    cfg = TokenTextDataLoader.Config(streams=[stream], gas=batch // new, shuffle=False, training_steps=3)
+    cfg = TokenTextDataLoader.Config(
+        streams=[stream], gas=batch // new, shuffle=False, training_steps=3, legacy_quotas=True,
+    )
     loader = TokenTextDataLoader(
         cfg,
         dp_world_size=new,

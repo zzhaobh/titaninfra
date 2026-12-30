@@ -2,20 +2,30 @@
 
 import json
 import math
+import re
 import shutil
 import struct
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from hashlib import sha256
+from importlib.metadata import PackageNotFoundError, version
 from itertools import zip_longest
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from titaninfra.data import grain_bundle as bundle
 from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.data.grain_bundle import Manifest
-from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource
+from titaninfra.data.grain_index import IndexSession
+from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource, _local_path
+
+if TYPE_CHECKING:
+    from titaninfra.config import StreamConfig
 
 _DEFAULT_BYTES = DEFAULT_RECORD_WINDOW_BYTES
+_MAX_INDEX_DIGEST_BYTES = 1 << 20
+_DIGEST_SIZE = sha256().digest_size
 
 
 def _feed(h, value, path):
@@ -50,6 +60,18 @@ def _feed(h, value, path):
         raise ValueError(f"{path}: unsupported or nonfinite {kind.__name__}")
 
 
+def _payload_hash(payload: dict, path: str) -> bytes:
+    h = sha256(b"RecordV1/payload")
+    _feed(h, payload, path)
+    return h.digest()
+
+
+def _record_hash(source_id: str, ordinal: int, split: str | None, stream_id: str, content_digest: str) -> bytes:
+    h = sha256(b"RecordV1/record")
+    _feed(h, [source_id, ordinal, split, stream_id, content_digest], "identity")
+    return h.digest()
+
+
 @dataclass(frozen=True, slots=True)
 class RecordV1:
     source_id: str
@@ -60,15 +82,11 @@ class RecordV1:
 
     @property
     def content_digest(self) -> str:
-        h = sha256(b"RecordV1/payload")
-        _feed(h, self.payload, f"{self.source_id} ordinal {self.ordinal} payload")
-        return h.hexdigest()
+        return _payload_hash(self.payload, f"{self.source_id} ordinal {self.ordinal} payload").hex()
 
     @property
     def digest(self) -> str:
-        h = sha256(b"RecordV1/record")
-        _feed(h, [self.source_id, self.ordinal, self.split, self.stream_id, self.content_digest], "identity")
-        return h.hexdigest()
+        return _record_hash(self.source_id, self.ordinal, self.split, self.stream_id, self.content_digest).hex()
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +159,44 @@ class Records:
             yield from batch
 
 
+def bundle_root(src: str | Path) -> Path | None:
+    """Resolve a training source supplied as a bundle or its exact data path.
+
+    The inspection API can still open the physical payload independently.
+    Training always needs the logical identity and decoding from the manifest.
+    The indexed reader checks the full snapshot when opening the bundle.
+    """
+    path = _local_path(src)
+    root = path.parent.parent
+    if path.parent.name != "payload" or not (root / "manifest.json").is_file():
+        return path.resolve() if (path / "manifest.json").is_file() else None
+    manifest = bundle.read_manifest(root)
+    if path.name != f"data.{manifest['format']}" or path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("training payload path conflicts with bundle manifest")
+    return root.resolve()
+
+
+def read_bundle(root: Path, *, stream_id, split, format=None, hints=None, index: IndexSession | None = None) -> Records:
+    """Open a bundle with the same manifest checks for inspection and indexed workers."""
+    source, obj, stamp, assets = bundle.load(root, index=index)
+    if any(
+        x is not None and x != obj[k] for x, k in [(split, "split"), (stream_id, "stream_id"), (format, "format")]
+    ):
+        raise ValueError("format, split or stream_id conflicts with bundle")
+    inherited = bundle.labels(obj.get("name"), obj.get("tokenization"))
+    return Records(
+        source,
+        obj["format"],
+        obj["split"],
+        obj["stream_id"],
+        obj,
+        stamp,
+        assets,
+        obj["source_id"],
+        **(inherited | (hints or {})),
+    )
+
+
 def read(src, format=None, *, split=None, stream_id=None, media_root=None, name=None, tokenization=None) -> Records:
     """Freeze the initial identity from the complete, unprojected local source."""
     hints = bundle.labels(name, tokenization)
@@ -148,23 +204,7 @@ def read(src, format=None, *, split=None, stream_id=None, media_root=None, name=
     if (root / "manifest.json").is_file():
         if media_root is not None:
             raise ValueError("bundle media_root is fixed")
-        source, obj, stamp, assets = bundle.load(root)
-        if any(
-            x is not None and x != obj[k] for x, k in [(split, "split"), (stream_id, "stream_id"), (format, "format")]
-        ):
-            raise ValueError("format, split or stream_id conflicts with bundle")
-        inherited = bundle.labels(obj.get("name"), obj.get("tokenization"))
-        return Records(
-            source,
-            obj["format"],
-            obj["split"],
-            obj["stream_id"],
-            obj,
-            stamp,
-            assets,
-            obj["source_id"],
-            **(inherited | hints),
-        )
+        return read_bundle(root, stream_id=stream_id, split=split, format=format, hints=hints)
     if stream_id is None:
         stream_id = "default"
     if not isinstance(stream_id, str) or not stream_id.strip():
@@ -311,6 +351,98 @@ def _difference(a, b, path="payload"):
     return None
 
 
+def _sequence_hash(view: Records):
+    logical = sha256(b"RecordV1/sequence")
+    _feed(logical, [view.source_id, view.split, view.stream_id], "origin")
+    return logical
+
+
+def _indexed_report(view: Records, hashes: bytearray) -> Report:
+    """Bind the ordered payload hashes after the physical source ID becomes known."""
+    content = sha256(b"RecordV1/contents")
+    content.update(hashes)
+    logical = _sequence_hash(view)
+    for ordinal, (raw,) in enumerate(struct.iter_unpack(f"{_DIGEST_SIZE}s", hashes)):
+        logical.update(_record_hash(view.source_id, ordinal, view.split, view.stream_id, raw.hex()))
+    return Report(len(view), content.hexdigest(), logical.hexdigest())
+
+
+def open_raw_source(config: "StreamConfig", *, index: IndexSession | None = None) -> IndexedSource:
+    """Collect bounded, transient hashes only while building a cold JSONL index."""
+    hashes = bytearray()
+
+    def observe(row: dict) -> None:
+        if len(hashes) + _DIGEST_SIZE <= _MAX_INDEX_DIGEST_BYTES:
+            hashes.extend(_payload_hash(row, "JSONL payload"))
+
+    capture = observe if index is not None and index.directory is not None else None
+    source = IndexedSource.from_stream(config, index=index, _on_jsonl_row=capture)
+    fmt = "jsonl" if source._json is not None else "lance" if source._version is not None else "parquet"
+    view = Records(source, fmt, config.split, config.resolve_stream_id())
+    # A cache hit, a partial audit, media references or a projection requires
+    # ordinary RecordV1 decoding if the logical cache also misses.
+    complete = (
+        fmt == "jsonl" and len(view) > 0 and len(hashes) == len(view) * _DIGEST_SIZE
+        and source._projection == source._fields and "image_refs" not in source._fields
+    )
+    if not complete:
+        hashes.clear()
+    source.logical = logical_digest(view, index=index, _indexed=hashes or None)
+    return source
+
+
+def logical_digest(view: Records, *, index: IndexSession | None = None, _indexed: bytearray | None = None) -> str:
+    """Reuse a RecordV1 audit only after the underlying reader verified its physical snapshot."""
+    if index is None or index.directory is None:
+        return inspect(view).digest
+    try:
+        arrow_version = version("pyarrow")
+        lance_version = version("pylance") if view.format == "lance" else None
+    except PackageNotFoundError:
+        return inspect(view).digest
+    manifest = view._manifest
+    source = view._source
+    # The logical sequence depends on decoding and origin, but never on
+    # packing, the tokenizer, or an experiment's draw order.
+    identity = (
+        source.digest,
+        source._columns,
+        view.format,
+        view.source_id,
+        view.split,
+        view.stream_id,
+        manifest["encoding"] if manifest is not None else None,
+        view._assets.hashes if view._assets is not None else None,
+        sys.version_info[:2],
+        sys.get_int_max_str_digits(),
+        arrow_version,
+        lance_version,
+        _DEFAULT_BYTES,
+    )
+    key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+    def audit():
+        result = inspect(view) if _indexed is None else _indexed_report(view, _indexed)
+        return dict(count=result.count, digest=result.digest, content_digest=result.content_digest)
+
+    def valid(result):
+        return (
+            type(result.get("count")) is int
+            and result["count"] == len(view)
+            and all(
+                isinstance(result.get(k), str) and re.fullmatch("[0-9a-f]{64}", result[k])
+                for k in ("digest", "content_digest")
+            )
+        )
+
+    result = index.cached_json("logical-v1", key, audit, valid=valid)
+    if manifest is not None and any(result[k] != manifest[k] for k in ("digest", "content_digest")):
+        raise ValueError("bundle logical digest mismatch")
+    view._verify()
+    source._verify_snapshot()
+    return result["digest"]
+
+
 def inspect(
     src,
     format=None,
@@ -344,8 +476,7 @@ def inspect(
     if baseline is not None and not isinstance(baseline, Records):
         baseline = read(baseline, split=split, stream_id=view.stream_id, media_root=baseline_media_root)
     content = sha256(b"RecordV1/contents")
-    logical = sha256(b"RecordV1/sequence")
-    _feed(logical, [view.source_id, view.split, view.stream_id], "origin")
+    logical = _sequence_hash(view)
     origin = None
     mismatch = None
     if baseline is not None:

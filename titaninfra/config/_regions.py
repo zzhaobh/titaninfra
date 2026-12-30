@@ -1,11 +1,11 @@
-"""Exact TorchTitan 0.5 block-relative names and family-specific compilation boundaries."""
+"""Exact TorchTitan 0.5 block-relative names and component compilation boundaries."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from ._decoder import region_layout
+from . import _decoder
 
 if TYPE_CHECKING:
     from torchtitan.distributed.activation_remat import ActivationRematConfig
@@ -32,13 +32,13 @@ def planned_compile_regions(model: ModelConfig) -> tuple[str, ...] | None:
     """
     if model.local_compile_regions is not None:
         return model.local_compile_regions
-    if not model.compile and region_layout(model) == "loop":
+    if not model.compile and _decoder.region_layout(model) == "loop":
         return ()
     return None
 
 
 def _require_region_layout(model: ModelConfig) -> Literal["loop", "dense"]:
-    layout = region_layout(model)
+    layout = _decoder.region_layout(model)
     if layout is None:
         raise ValueError(
             f"model.name={model.name!r} does not support explicit regions. "
@@ -52,6 +52,8 @@ def validate_region_model(model: ModelConfig) -> None:
     if not _requested(model):
         return
     mini = _require_region_layout(model) == "loop"
+    if mini and model.attn_backend != "flex":
+        raise ValueError("Loop regions require model.attn_backend='flex' for relative bias, sinks and sliding windows")
     for field in (*_REMAT, "local_compile_regions"):
         names = getattr(model, field)
         if names is None:
@@ -75,7 +77,7 @@ def validate_region_model(model: ModelConfig) -> None:
     if model.ac_save_regions and model.ac_recompute_regions:
         raise ValueError("Choose only one of model.ac_save_regions and model.ac_recompute_regions")
     if model.ac_offload_regions:
-        if model.family not in {"qwen2_5", "qwen3"}:
+        if not _decoder.grain_dense_regions(model):
             raise ValueError("model.ac_offload_regions requires a dense qwen2_5 or qwen3 CUDA Grain profile")
         saved = set(model.ac_save_regions or _DENSE) - set(model.ac_recompute_regions or ())
         if missing := set(model.ac_offload_regions) - saved:
@@ -102,10 +104,14 @@ def validate_region_training(model: ModelConfig, train: TrainConfig, *, stage: s
             f"{field} requires ordinary Grain training on CUDA with train.data_loading='streaming' "
             f"and train.use_torchtitan_npu=False. Omit {field} for RL or other backends."
         )
-    if _requested(model) and train.uses_grain and model.family in {"inkling2_loop", "llama3"}:
+    if _requested(model) and train.uses_grain and not _decoder.grain_dense_regions(model):
+        # A Loop override can change which expert dispatches replay during
+        # backward. Extend test_region_controls' default block-mix check with
+        # an explicit-region Grain update and restart before admitting it.
         raise ValueError(
-            f"Explicit regions for model.name={model.name!r} require train.data_loading='full_preload'. "
-            "Mini Grain requires model.ac_mode='full' and model.compile=False. Grain does not support llama3."
+            f"No Grain region adapter for model.name={model.name!r}. "
+            "Explicit regions require dense Qwen2.5, Qwen3 or Llama3 on Grain. "
+            "Mini Grain requires the model's default regions."
         )
 
 
@@ -141,6 +147,17 @@ def region_remat_config(model: ModelConfig, *, allow_offload: bool) -> Activatio
     )
 
 
+def dense_inner_attention(model: ModelConfig) -> type:
+    """Match the backend after the worker's context-parallel transform."""
+    from torchtitan.models.common.attention import FlexInnerAttention, VarlenInnerAttention
+
+    if model.cp > 1:
+        from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention
+
+        return AllGatherKVFlexInnerAttention.Config
+    return FlexInnerAttention.Config if model.attn_backend == "flex" else VarlenInnerAttention.Config
+
+
 def apply_model_regions(model: ModelConfig, model_spec: Any, *, stage: str = "pretrain") -> None:
     """Check the final transformed spec before binding the engine's local compiler."""
     if not _requested(model):
@@ -154,32 +171,20 @@ def apply_model_regions(model: ModelConfig, model_spec: Any, *, stage: str = "pr
     from torchtitan.models.common.linear import Linear
     from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
 
+    expected_attention = None if mini else dense_inner_attention(model)
     if mini:
-        from titaninfra.models.inkling2_loop.attention import Inkling2Attention
-        from titaninfra.models.inkling2_loop.model import Inkling2Block, Inkling2Mini
+        from titaninfra.models.inkling2_loop.flavors import verify_region_layers
 
-        if not isinstance(model_spec, Inkling2Mini.Config):
-            raise ValueError("model.name='inkling2_loop/Mini' requires the Mini model spec for explicit regions")
-
-        if model.local_compile_regions and "inkling2_block_mix" in model.local_compile_regions:
-            for i, layer in enumerate(model_spec.layers):
-                if not isinstance(layer, Inkling2Block.Config):
-                    raise ValueError(
-                        f"model.local_compile_regions includes inkling2_block_mix but layers.{i} "
-                        "is not an Inkling2Block"
-                    )
-
-        attention_cls = Inkling2Attention
-    else:
-        attention_cls = GQAttention
+        verify_region_layers(model_spec, flavor=model.flavor, attn_backend=model.attn_backend)
     if not model_spec.layers:
         raise ValueError("Explicit regions require at least one decoder block")
     for i, layer in enumerate(model_spec.layers):
         attn, ff = layer.attention, layer.feed_forward
-        if not isinstance(attn, attention_cls.Config):
-            raise ValueError(f"model.name={model.name!r} has unsupported attention regions at layers.{i}")
-        if not mini and not isinstance(ff, DenseFeedForward.Config):
-            raise ValueError(f"Explicit dense regions require a dense feed-forward block at layers.{i}")
+        if expected_attention is not None:
+            if not isinstance(attn, GQAttention.Config) or type(attn.inner_attention) is not expected_attention:
+                raise ValueError(f"Dense regions require full {model.attn_backend} attention at layers.{i}")
+            if not isinstance(ff, DenseFeedForward.Config):
+                raise ValueError(f"Explicit dense regions require a dense feed-forward block at layers.{i}")
         for field in _REMAT:
             for name in getattr(model, field) or ():
                 module = layer

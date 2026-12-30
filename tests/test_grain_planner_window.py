@@ -12,46 +12,53 @@ from tests.grain_train_support import recipe
 from titaninfra.config import StreamConfig, TrainConfig
 
 
-@pytest.mark.parametrize("value", [None, True, False, 0, -1, 1025, 128.0, "128"])
-def test_strict_planner_window(value):
+@pytest.mark.parametrize("value", [None, True, False, 0, -1, 1, 16, 128, 1024, 1025, 128.0, "128"])
+def test_fresh_recipes_cannot_select_a_planner_window(value):
     with pytest.raises(ValidationError, match="grain_planner_window"):
         recipe(grain_planner_window=value)
 
 
-@pytest.mark.parametrize("width", [1, 16, 128, 1024])
-def test_default_is_implicit_and_explicit_width_round_trips(width):
-    base = recipe()
-    assert base.grain_planner_window == 16
-    assert "grain_planner_window" not in base.model_dump()
-    assert TrainConfig.from_manifest(base.model_dump()).grain_planner_window == 16
+@pytest.mark.parametrize("value", [None, True, False, 0, -1, 1025, 128.0, "128"])
+def test_saved_window_requires_a_strict_bounded_integer(value):
+    with pytest.raises(ValueError, match="grain_planner_window"):
+        TrainConfig.from_manifest(recipe().model_dump() | {"grain_planner_window": value})
 
-    configured = base.model_copy(update={"grain_planner_window": width})
-    values = configured.model_dump()
-    assert values.pop("grain_planner_window") == width
-    assert values == base.model_dump()
-    restored = TrainConfig.model_validate_json(configured.model_dump_json())
-    assert restored.grain_planner_window == width
-    assert "grain_planner_window" in restored.model_fields_set
+
+@pytest.mark.parametrize("width", [1, 16, 128, 1024])
+def test_only_archive_reader_can_restore_a_nondefault_window(width):
+    base = recipe()
+    assert base._grain_planner_window == 16
+    assert "grain_planner_window" not in TrainConfig.model_json_schema()["properties"]
+    assert "grain_planner_window" not in base.model_dump()
+    assert TrainConfig.from_manifest(base.model_dump())._grain_planner_window == 16
+    saved = base.model_dump(mode="json") | {"grain_planner_window": width}
+    restored = TrainConfig.from_manifest(saved)
+    assert saved == base.model_dump(mode="json") | {"grain_planner_window": width}
+    assert restored._grain_planner_window == width
+    assert restored.model_copy(update={"dump_folder": "new"})._grain_planner_window == width
+    assert "grain_planner_window" not in restored.model_fields_set
+    assert "grain_planner_window" not in restored.model_dump_json()
+    assert TrainConfig.model_validate_json(restored.model_dump_json())._grain_planner_window == 16
 
 
 def test_edits_are_validated_before_changing_the_recipe():
     train = recipe()
     fields = train.model_fields_set.copy()
+    with pytest.raises(ValueError, match="grain_planner_window"):
+        train.grain_planner_window = 128
     with pytest.raises(ValidationError, match="grain_planner_window"):
-        train.grain_planner_window = 0
-    assert train.grain_planner_window == 16 and train.model_fields_set == fields
-    train.grain_planner_window = 128
-    with pytest.raises(ValidationError, match="grain_planner_window"):
-        train.model_copy(update={"grain_planner_window": 1025})
-    with pytest.raises(ValidationError, match="grain_planner_window"):
-        train.data_loading = "full_preload"
-    assert train.data_loading == "streaming" and train.grain_planner_window == 128
+        train.model_copy(update={"grain_planner_window": 128})
+    assert train._grain_planner_window == 16 and train.model_fields_set == fields
 
 
 @pytest.mark.parametrize("width", [16, 128])
 def test_no_silent_window_on_in_memory(width):
     with pytest.raises(ValidationError, match="grain_planner_window"):
         recipe(data_loading="full_preload", grain_planner_window=width)
+    with pytest.raises(ValueError, match="grain_planner_window"):
+        TrainConfig.from_manifest(
+            recipe().model_dump() | {"data_loading": "full_preload", "grain_planner_window": width}
+        )
 
 
 def test_grain_train_and_validation_probe_width_and_bidirectional_resume(tmp_path):
@@ -96,11 +103,11 @@ def test_grain_train_and_validation_probe_width_and_bidirectional_resume(tmp_pat
         loader.commit(update.step)
         return update, batch, loader.state_dict()
 
-    configs = (base, base.model_copy(update={"grain_planner_window": 128}))
+    configs = (base, TrainConfig.from_manifest(base.model_dump() | {"grain_planner_window": 128}))
     runs = []
     for train in configs:
         cfg, validator = loaders([stream], train, model, spec, tokenizer)
-        assert cfg.window == validator.dataloader.window == train.grain_planner_window
+        assert cfg.window == validator.dataloader.window == train._grain_planner_window
         assert cfg.prefetch == 3 and cfg.lookahead == 1024
         with build(cfg) as dl:
             first = advance(dl)
@@ -116,7 +123,7 @@ def test_grain_train_and_validation_probe_width_and_bidirectional_resume(tmp_pat
     for train, (first, second, _) in zip(configs, reversed(runs), strict=True):
         options = resume_options(json.loads(first[2]["data_plan"]), train)
         cfg, _ = loaders([stream], train, model, spec, tokenizer, **options)
-        assert cfg.window == train.grain_planner_window
+        assert cfg.window == train._grain_planner_window
         with build(cfg) as dl:
             dl.load_state_dict(first[2])
             assert dl.state_dict() == first[2]

@@ -179,3 +179,123 @@ def test_complete_frozen_language_pair_is_skipped_when_another_layer_is_active()
     for p, initial in zip(frozen.parameters(), before, strict=True):
         assert torch.equal(p, initial)
     torch.testing.assert_close(active.wq.weight[:128], torch.full((128, 1), 2.0))
+
+
+@pytest.mark.parametrize("field,value", [("r_dim", 4), ("n_heads", 4), ("n_kv_heads", 2)])
+def test_fused_head_metadata_must_agree_with_the_grouped_rows(field, value):
+    projection = nn.Module()
+    projection.head_dim = 4
+    projection.heads_per_kv = 1
+    projection.wqkv = _linear(torch.ones(12))
+    setattr(projection, field, value)
+    with pytest.raises(ValueError, match="conflicting fused QKV packing"):
+        _step(_model(projection))
+
+
+@pytest.mark.parametrize("case", ["same_weight", "one_shared", "different_widths"])
+def test_shared_weights_must_describe_the_same_physical_pair_and_layout(case):
+    a, b = _separate(64), _separate(64)
+    if case == "same_weight":
+        a.wk.weight = a.wq.weight
+    else:
+        b.wq = a.wq
+        if case == "different_widths":
+            b.wk = a.wk
+            b.head_dim = 32
+    model = _model(a, b)
+    original = [p.detach().clone() for p in model.parameters()]
+    with pytest.raises(ValueError, match="aliased Q/K|overlapping Q/K|conflicting Q/K"):
+        _step(model)
+    for p, initial in zip(model.parameters(), original, strict=True):
+        assert torch.equal(p, initial)
+
+
+def test_recurrent_projection_preserves_existing_qk_norm_and_rope():
+    class RenamedAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_linear = _separate(64)
+            self.q_norm = nn.RMSNorm(64, eps=1e-5)
+            self.k_norm = nn.RMSNorm(64, eps=1e-6)
+            self.rope = nn.Identity()
+
+    attention = RenamedAttention()
+    components = tuple(attention.children())
+    q_norm, k_norm = (norm.weight.detach().clone() for norm in (attention.q_norm, attention.k_norm))
+    model = _model(attention, attention)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    register_qk_clip_hook(optimizer, [model], 1.0, 128)
+    optimizer.step()
+    assert optimizer._qk_clip_state == {"step": 1, "n_clipped": 1}
+    assert tuple(attention.children()) == components
+    assert (attention.q_norm.eps, attention.k_norm.eps) == (1e-5, 1e-6)
+    assert torch.equal(attention.q_norm.weight, q_norm)
+    assert torch.equal(attention.k_norm.weight, k_norm)
+    torch.testing.assert_close(attention.qkv_linear.wq.weight[:64], torch.full((64, 1), 2.0))
+
+
+@pytest.fixture
+def _loss_mesh():
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.testing._internal.distributed.fake_pg import FakeStore
+
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    try:
+        yield DeviceMesh("cpu", [0], mesh_dim_names=("loss",))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_maxima_drive_the_actual_mla_weight_write_once(_loss_mesh):
+    from torch.distributed.tensor import DTensor, Replicate
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from titaninfra.models.kimi_k2_7.flavors import build_model_config
+    from titaninfra.models.kimi_k2_7.model import KimiK25Model
+
+    config = build_model_config("debugmodel", parallelism=ParallelismConfig(), seq_len=128)
+    with torch.device("meta"):
+        attention = config.layers[0].attention.build()
+    model = _model(attention)
+    inner = attention.inner_attention.inner_attention
+
+    # Keep the native heads and projection rows. One input column suffices
+    # to verify every row written by the upstream DTensor clipping operation.
+    def projection(linear):
+        local = torch.ones(linear.weight.shape[0], 1)
+        linear.weight = nn.Parameter(DTensor.from_local(local, _loss_mesh, [Replicate()]))
+        return linear.weight
+
+    q = projection(attention.wq)
+    kv = projection(attention.inner_attention.wkv_b)
+    optimizer = torch.optim.SGD([q, kv], lr=1.0, foreach=False)
+    context = SimpleNamespace(get_mesh=lambda name: {"loss": _loss_mesh}[name])
+    KimiK25Model._register_optimizer_hooks(optimizer, [model], context)
+    with pytest.raises(ValueError, match="duplicate native max-logit"):
+        register_qk_clip_hook(optimizer, [model], tau=1.0, head_dim=128)
+    assert not hasattr(optimizer, "_qk_clip_state")
+
+    for peak in (400.0, 150.0):
+        scores = torch.full((1, attention.n_heads, 2), 50.0)
+        scores[0, 0, 1] = peak
+        inner._process_aux(SimpleNamespace(max_scores=scores))
+    q.grad = -torch.ones_like(q)
+
+    def reject_update(*_):
+        raise RuntimeError("rejected update")
+
+    with optimizer.register_step_pre_hook(reject_update), pytest.raises(RuntimeError, match="rejected update"):
+        optimizer.step()
+    assert len(inner.max_attention_logits_H) == 2
+    assert torch.all(q.to_local() == 1) and torch.all(kv.to_local() == 1)
+    optimizer.step()
+    assert inner.max_attention_logits_H == []
+    # SGD first moves every Q row to 2. Only head 0 exceeded the native
+    # threshold. Its maximum across both microbatches gives gamma=100/400.
+    query = q.to_local().view(attention.n_heads, -1)
+    key_value = kv.to_local().view(attention.n_heads, -1)
+    width = attention.qk_nope_head_dim
+    assert torch.all(query[0, :width] == 1.0) and torch.all(query[0, width:] == 0.5)
+    assert torch.all(key_value[0, :width] == 0.5) and torch.all(key_value[0, width:] == 1.0)
+    assert torch.all(query[1:] == 2.0) and torch.all(key_value[1:] == 1.0)

@@ -14,21 +14,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def bind_trainable_clipping(optim):
-    """TorchTitan takes its clipping snapshot before the vision freeze hook runs."""
-    active = [param for param in optim.parameters if param.requires_grad]
-    owned = [
-        p for optimizer in optim.optimizers.optimizers for group in optimizer.param_groups for p in group["params"]
-    ]
-    if (
-        not active
-        or len(active) != len(set(active))
-        or len(owned) != len(active)
-        or set(owned) != set(active)
-        or any(p.grad is not None for p in optim.parameters if not p.requires_grad)
-    ):
-        raise ValueError("vision SFT optimizer and clipping ownership disagree")
-    optim.parameters = active
+def bind_trainable_clipping(optim, model_parts):
+    """Bind the Grain clipping list after explicit and component-owned freezes."""
+    from titaninfra.planning.ownership import resolve_parameter_ownership
+
+    ownership = getattr(model_parts[0], "_target_ownership", None)
+    if ownership is None:
+        ownership = resolve_parameter_ownership(model_parts)
+    ownership.bind_optimizer(model_parts, optim)
 
 
 def vision_optimizer_config(train: "TrainConfig", model_config, model_spec, streams, optimizers):

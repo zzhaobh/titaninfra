@@ -18,7 +18,7 @@ Expected production surface:
   canonical packed route bytes, computed on CPU before the device move) that
   ``drain_expert_replay_metrics`` returns and resets for the trainer service.
 * ``titaninfra.rl.expert_replay.engine.ExpertReplayTrainingEngine`` — the
-  mixin composed with ``titaninfra.engine.train_step.TitanInfraTrainingEngine``
+  mixin composed with ``titaninfra.engine.train_step.TrainingEngine``
   (defined only where torchtitan is installed; on this CPU host the base is
   absent and only the mixin tests run — same documented boundary as Task 2/3).
 * ``titaninfra.rl.services.trainer`` — when ``algorithm.expert_replay.enabled``
@@ -82,7 +82,7 @@ from titaninfra.rl.expert_replay.state import (
     ReplayState,
     current_replay_state,
 )
-from titaninfra.rl.services.trainer import TrainerService
+from titaninfra.rl.services.trainer import RLTrainerService
 from titaninfra.rl.types import (
     Completion,
     Rollout,
@@ -730,13 +730,13 @@ def _torchtitan_or_skip():
 
 def test_real_engine_is_a_titaninfra_engine_with_a_sync_microbatch_override():
     _torchtitan_or_skip()
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
 
-    assert issubclass(ExpertReplayTrainingEngine, TitanInfraTrainingEngine)
+    assert issubclass(ExpertReplayTrainingEngine, TrainingEngine)
     assert not inspect.iscoroutinefunction(ExpertReplayTrainingEngine._non_pp_forward_backward_microbatch)
-    assert not inspect.iscoroutinefunction(TitanInfraTrainingEngine._non_pp_forward_backward_microbatch)
-    parent = inspect.signature(TitanInfraTrainingEngine._non_pp_forward_backward_microbatch)
+    assert not inspect.iscoroutinefunction(TrainingEngine._non_pp_forward_backward_microbatch)
+    parent = inspect.signature(TrainingEngine._non_pp_forward_backward_microbatch)
     override = inspect.signature(ExpertReplayTrainingEngine._non_pp_forward_backward_microbatch)
     assert list(override.parameters) == list(parent.parameters)
 
@@ -1014,7 +1014,7 @@ def _make_service(monkeypatch, tmp_path, *, config: RLConfig, drained: dict | No
     (hf_dir / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
     engine = _ServiceFakeEngine(drained=drained, with_drain=with_drain)
     batcher = _FakeBatcher(config.algorithm.num_prompts_per_step, metrics=batch_metrics)
-    service = TrainerService(
+    service = RLTrainerService(
         config,
         str(hf_dir),
         engine_factory=lambda cfg, path: engine,
@@ -1076,7 +1076,7 @@ def test_disabled_engine_emits_no_expert_replay_keys(monkeypatch, tmp_path):
         monkeypatch,
         tmp_path,
         config=_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt"))),
-        with_drain=False,  # legacy TitanInfraTrainingEngine surface
+        with_drain=False,  # legacy TrainingEngine surface
     )
     _run(fakes.service.initialize())
 
@@ -1265,11 +1265,36 @@ def _function_node(tree: ast.Module, name: str) -> ast.FunctionDef:
 
 
 def _names_in(node: ast.AST) -> set[str]:
-    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | {
-        n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
+    # Exclude only postponed annotations. The value of an annotated assignment
+    # can still bypass replay selection, even if it uses the same name.
+    runtime = set(ast.walk(node))
+    for parent in ast.walk(node):
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotation = parent.returns
+        elif isinstance(parent, (ast.arg, ast.AnnAssign)):
+            annotation = parent.annotation
+        else:
+            continue
+        if annotation is not None:
+            runtime.difference_update(ast.walk(annotation))
+    names = {n.id for n in runtime if isinstance(n, ast.Name)} | {
+        n.attr for n in runtime if isinstance(n, ast.Attribute)
     }
-    names |= {keyword.arg for keyword in ast.walk(node) if isinstance(keyword, ast.keyword) and keyword.arg}
+    names |= {keyword.arg for keyword in runtime if isinstance(keyword, ast.keyword) and keyword.arg}
     return names
+
+
+def test_factory_wiring_distinguishes_annotations_from_hardcoded_engines():
+    def names(base):
+        return _names_in(ast.parse(
+            "def factory(engine_base_cls: type[TrainingEngine]) -> TrainingEngine:\n"
+            f"    engine_cls: type[TrainingEngine] = {base}\n"
+            "    return engine_cls()\n"
+        ))
+
+    assert "TrainingEngine" not in names("engine_base_cls")
+    assert "TrainingEngine" in names("TrainingEngine")
+    assert "TrainingEngine" in names("train_step.TrainingEngine")
 
 
 def _dotted_name(call: ast.Call) -> str:
@@ -1292,7 +1317,7 @@ def test_real_engine_factory_applies_the_transform_before_selecting_the_engine()
     )
     assert "engine_base_cls" in factory_names
     assert "engine_extra_kwargs" in factory_names
-    assert "TitanInfraTrainingEngine" not in factory_names, (
+    assert "TrainingEngine" not in factory_names, (
         "the factory itself must not hardcode the engine base; the helper owns the selection"
     )
 
@@ -1316,17 +1341,25 @@ def test_real_engine_factory_applies_the_transform_before_selecting_the_engine()
         if isinstance(node, ast.Call) and _dotted_name(node).endswith("apply_expert_replay_transform")
     ]
     assert len(transform_calls) == 1, "the transform is applied exactly once, before model construction"
-    helper_returns = [node for node in ast.walk(helper) if isinstance(node, ast.Return)]
-    assert any(node.lineno > transform_calls[0].lineno for node in helper_returns), (
+    replay_returns = [
+        node for node in ast.walk(helper)
+        if isinstance(node, ast.Return) and "expected_layers" in _names_in(node)
+    ]
+    assert replay_returns and all(node.lineno > transform_calls[0].lineno for node in replay_returns), (
         "the transform must run before the selected replay engine is returned"
     )
 
+    selections = [
+        node for node in ast.walk(factory)
+        if isinstance(node, ast.Call) and _dotted_name(node) == "_select_engine_base"
+    ]
     engine_calls = [
         node
         for node in ast.walk(factory)
         if isinstance(node, ast.Call) and _dotted_name(node) == "engine_cls"
     ]
     assert len(engine_calls) == 1
+    assert len(selections) == 1 and selections[0].lineno < engine_calls[0].lineno
     assert any(
         isinstance(node, ast.ClassDef)
         and node.name == "_RLExplicitFreezeEngine"
@@ -1366,17 +1399,10 @@ def test_service_merges_the_engine_drain_before_the_optimizer_commits():
         node
         for node in ast.walk(train_fn)
         if isinstance(node, ast.Call)
-        and _dotted_name(node) in {"self._optim_step", "self._engine.optim_step"}
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_optim_step"
     ]
-    assert len(optim_calls) == 1
-    assert extractor_call.lineno < optim_calls[0].lineno
-    if _dotted_name(optim_calls[0]) == "self._optim_step":
-        engine_calls = [
-            node
-            for node in ast.walk(_function_node(tree, "_optim_step"))
-            if isinstance(node, ast.Call) and _dotted_name(node) == "self._engine.optim_step"
-        ]
-        assert len(engine_calls) == 1
+    assert extractor_call.lineno < min(node.lineno for node in optim_calls)
 
 
 def test_rl_trainer_threads_record_artifacts_only_into_training_records():
@@ -1406,12 +1432,12 @@ def test_rl_trainer_threads_record_artifacts_only_into_training_records():
 
 def test_real_selection_returns_replay_engine_and_pinned_moe_layers():
     pytest.importorskip("torchtitan")
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.models.deepseek_v3 import model_registry
     from titaninfra.rl.services.trainer import _select_engine_base
 
     disabled_cls, disabled_kwargs = _select_engine_base(_config(), model_registry("kimi_vl_a3b"))
-    assert disabled_cls is TitanInfraTrainingEngine
+    assert disabled_cls is TrainingEngine
     assert disabled_kwargs == {}
 
     enabled_cls, enabled_kwargs = _select_engine_base(

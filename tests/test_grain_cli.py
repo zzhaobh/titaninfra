@@ -1,15 +1,28 @@
 import json
 import subprocess
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 
-def cli(*args, code=0):
+def cli(*args, code=0, check_cpu=False):
+    command = ["-m", "titaninfra.data.grain_cli"]
+    if check_cpu:
+        command = ["-c", """
+import sys
+from titaninfra.data.grain_cli import main
+status = main()
+assert not {"titaninfra.trainer", "titaninfra.engine", "titaninfra.rl.trainer"} & sys.modules.keys()
+import torch
+assert not torch.cuda.is_initialized() and not torch.distributed.is_initialized()
+raise SystemExit(status)
+"""]
     proc = subprocess.run(
-        [sys.executable, "-m", "titaninfra.data.grain_cli", *map(str, args)],
+        [sys.executable, *command, *map(str, args)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -81,6 +94,99 @@ def test_errors(tmp_path):
     assert "line 1" in cli("inspect", p, code=2)
     p.write_text("{}")
     cli("read", p, "--format", "parquet", code=2)
+
+
+def _recipe(src):
+    from tests.grain_train_support import recipe
+
+    assets = Path(__file__).parent / "fixtures/tokenizers/qwen3"
+    train = recipe(seq_len=128, shuffle=False, tokenizer_path=str(assets))
+    stream = dict(local=str(src), data_type="messages", add_bos_eos=False, tokenizer_name="qwen3", repeat=2)
+    return dict(train=train.model_dump(mode="json"), streams=[stream])
+
+
+def test_prepare_raw_and_record_v1_without_a_training_process(tmp_path, monkeypatch):
+    from tests.conftest import make_test_model_config
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    src, bundle, path = tmp_path / "train.jsonl", tmp_path / "sft.parquet", tmp_path / "resolved_config.json"
+    turns = [dict(role="user", content="hello"), dict(role="assistant", content="hi")]
+    raw = "".join(json.dumps(dict(id=i, messages=turns)) + "\n" for i in range(2))
+    src.write_text(raw)
+
+    cfg = _recipe(src)
+    path.write_text(json.dumps(cfg))
+    result = cli("prepare", src, "--recipe", path, check_cpu=True)
+    assert result["count"] == 2 and result["bytes"] > 0 and result["layout"] is None
+    assert Path(result["manifest"]).is_file() and Path(result["manifest"]).is_relative_to(cache)
+    assert src.read_text() == raw
+
+    # A label in RecordV1 is informational. Resolve assets and the stream ID
+    # from the ordinary recipe and the bundle's logical identity.
+    cli("convert", src, bundle, "--stream-id", "chat", "--tokenization", "label-only")
+    before = {p: p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+    cfg = _recipe(bundle)
+    del cfg["streams"][0]["tokenizer_name"]
+    cfg["hf_ckpt_path"] = cfg["train"].pop("tokenizer_path")
+    cfg["model"] = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal").model_dump(mode="json")
+    cfg["task_name"] = "sft"
+    cfg["sha256"] = sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    path.write_text(json.dumps(cfg))
+    args = ("prepare", bundle, "--recipe", path, "--stream-id", "chat", "--prepack")
+    result = cli(*args)
+    assert result["count"] == 2 and result["layout"] and Path(result["manifest"]).is_file()
+    assert json.loads(Path(result["manifest"]).read_text())["sha256"] == result["sha256"]
+    assert {p: p.read_bytes() for p in bundle.rglob("*") if p.is_file()} == before
+    cfg["train"]["seq_len"] *= 2
+    path.write_text(json.dumps(cfg))
+    assert "sha256 mismatch" in cli(*args, code=2)
+
+
+def test_prepare_requires_one_matching_stream_and_real_assets(tmp_path, monkeypatch):
+    from titaninfra.data.grain_cli import _parser, _run
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src, path = tmp_path / "train.jsonl", tmp_path / "recipe.json"
+    src.write_text("{}\n")
+    cfg = _recipe(src)
+    stream = cfg["streams"][0]
+
+    def prepare(*extra):
+        path.write_text(json.dumps(cfg))
+        _run(_parser().parse_args(["prepare", str(src), "--recipe", str(path), *extra]))
+
+    stream["stream_id"] = "chat"
+    stream["local"] = str(tmp_path / "different.jsonl")
+    with pytest.raises(ValueError, match="SRC"):
+        prepare("--stream-id", "chat")
+    stream["local"] = str(src)
+    cfg["streams"].append({**stream, "stream_id": "other"})
+    with pytest.raises(ValueError, match="exactly one"):
+        prepare()
+    with pytest.raises(ValueError, match="stream-id"):
+        prepare("--stream-id", "missing")
+    del stream["tokenizer_name"]
+    with pytest.raises(ValueError, match="tokenizer"):
+        prepare("--stream-id", "chat")
+    cfg["train"]["shuffle"] = True
+    with pytest.raises(ValueError, match="shuffle=False"):
+        prepare("--stream-id", "other", "--prepack")
+    cfg["train"]["tokenizer_path"] = None
+    with pytest.raises(ValueError, match="tokenizer_path"):
+        prepare("--stream-id", "other")
+
+
+def test_prepare_never_executes_the_recipe(tmp_path):
+    src, path, sentinel = tmp_path / "train.jsonl", tmp_path / "recipe.py", tmp_path / "executed"
+    src.write_text("{}\n")
+    path.write_text(f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n")
+    cli("prepare", src, "--recipe", path, code=2)
+    assert not sentinel.exists()
+    path.write_text('{"train":{},"streams":[],"streams":[]}')
+    assert "duplicate key" in cli("prepare", src, "--recipe", path, code=2)
 
 
 def test_prepare_sft(tmp_path):

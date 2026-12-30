@@ -1,18 +1,4 @@
-"""DeepSeek V4 TransformerBlock (Hyper-Connections) shape tests.
-
-torchtitan needs triton (absent on this Mac), so this test SKIPS locally via
-importorskip and runs on the GPU node.
-
-Post-migration (see docs/torchtitan_upgrade_plan_2026-11.md §39): flat
-``(T, ...)`` token-stream tensors except the HC axis, which stays
-``[T, hc_mult, dim]`` (unchanged -- HC is per-token, batch was never on this
-axis). The old xfail(strict=True) is RESOLVED the same way as
-test_attention.py. ``DeepSeekV4MoE`` (the custom wrapper that stashed
-``input_ids`` for hash routing) was deleted: upstream's real ``MoE.forward``
-already forwards ``**router_kwargs`` (including ``input_ids_T``) to the
-router directly, so a bare ``MoE.Config`` built via ``make_moe_config``
-works unchanged (see model.py's module docstring, §37.1).
-"""
+"""V4 blocks preserve per-token hyper-connections and pass token IDs to hash routers."""
 
 from functools import partial
 
@@ -68,17 +54,28 @@ def _mk_attn_config(layer_type="sliding_attention", compress_rate=0, index_head_
         else FlexInnerAttention.Config()  # replaced by Config.__post_init__
     )
     return DeepSeekV4Attention.Config(
-        dim=_DIM, n_heads=_N_HEADS, head_dim=_HEAD_DIM, qk_rope_head_dim=_ROPE,
-        q_lora_rank=_Q_LORA, o_lora_rank=_O_LORA, o_groups=_O_GROUPS,
-        sliding_window=_WINDOW, layer_type=layer_type, compress_rate=compress_rate,
-        index_topk=8, index_n_heads=4, index_head_dim=index_head_dim, max_seq_len=64,
+        dim=_DIM,
+        n_heads=_N_HEADS,
+        head_dim=_HEAD_DIM,
+        qk_rope_head_dim=_ROPE,
+        q_lora_rank=_Q_LORA,
+        o_lora_rank=_O_LORA,
+        o_groups=_O_GROUPS,
+        sliding_window=_WINDOW,
+        layer_type=layer_type,
+        compress_rate=compress_rate,
+        index_topk=8,
+        index_n_heads=4,
+        index_head_dim=index_head_dim,
+        max_seq_len=64,
         wq_a=Linear.Config(in_features=_DIM, out_features=_Q_LORA, param_init=_LIN_INIT),
         q_norm=RMSNorm.Config(normalized_shape=_Q_LORA, param_init=_NORM_INIT),
         wq_b=Linear.Config(in_features=_Q_LORA, out_features=_N_HEADS * _HEAD_DIM, param_init=_LIN_INIT),
         wkv=Linear.Config(in_features=_DIM, out_features=_HEAD_DIM, param_init=_LIN_INIT),
         kv_norm=RMSNorm.Config(normalized_shape=_HEAD_DIM, param_init=_NORM_INIT),
         wo_a=Linear.Config(
-            in_features=(_N_HEADS * _HEAD_DIM) // _O_GROUPS, out_features=_O_GROUPS * _O_LORA,
+            in_features=(_N_HEADS * _HEAD_DIM) // _O_GROUPS,
+            out_features=_O_GROUPS * _O_LORA,
             param_init=_LIN_INIT,
         ),
         wo_b=Linear.Config(in_features=_O_GROUPS * _O_LORA, out_features=_DIM, param_init=_LIN_INIT),
@@ -95,8 +92,11 @@ def _mk_moe_config(layer_id: int, num_hash_layers: int):
     router = DeepSeekV4Router.Config(
         num_experts=_N_EXPERTS,
         gate=HiMidLoLinear.Config(
-            in_features=_DIM, out_features=_N_EXPERTS, backward_mode="hi_mid_lo",
-            bias=False, param_init=_LIN_INIT,
+            in_features=_DIM,
+            out_features=_N_EXPERTS,
+            backward_mode="hi_mid_lo",
+            bias=False,
+            param_init=_LIN_INIT,
         ),
         top_k=_TOP_K,
         score_func=SqrtSoftplus.Config(),
@@ -106,19 +106,30 @@ def _mk_moe_config(layer_id: int, num_hash_layers: int):
         vocab_size=_VOCAB,
     )
     routed_experts = make_routed_experts_config(
-        dim=_DIM, hidden_dim=_MOE_INTER, num_experts=_N_EXPERTS, top_k=_TOP_K,
-        param_init=_EXPERTS_INIT, enable_ep=True,
+        dim=_DIM,
+        hidden_dim=_MOE_INTER,
+        num_experts=_N_EXPERTS,
+        top_k=_TOP_K,
+        param_init=_EXPERTS_INIT,
+        enable_ep=True,
     )
     return make_moe_config(
-        num_experts=_N_EXPERTS, router=router, routed_experts=routed_experts,
-        load_balance_coeff=1e-3, enable_sp=False,
+        num_experts=_N_EXPERTS,
+        router=router,
+        routed_experts=routed_experts,
+        load_balance_coeff=1e-3,
+        enable_sp=False,
     )
 
 
 def _mk_block_config(attention, feed_forward):
     return DeepSeekV4TransformerBlock.Config(
-        dim=_DIM, hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6,
-        attention=attention, feed_forward=feed_forward,
+        dim=_DIM,
+        hc_mult=4,
+        hc_sinkhorn_iters=20,
+        hc_eps=1e-6,
+        attention=attention,
+        feed_forward=feed_forward,
         attention_norm=RMSNorm.Config(normalized_shape=_DIM, param_init=_NORM_INIT),
         ffn_norm=RMSNorm.Config(normalized_shape=_DIM, param_init=_NORM_INIT),
     )
@@ -159,10 +170,7 @@ def test_block_moe_non_hash_csa_preserves_hc_shape():
 
 
 def test_block_moe_hash_hca_preserves_hc_shape_and_threads_input_ids():
-    """Hash-routed layer: the router must receive input_ids_T (threaded via
-    TransformerBlock.forward's input_ids_T positional arg) to route at all --
-    confirms the deleted DeepSeekV4MoE wrapper's job is now done unconditionally
-    by upstream's own MoE.forward(**router_kwargs) passthrough."""
+    """The hash router must consume exactly the token IDs supplied to the block."""
     cfg = _mk_block_config(
         _mk_attn_config("heavily_compressed_attention", compress_rate=8),
         _mk_moe_config(layer_id=0, num_hash_layers=2),
@@ -178,3 +186,8 @@ def test_block_moe_hash_hca_preserves_hc_shape_and_threads_input_ids():
         out = block(x, attention_metadata, positions, input_ids)
     assert out.shape == (_T, _HC, _DIM)
     assert torch.isfinite(out).all()
+    router = block.feed_forward.router
+    expected = torch.bincount(router.tid2eid[input_ids].flatten(), minlength=_N_EXPERTS)
+    assert torch.equal(router.tokens_per_expert_E, expected)
+    with torch.no_grad(), pytest.raises(ValueError, match="input_ids_T is required"):
+        block(x, attention_metadata, positions)

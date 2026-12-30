@@ -1,4 +1,4 @@
-"""Regression tests for GPT-OSS model parity with torchtitan 0.5.0.
+"""Regression tests for GPT-OSS parity with the pinned TorchTitan sources.
 
 The GPT-OSS model must match upstream behavior on three points that were
 broken in the pre-alignment TitanInfra fork:
@@ -13,8 +13,8 @@ broken in the pre-alignment TitanInfra fork:
 3. The block adds attention output before FFN normalization, saves the
    trailing FFN residual and enables the release's local compile regions.
 
-Tests resolve the active implementation from ``GptOssModel.__module__`` so
-they cover both the in-tree fork (if present) and the upstream re-export.
+Resolve the implementation from the local model to check that its block
+and grouped linear share the same class identity as their direct imports.
 """
 
 import dataclasses
@@ -57,9 +57,9 @@ from torchtitan.models.common.rope import (  # noqa: E402
     Llama3ScalingConfig,
     YaRNScalingConfig,
 )
-from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear  # noqa: E402
 
 from titaninfra.models.gpt_oss import GptOssModel  # noqa: E402
+from titaninfra.models.gpt_oss.moe import GptOssGroupedLinear  # noqa: E402
 
 _MODEL_MODULE = importlib.import_module(GptOssModel.__module__)
 _ATTENTION_CLS = (
@@ -319,6 +319,8 @@ def test_default_local_compile_regions_match_release():
         "fused_binary_activation",
         "rope",
         "fp32_to_bf16_split",
+        "score_scale",
+        "residual_sum_and_norm",
     }
     assert expected == set(regions)
     assert len(regions) == len(set(regions))
@@ -326,8 +328,8 @@ def test_default_local_compile_regions_match_release():
     assert unknown == []
 
 
-def test_block_uses_upstream_gpt_oss_implementation():
-    from torchtitan.models.gpt_oss.model import GptOssTransformerBlock
+def test_block_uses_local_gpt_oss_implementation():
+    from titaninfra.models.gpt_oss.model import GptOssTransformerBlock
 
     assert _GPTOSS_TRANSFORMER_BLOCK is GptOssTransformerBlock
 

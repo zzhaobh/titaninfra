@@ -1,4 +1,4 @@
-"""Opt-in Mini full-matrix DistMuon using pinned TorchTitan FlexShard transport."""
+"""Mini full-matrix DistMuon using pinned TorchTitan FlexShard transport."""
 
 import hashlib
 import json
@@ -15,15 +15,14 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.distributed.tensor.placement_types import _StridedShard
 from torchtitan.components.optim.utils import _unflatten_optim_state_dict, get_flat_optim_state_dict, init_optim_state
-from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, DistMuon, Owned
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
 from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import _RedistributionBucketPlan
 
 from titaninfra.optimizers._dist_muon_matrix import ep_edp_expert_layout
 from titaninfra.optimizers._dist_muon_state import validate_fqn_momentum
-from titaninfra.optimizers.inkling2_dist_muon_kernel import (
-    inkling2_dist_muon_direction_,
-    inkling2_dist_muon_native_direction_,
-)
+from titaninfra.optimizers.dist_muon_core import DistMuon
+from titaninfra.optimizers.dist_muon_core import dense_owner as _dense_owner
+from titaninfra.optimizers.inkling2_dist_muon_kernel import _validate_compute_shape
 from titaninfra.optimizers.inkling2_dist_muon_preflight import _MESH, _NATIVE_DENSE, _NATIVE_EXPERT, _language_inventory
 
 _TAG = "inkling2_mini_full_matrix_v1"
@@ -196,31 +195,11 @@ def _mixed_layer_buckets(names: Sequence[str], *, ep: int) -> tuple[BucketConfig
     return tuple(BucketConfig(tuple(items), name=layer) for layer, items in layers.items())
 
 
-def _dense_owner(fqn, shape, partitions):
-    """Accept only one full zero-offset region and empty non-owner partitions."""
-    owner = None
-    for partition in partitions:
-        regions = partition.logical_regions
-        if not regions and partition.tensor_shape == (0, shape[1]):
-            continue
-        if (
-            owner is not None
-            or partition.tensor_shape != shape
-            or len(regions) != 1
-            or regions[0].offsets != (0, 0)
-            or regions[0].shape != shape
-        ):
-            raise ValueError(f"{fqn!r} FlexShard plan divides or duplicates a logical matrix")
-        owner = partition.participant
-    if owner is None:
-        raise ValueError(f"{fqn!r} FlexShard plan has no complete matrix owner")
-    return owner
-
-
 class Inkling2DistMuon(DistMuon):
-    """One explicit Muon group for the validated Mini text-only EP4 or EP8 layout.
+    """One Muon group for Mini language weights on the EP4 or EP8 layout.
 
-    Supply canonical FQNs paired with live, fully sharded optimizer parameters.
+    Supply one canonical FQN per physical, fully sharded parameter. Loop
+    visits share that parameter. Image SFT keeps the entire encoder frozen.
     Construct separate instances for different scheduled LR multipliers. The
     caller owns remaining AdamW parameters and checkpoint recipe provenance.
     FlexShard retains gradient preparation, Nesterov, transport, state and
@@ -230,6 +209,8 @@ class Inkling2DistMuon(DistMuon):
     FP32 selects NS arithmetic only. Dense FlexShard compute buffers still
     use BF16, as required by the pinned upstream planner.
     """
+
+    dist_muon_layout = "loop"
 
     def __init__(
         self,
@@ -283,12 +264,22 @@ class Inkling2DistMuon(DistMuon):
         self._contracts = {}
         bucket_names = {}
         signature = (
-            tuple(fqn for fqn, _ in records), lr, ns_steps, nesterov, momentum, adjust_lr_fn, weight_decay, ns_backend,
-            type(self).__name__, None if bucket_configs is None else tuple(bucket_configs),
+            tuple(fqn for fqn, _ in records),
+            lr,
+            ns_steps,
+            nesterov,
+            momentum,
+            adjust_lr_fn,
+            weight_decay,
+            ns_backend,
+            type(self).__name__,
+            None if bucket_configs is None else tuple(bucket_configs),
         )
         with _agree_ep8_validation(ep, "storage", signature):
             if not records:
                 raise ValueError("Mini DistMuon requires at least one inventory parameter")
+            if len({id(param) for _, param in records}) != len(records):
+                raise ValueError("Mini DistMuon requires unique physical parameters across loop visits")
             for fqn, param in records:
                 if fqn in self._contracts or fqn not in inventory:
                     raise ValueError(f"unknown or duplicate Mini DistMuon FQN {fqn!r}")
@@ -298,11 +289,8 @@ class Inkling2DistMuon(DistMuon):
                 # Keep one physical layer and role per default transport bucket.
                 bucket = ".".join(fqn.split(".")[:2]) + (".experts" if contract.expert else ".dense")
                 bucket_names.setdefault(bucket, []).append(fqn)
-            if ep == 8 and (
-                len({id(param) for _, param in records}) != len(records)
-                or any(param.to_local().device.index != torch.cuda.current_device() for _, param in records)
-            ):
-                raise ValueError("Mini EP8 DistMuon requires unique parameters on the current rank's CUDA device")
+            if ep == 8 and any(param.to_local().device.index != torch.cuda.current_device() for _, param in records):
+                raise ValueError("Mini EP8 DistMuon requires parameters on the current rank's CUDA device")
         self._base_lr = float(lr)
         self._ns_dtype = ns_dtype
         self._ns_backend = ns_backend
@@ -323,7 +311,7 @@ class Inkling2DistMuon(DistMuon):
         names, params = zip(*records, strict=True)
         if bucket_configs is None:
             bucket_configs = tuple(BucketConfig(tuple(items), name=bucket) for bucket, items in bucket_names.items())
-        super().__init__(
+        self._init_matrix_group(
             [{"params": params, "param_names": names, "inkling2_dist_muon_recipe": self._recipe_tag}],
             compute_sharding_by_fqn={name: contract.upstream_layout for name, contract in self._contracts.items()},
             bucket_configs=bucket_configs,
@@ -435,29 +423,21 @@ class Inkling2DistMuon(DistMuon):
         if self._owns_dense_matrix.keys() != {name for name, c in self._contracts.items() if not c.expert}:
             raise ValueError("incomplete Mini dense FlexShard ownership plan")
 
-    def _compute_update(self, compute_layout, compute):
+    def _validate_compute_view(self, compute_layout, compute: Tensor) -> None:
         fqn = compute_layout.fqn
         contract = self._contracts[fqn]
-        direction = {
-            "titaninfra": inkling2_dist_muon_direction_,
-            "torchtitan": inkling2_dist_muon_native_direction_,
-        }[self._ns_backend]
-        direction(
-            compute,
-            fqn=fqn,
-            global_shape=tuple(compute_layout.param.shape),
-            compute_layout=contract.kernel_layout,
-            mesh_degrees=contract.degrees,
+        _validate_compute_shape(
+            compute, fqn=fqn, global_shape=tuple(compute_layout.param.shape),
+            compute_layout=contract.kernel_layout, mesh_degrees=contract.degrees,
             owned=self._owns_dense_matrix.get(fqn),
-            steps=self._group(compute_layout)["ns_steps"],
-            ns_dtype=self._ns_dtype,
-            compile_ns=self._compile_ns,
-            ns_inductor_deterministic=self._ns_inductor_deterministic,
         )
+        super()._validate_compute_view(compute_layout, compute)
 
 
 class _ForeachInkling2DistMuon(Inkling2DistMuon):
     """Private EP8 dense momentum trial with the original transport buckets."""
+
+    dist_muon_foreach = True
 
     def __init__(self, named_parameters, *, ep, bucket_configs=None, **kwargs):
         if ep != 8 or bucket_configs is not None:

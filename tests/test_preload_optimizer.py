@@ -26,6 +26,7 @@ def _build(train, dp):
         streams=[StreamConfig(local="packed", stream_id="text", repeat=1)],
         shuffle=False,
         gas=train.global_batch_size // dp,
+        legacy_quotas=True,  # Replay the historical packed-pool v2 cursor.
         training_steps=train.steps,
     )
     loaders = [

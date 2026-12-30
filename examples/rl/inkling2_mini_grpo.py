@@ -8,8 +8,8 @@ from examples.rl.kimi_math import make_kimi_math_config
 from titaninfra.config import (
     ColocatedGPUConfig,
     DistMuonConfig,
-    Inkling2MTPConfig,
     LengthPenaltyConfig,
+    MTPConfig,
     MuonAdamWConfig,
     RLConfig,
     SyncConfig,
@@ -77,10 +77,11 @@ def build_config(
     saturated: bool = False,
     expert_replay: bool = True,
     max_candidate_groups: int | None = None,
+    optimizer_name: Literal["MuonAdamW", "DistMuon"] = "MuonAdamW",
     dist_muon_compile_ns: bool | None = None,
     dist_muon_ns_backend: Literal["titaninfra", "torchtitan"] | None = None,
     muon_lr: float | None = None,
-    mtp: Inkling2MTPConfig | None = None,
+    mtp: MTPConfig | None = None,
     max_num_documents: int | None = None,
     deterministic_training: bool = False,
     deterministic_flex_dynamic: bool = False,
@@ -122,8 +123,9 @@ def build_config(
     arms. Leave `max_candidate_groups` unset for the fixed 32 prompts.
     A value of 48 allows one refill of up to 16 more prompts, with the
     same global batch and request concurrency. Start each arm fresh.
-    Leave `dist_muon_compile_ns` unset for MuonAdamW. To compare full
-    matrices, explicitly choose the NS mode and the base `muon_lr`.
+    This historical comparison defaults to MuonAdamW. For complete
+    matrices, set `optimizer_name="DistMuon"` and the base `muon_lr`.
+    The optional `dist_muon_compile_ns` only controls compilation.
     DistMuon scales each logical matrix by 0.2 times the square root
     of its larger dimension. The scheduler and layer rules also apply.
     """
@@ -137,10 +139,12 @@ def build_config(
         raise ValueError("The saturated Inkling recipe requires eight GPUs")
     if max_candidate_groups is not None and not saturated:
         raise ValueError("max_candidate_groups requires the unfiltered OpenMath stream (saturated=True)")
-    if dist_muon_compile_ns is not None and muon_lr is None:
+    if optimizer_name not in ("MuonAdamW", "DistMuon"):
+        raise ValueError("optimizer_name must be MuonAdamW or DistMuon")
+    if optimizer_name == "DistMuon" and muon_lr is None:
         raise ValueError("Mini DistMuon requires an explicit muon_lr for match_rms_adamw scaling")
-    if dist_muon_compile_ns is None and dist_muon_ns_backend is not None:
-        raise ValueError("dist_muon_ns_backend requires an explicit dist_muon_compile_ns choice")
+    if optimizer_name != "DistMuon" and (dist_muon_compile_ns is not None or dist_muon_ns_backend is not None):
+        raise ValueError("dist_muon_compile_ns and dist_muon_ns_backend require optimizer_name='DistMuon'")
     if type(expert_replay) is not bool:
         raise ValueError("expert_replay must be a boolean")
     prompts = 32 if saturated else gpus // 2
@@ -230,7 +234,7 @@ def build_config(
         router_lr_multiplier=router_lr_multiplier,
         freeze_router=freeze_router,
     )
-    if dist_muon_compile_ns is None:
+    if optimizer_name == "MuonAdamW":
         optimizer = MuonAdamWConfig(
             lr=adam.lr,
             beta1=adam.beta1,
@@ -291,7 +295,7 @@ def build_config(
 def build_mtp_config(
     root="/outputs/inkling-mini-mtp",
     *,
-    mtp: Inkling2MTPConfig,
+    mtp: MTPConfig,
     ep: int | None = None,
     max_num_documents: int | None = None,
     rollout_draft: Literal["factory", "online"] | None = None,
@@ -333,12 +337,13 @@ def build_mtp_config(
     trusted digest of the converted HF and packed vLLM target identities.
     Both must come from a separately verified run on the same release.
     """
-    if not isinstance(mtp, Inkling2MTPConfig):
-        raise ValueError("build_mtp_config requires an Inkling2MTPConfig")
+    if not isinstance(mtp, MTPConfig):
+        raise ValueError("build_mtp_config requires an MTPConfig")
     base = build_config(
         root,
         ep=ep,
         saturated=True,
+        optimizer_name="MuonAdamW",
         mtp=mtp,
         max_num_documents=max_num_documents,
         deterministic_training=deterministic_training,

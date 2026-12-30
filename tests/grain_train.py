@@ -6,7 +6,6 @@ from pathlib import Path
 
 from grain_train_support import recipe
 
-from titaninfra import Trainer
 from titaninfra.config import ModelConfig, StreamConfig
 
 
@@ -44,7 +43,7 @@ def main():
         else dict(val_streams=[messages("eval")], eval_steps=1, eval_freq=2)
     )
     if sys.argv[3:] == ["auto"]:
-        options.update(global_batch_size=-1, num_workers=1, moe_bias_schedule={"calibration_steps": 1})
+        options.update(global_batch_size=-1, moe_bias_schedule={"calibration_steps": 1})
     train = recipe(
         **options,
         dump_folder=out,
@@ -58,6 +57,7 @@ def main():
 
     import torch
 
+    from titaninfra import OfflineTrainer
     from titaninfra.data.loss import WeightedCELoss
 
     original = WeightedCELoss.__call__
@@ -90,7 +90,7 @@ def main():
 
     try:
         with patch.object(WeightedCELoss, "__call__", spy), patch.object(Transaction, "save", interrupt):
-            result = Trainer(model, train, [stream])
+            result = OfflineTrainer(model, train, [stream]).run()
     except Interrupted:
         print("DURABLE STOP", os.environ["STOP_AT"])
         return

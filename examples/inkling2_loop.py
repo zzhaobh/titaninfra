@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CosineSchedulerConfig,
@@ -16,6 +15,7 @@ from titaninfra.config import (
 )
 from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
 from titaninfra.models.inkling2_loop.training import MINI_CONTEXT_TOKENS, layer_lr_overrides
+from titaninfra.planning.inputs import cumulative_budget_matches
 
 
 def build_config(
@@ -126,7 +126,6 @@ def build_config(
     )
     resolve_data_parallel(model, world_size=world_size)
     train = TrainConfig(
-        data_loading="streaming",
         grain_budget_policy=grain_budget_policy,
         grain_trim_alignment=grain_trim_alignment,
         grain_end_policy="infinite" if cumulative else "strict",
@@ -161,7 +160,6 @@ def build_config(
         seed=42,
         shuffle=True,
         shuffle_seed=42,
-        num_workers=1,
         log_interval=1,
         dump_folder=output,
         ckpt_interval=10 if mode == "pretrain" else 100,
@@ -219,7 +217,7 @@ def preview_config(model, train, streams):
     from titaninfra.config.data import validate_scheduling_combination
     from titaninfra.engine._pretrain_helpers import build_torchtitan_trainer_config
     from titaninfra.engine.grain import data_loaders
-    from titaninfra.engine.pretrain import _build_quantization_config, build_model_spec
+    from titaninfra.engine.pretrain import build_model_spec
 
     validate_scheduling_combination(streams, train)
     spec = build_model_spec(model, train)
@@ -234,16 +232,15 @@ def preview_config(model, train, streams):
         model_config=model,
         ckpt_setup=train,
         ckpt_dir=train.ckpt_subdir,
-        build_quantization_config_fn=_build_quantization_config,
     )
 
 
-def check_budget(policy, seq_len, target, completed, inputs):
-    error = inputs - completed * target
-    if policy == "cumulative":
-        if -seq_len <= 2 * error < seq_len:
-            return
-    elif policy == "exact" and error == 0:
+def check_budget(policy, seq_len, target, completed, inputs, *, group_layout=()):
+    if policy == "cumulative" and cumulative_budget_matches(
+        tokens=inputs, step=completed, target=target, seq_len=seq_len, group_layout=group_layout
+    ):
+        return
+    if policy == "exact" and inputs == completed * target:
         return
     raise ValueError(f"incomplete input budget: {policy=} {completed=} {inputs=} {target=}")
 
@@ -327,11 +324,13 @@ def check_streams(model, train, streams):
             if actual != u.global_input_tokens or supervised != u.global_loss_tokens:
                 raise ValueError("global accounting mismatch")
             inputs += actual
-            check_budget(dl.cfg.budget_policy, train.seq_len, dl.target, step + 1, inputs)
+            check_budget(
+                dl.cfg.budget_policy, train.seq_len, dl.target, step + 1, inputs, group_layout=dl.planner.group_layout
+            )
             labels += supervised
             weight += sum(r[2] for r in totals)
             if dist.get_rank() == 0:
-                _, coords = coordinates(dl.planner.refs, u.per_stream)
+                _, coords, _ = coordinates(dl.planner.refs, u.per_stream)
                 print(json.dumps(dict(step=step, inputs=u.rank_inputs, labels=u.rank_losses, coordinates=coords)))
             dl.commit(step)
         if dist.get_rank() == 0:
@@ -440,4 +439,6 @@ if __name__ == "__main__":
         finally:
             dist.destroy_process_group()
     else:
-        print(Trainer(model=model, train=train, streams=streams))
+        from titaninfra import OfflineTrainer
+
+        print(OfflineTrainer(model=model, train=train, streams=streams).run())

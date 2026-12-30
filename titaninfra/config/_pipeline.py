@@ -10,6 +10,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from titaninfra.config.data import StreamConfig
     from titaninfra.config.model import ModelConfig
     from titaninfra.config.rl import RLConfig
     from titaninfra.config.train import TrainConfig
@@ -38,6 +41,7 @@ _COMPRESSED_V4 = {"debugmodel-p3", "debugmodel-p3-32k", "debugmodel-p3-gather", 
 _UNSUPPORTED_CP = {
     "qwen3_5": "the local GDN GatedDeltaKernel",
     "qwen3_8_flash_next": "Flash-Next QSA and PLE",
+    "qwen4": "Flash-Next QSA and PLE",
     "kimi_k3_1": "KimiSparseAttention",
 }
 
@@ -48,8 +52,12 @@ def validate_context_parallel_model(model: ModelConfig) -> None:
         return
     family = model.family
     unsupported = _UNSUPPORTED_CP.get(family)
-    if family == "deepseek_v4" and model.flavor.removesuffix("_titaninfra") in _COMPRESSED_V4:
-        unsupported = "DeepSeek V4 compressed attention (CSA/HCA)"
+    if family == "deepseek_v4":
+        from ._decoder import v4_matrix_layout
+
+        layout = v4_matrix_layout(model)
+        if model.flavor.removesuffix("_titaninfra") in _COMPRESSED_V4 or (layout and any(layout.compression)):
+            unsupported = "DeepSeek V4 compressed attention (CSA/HCA)"
     if unsupported:
         raise ValueError(
             f"model.name={model.name!r} requires model.cp=1. CP is unavailable for {unsupported} "
@@ -253,10 +261,13 @@ def validate_rl_mesh(config: RLConfig, *, worker_world_size: int | None = None) 
             f"Trainer WORLD_SIZE={worker_world_size} disagrees with resources.trainer_gpus={planned}. "
             "Launch one trainer process per requested trainer GPU or adjust resources.trainer_gpus."
         )
-    # This is a property of the model, even when route replay is disabled.
-    if model.name == "kimi_k2_7/Kimi-VL-A3B" and KIMI_VL_A3B_NUM_EXPERTS % model.ep:
+    # The decoder determines the expert count even if R3 is disabled.
+    from ._decoder import decoder_shape
+
+    shape = decoder_shape(model)
+    if shape is not None and shape.experts % model.ep:
         raise ValueError(
-            f"model.ep={model.ep} must divide the {KIMI_VL_A3B_NUM_EXPERTS} experts in model.name={model.name}. "
+            f"model.ep={model.ep} must divide the {shape.experts} experts in model.name={model.name}. "
             "Choose a divisor that fits each replica's shard."
         )
     return _mesh_axes(model, dp)
@@ -281,6 +292,45 @@ def _mesh_axes(model: ModelConfig, dp: int) -> dict[str, int]:
     }
 
 
+def validate_grain_parallelism(model: ModelConfig, train: TrainConfig) -> None:
+    """Check model peers independently of the logical DP token budget."""
+    if not train.uses_grain or model.tp == model.pp == 1:
+        return
+    if model.pp == 1 and model.is_moe_model():
+        from ._execution import supports_grain_aux, validate_grain_aux
+
+        if supports_grain_aux(model):
+            # The auxiliary hook needs whole documents. With that hook off,
+            # native EP dispatch shards the routed branch across TP peers.
+            validate_grain_aux(model, train)
+            return
+    if (
+        model.cp != 1
+        or model.ep != 1
+        or model.is_moe_model()
+        or model.lora is not None
+        or train.optimizer.name != "AdamW"
+        or train.mtp is not None
+        or train.grain_phased
+        or train.torchtitan_overrides
+        or train.use_torchtitan_npu
+    ):
+        raise ValueError(
+            "train.data_loading='streaming' requires model.tp=1 and model.pp=1 outside dense AdamW training "
+            "with model.cp=1, model.ep=1 and no LoRA, MTP, calibration or runtime overrides."
+        )
+    if model.pp > 1 and train.val_streams:
+        raise ValueError("Grain validation requires model.pp=1 until stage-aware evaluation is available")
+    if model.pp > 1 and train.last_save_in_hf:
+        raise ValueError("Grain live HF export requires model.pp=1. Use a full training checkpoint for PP.")
+
+
+def validate_grain_pipeline_streams(streams: Sequence[StreamConfig], *, weighted: bool) -> None:
+    """The PP schedule captures its loss before the ordinary weighted CE adapter is installed."""
+    if weighted or not streams or any(s.data_type != "text" or s.resolution_policy is not None for s in streams):
+        raise ValueError("Grain pipeline parallelism requires unweighted text streams. Use model.pp=1 for SFT.")
+
+
 def validate_pipeline_batch(
     model: ModelConfig,
     train: TrainConfig,
@@ -290,15 +340,16 @@ def validate_pipeline_batch(
     world_size: int | None = None,
 ) -> None:
     """Check one physical input row group before opening a loader or launching a worker."""
+    if getattr(train, "mtp", None) is not None:
+        from titaninfra.config.mtp import validate_mtp
+
+        if stage == "rl":
+            raise ValueError("Set RLConfig.mtp instead of train.mtp for RL")
+        validate_mtp(model, train, train.mtp)
     if stage == "rl" and model.pp != 1:
         raise ValueError(
             "RL weight publication requires model.pp=1. Each trainer rank must export the complete policy, "
             "but a pipeline rank only owns its local stages. Use model.num_pp_microbatches=1."
-        )
-    if train.uses_grain and model.pp != 1:
-        raise ValueError(
-            "train.data_loading='streaming' emits one microbatch per group and requires model.pp=1 and "
-            "model.num_pp_microbatches=1. Use train.data_loading='full_preload' for pipeline parallelism."
         )
     _validate_schedule_count(model)
     slots = train.local_batch_size * train.seq_len
@@ -321,11 +372,7 @@ def validate_pipeline_batch(
             f"divisible by {divisor} for model.cp={model.cp}, model.tp={model.tp} and "
             f"model.enable_sequence_parallel={model.enable_sequence_parallel}. Adjust train.seq_len."
         )
-    if train.uses_grain and model.tp > 1:
-        raise ValueError(
-            f"train.data_loading='streaming' requires model.tp=1, got model.tp={model.tp}. "
-            "Use train.data_loading='full_preload' for tensor parallelism."
-        )
+    validate_grain_parallelism(model, train)
     if world_size is not None:
         actual_dp = resolve_dp_degree(model, world_size)
         if dp_degree is not None and dp_degree != actual_dp:

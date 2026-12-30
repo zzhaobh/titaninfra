@@ -13,6 +13,7 @@ import torch
 from titaninfra.config import StreamConfig
 from titaninfra.data import token_dataloader
 from titaninfra.data.packer import PackedSample
+from titaninfra.data.token_collators import packed_sample_to_item
 from titaninfra.data.token_dataloader import TokenTextDataLoader, compute_repeat_plan, load_stream_rows
 
 TOK_DIR = Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "qwen3"
@@ -173,7 +174,7 @@ def test_binary_replay_and_plain_text_share_graph_input_structure(monkeypatch):
         lambda rows, *args, **kwargs: [SimpleNamespace(reason=None, document=rows[0])],
     )
     loader = TokenTextDataLoader(
-        _cfg([text, replay], shuffle=False, shuffle_seed=1), dp_world_size=1, dp_rank=0, tokenizer=None,
+        _cfg([text, replay], shuffle=False, shuffle_seed=1, mix_unit="row"), dp_world_size=1, dp_rank=0, tokenizer=None,
         max_context_length=8, num_tokens_per_microbatch=8,
     )
     first, second = next(loader), next(loader)
@@ -193,7 +194,7 @@ def test_text_requires_weights_equivalent_to_shifted_labels(weights):
 
 def test_general_packed_conversion_preserves_explicit_weights():
     sample = PackedSample(input_ids=[1, 2, 3], labels=[-100, -100, 3], loss_weights=[0.0, 0.0, 0.5])
-    item, _ = token_dataloader.packed_sample_to_item(sample)
+    item, _ = packed_sample_to_item(sample)
     assert item["loss_weights"].tolist() == [0.0, 0.5]
 
 
@@ -206,6 +207,7 @@ def test_image_items_keep_binary_weights():
 
 
 def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
+    """Replay legacy packed-pool step inference and validation iteration."""
     p = _write_text_jsonl(tmp_path / "repeat.jsonl", 40, "repeat")
     s = StreamConfig(local=str(p), tokenizer_name="qwen3", repeat=2)
     rows = [load_stream_rows(s)]
@@ -223,7 +225,7 @@ def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
     )
     assert derived_steps >= 1 and sum(weights) == pytest.approx(1.0)
 
-    cfg = _cfg([s], repeat=True, shuffle=False, shuffle_seed=42, training_steps=derived_steps)
+    cfg = _cfg([s], repeat=True, shuffle=False, shuffle_seed=42, training_steps=derived_steps, legacy_quotas=True)
     loader = TokenTextDataLoader(
         cfg, dp_world_size=1, dp_rank=0, tokenizer=base_tokenizer, max_context_length=64, num_tokens_per_microbatch=64
     )
@@ -250,6 +252,7 @@ def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
     ],
 )
 def test_repeat_delivers_complete_steps_and_replays_tail(monkeypatch, slots, dp, gas, steps):
+    """Legacy v2 cursors roll the packed pool to complete their final update."""
     stream = StreamConfig(local="packed", stream_id="text", repeat=1)
     pool = [({"input": torch.tensor([i])}, torch.tensor([i + 1])) for i in range(slots)]
     monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: pool)
@@ -259,7 +262,7 @@ def test_repeat_delivers_complete_steps_and_replays_tail(monkeypatch, slots, dp,
         dp_world_size=dp, shuffle=False, shuffle_seed=42,
     )
     assert (planned, weights) == (steps, [1.0])
-    cfg = _cfg([stream], shuffle=False, shuffle_seed=42, training_steps=planned, gas=gas)
+    cfg = _cfg([stream], shuffle=False, shuffle_seed=42, training_steps=planned, gas=gas, legacy_quotas=True)
 
     for rank in range(dp):
         options = dict(
@@ -283,3 +286,98 @@ def test_repeat_delivers_complete_steps_and_replays_tail(monkeypatch, slots, dp,
 
         finite = TokenTextDataLoader(dataclasses.replace(cfg, repeat=False), **options)
         assert [batch.input.item() for batch in finite] == expected[: max(1, slots // dp)]
+
+
+@pytest.mark.parametrize("quota,count", [({"choose": 3}, 3), ({"repeat": 1.5}, 8)])
+def test_record_quota_matches_grain_before_packing_and_at_eof(tmp_path, quota, count):
+    from tests.test_grain_plan import plan, stream
+
+    # One excluded record and five distinct six-token documents. Each
+    # shifted document exactly fills a row, so row IDs cannot hide reuse.
+    texts = ["A0123a", "", "B0123b", "C0123c", "D0123d", "E0123e"]
+    source = stream(tmp_path, texts, pack_strategy="no_pack", **quota)
+    # Positional names used by the legacy pool must not change selection.
+    source = dataclasses.replace(source, config=source.config.model_copy(update={"stream_id": None}))
+    grain = plan([source], 5, 5, seed=37, shuffle=True)
+    loader = TokenTextDataLoader(
+        _cfg([source.config], shuffle_seed=37, shuffle=True),
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=source.tokenizer,
+        max_context_length=5,
+        num_tokens_per_microbatch=5,
+    )
+    finite = loader.quota_plan
+    (pool,) = finite.streams
+    assert pool.source_records == len(texts)
+    assert set(pool.admitted) == {0, 2, 3, 4, 5}
+    assert pool.exclusions == {"empty": 1}
+    assert [(x.occurrence.index, x.reason) for x in grain.exclusions[source.sid]] == [(1, "empty")]
+    assert pool.selected == tuple(doc.occurrence for doc in grain.selection[source.sid])
+    assert finite.steps == grain.main_steps == len(pool.selected) == count
+    indices = [occ.index for occ in pool.selected]
+    assert len(set(indices[:5])) == min(count, 5)
+    assert len(set(indices[5:])) == max(0, count - 5)
+    assert [occ.epoch for occ in pool.selected] == [i // 5 for i in range(count)]
+    for occurrence in pool.selected:
+        step = grain.plan()
+        (ref,) = grain.refs
+        (span,) = ref.spans
+        assert (span.occurrence, span.start, span.stop) == (occurrence, 0, 6)
+        batch = next(loader)
+        tokens = list(map(ord, texts[occurrence.index]))
+        assert batch.input.tolist() == tokens[:-1]
+        assert batch.labels.tolist() == tokens[1:]
+        assert not batch.padding_mask.any() and batch.loss_token_counts.item() == 5
+        grain.ack(step)
+    assert grain.plan() is None
+    assert grain.occurrences[source.sid]["trained"] == sum(row.completed for row in finite.rows) == count
+    assert grain.occurrences[source.sid]["dropped"] == finite.padding_rows == 0
+    with pytest.raises(StopIteration):
+        next(loader)
+
+
+def test_choose_counts_documents_before_packing_and_validates_cached_horizon(tmp_path):
+    from tests.test_grain_plan import plan, stream
+    from titaninfra.data.preload_quota import build_quota_plan
+
+    a = stream(tmp_path, ["Abc", "Def", "Ghi"], "a", choose=2, pack_strategy="full_sample")
+    b = stream(tmp_path, ["012345", "678901"], "b", choose=1, pack_strategy="full_sample")
+    streams = [a.config, b.config]
+    grain = plan([a, b], 5, 5, seed=19)
+    quota = build_quota_plan(
+        streams,
+        a.tokenizer,
+        None,
+        seq_len=5,
+        global_batch_size=1,
+        shuffle=False,
+        shuffle_seed=19,
+    )
+    assert quota.steps == grain.main_steps == 2  # Three documents, two rows.
+    for sid, pool in zip(("a", "b"), quota.streams, strict=True):
+        assert pool.selected == tuple(doc.occurrence for doc in grain.selection[sid])
+
+    def build(steps):
+        cfg = _cfg(streams, shuffle=False, shuffle_seed=19, training_steps=steps, quota_plan=quota)
+        return TokenTextDataLoader(
+            cfg,
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=a.tokenizer,
+            max_context_length=5,
+            num_tokens_per_microbatch=5,
+        )
+
+    with pytest.raises(ValueError, match="steps"):
+        build(3)
+    loader = build(2)
+    assert loader.quota_plan is quota
+    rows = sorted(list(loader), key=lambda batch: batch.input[0].item())
+    assert len(rows) == 2
+    number, letters = rows
+    assert number.input.tolist() == list(map(ord, "01234"))
+    assert number.labels.tolist() == list(map(ord, "12345"))
+    assert letters.input.tolist() == list(map(ord, "AbcDe"))
+    assert letters.labels.tolist() == list(map(ord, "bcDef"))
+    assert letters.positions.tolist() == [0, 1, 2, 0, 1]

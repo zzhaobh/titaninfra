@@ -172,7 +172,7 @@ def read_manifest(root):
     return obj
 
 
-def load(root):
+def load(root, *, index=None):
     stamp = snapshot(root)
     obj = read_manifest(root)
     data = root / "payload" / f"data.{obj['format']}"
@@ -196,7 +196,7 @@ def load(root):
         or data.is_symlink()
     ):
         raise ValueError("invalid bundle files")
-    source = IndexedSource(data, _record_refs=True)
+    source = IndexedSource(data, _record_refs=True, index=index)
     if fingerprint(source) != obj["physical_digest"] or len(source) != obj["count"] or snapshot(root) != stamp:
         raise ValueError("bundle physical snapshot or count mismatch")
     return source, obj, stamp, assets

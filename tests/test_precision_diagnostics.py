@@ -58,6 +58,10 @@ def test_training_code_does_not_import_development_diagnostics():
             elif isinstance(node, ast.ImportFrom):
                 parent = ".".join(path.parent.relative_to(ROOT).parts)
                 module = resolve_name("." * node.level + (node.module or ""), parent)
+                # The public eval API re-exports the offline checks for existing recipes.
+                if path == package / "eval/pretrain_checks.py" and module == "titaninfra.diagnostics.training_checks":
+                    assert all(alias.name == alias.asname and not alias.name.startswith("_") for alias in node.names)
+                    continue
                 names = [f"{module}.{alias.name}" for alias in node.names]
             else:
                 continue
@@ -77,6 +81,7 @@ import sys
 import titaninfra.monitoring
 assert "titaninfra.diagnostics" not in sys.modules
 import titaninfra.diagnostics.score_drift
+import titaninfra.diagnostics.training_checks
 assert not {"torch", "vllm", "torchtitan", "titaninfra.trainer"}.intersection(sys.modules)
 """,
         ],

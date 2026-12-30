@@ -12,7 +12,7 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config.parallelism import ParallelismConfig
 
 from titaninfra.models.inkling2_loop.flavors import model_registry
-from titaninfra.optimizers.mixed_optimizer import _muon_exclude_patterns, _uses_muon
+from titaninfra.optimizers._muon_selector import _muon_exclude_patterns, _uses_muon
 
 _NATIVE_DENSE = "dist_muon_dense_candidate"
 _NATIVE_EP8_UNEVEN_DENSE = "dist_muon_ep8_uneven_dense_owned_candidate"

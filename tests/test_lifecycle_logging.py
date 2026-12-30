@@ -168,7 +168,7 @@ def test_launcher_identity_preserves_layer_lr_rule_order_after_reload(tmp_path, 
     if task == "rl":
         train = _make_config(train=rl_train(**args)).train
     else:
-        train = make_test_train_config(data_loading="full_preload", **args)
+        train = make_test_train_config(**args)
     identity = resolve_lifecycle(train, inferred_task=task)
     monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
     fields = json.loads(train.model_dump_json())

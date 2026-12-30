@@ -5,9 +5,9 @@ import torch
 
 from examples.rl.inkling2_mini_grpo import build_config
 from tests.conftest import _MUON_DEFAULTS
-from titaninfra.config import Inkling2MTPConfig, RLConfig
+from titaninfra.config import MTPConfig, RLConfig
 from titaninfra.rl.services.inkling2_mtp import _draft_rows
-from titaninfra.rl.services.trainer import TrainerService
+from titaninfra.rl.services.trainer import RLTrainerService
 
 
 @pytest.mark.parametrize(
@@ -45,7 +45,7 @@ def test_mini_rejects_invalid_ep(gpus, ep):
 def test_saturated_mtp_r3_training_mesh(tmp_path, ep, expected, backend):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     recipe = build_mtp_config(mtp=draft, ep=ep, rollout_draft="factory", deterministic_training=True)
     recipe = recipe.model_copy(update={"model": {"ep_backend": backend}})
     restored = RLConfig.model_validate_json(recipe.model_dump_json())
@@ -84,7 +84,7 @@ def test_draft_config_is_separate_from_policy_and_rollout(tmp_path, settings, wi
     disabled = build_config(tmp_path, saturated=True, **settings)
     assert disabled.mtp is None and "mtp" not in disabled.model_dump()
     assert disabled.model_dump_json() == disabled.model_copy(update={"mtp": None}).model_dump_json()
-    config = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    config = MTPConfig(raw_model_path=str(tmp_path))
     assert config.mtp_scale == 0.3
     assert config.anchors_per_microbatch == 4 and config.anchor_chunk_size == 1
     assert all(field.description for field in type(config).model_fields.values())
@@ -103,7 +103,7 @@ def test_draft_config_is_separate_from_policy_and_rollout(tmp_path, settings, wi
 
 @pytest.mark.parametrize("dtype", ["fp16", "fp32"])
 def test_mtp_rejects_non_bf16_target_model(tmp_path, dtype):
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     enabled = build_config(tmp_path, saturated=True, mtp=draft)
     data = enabled.model_dump()
     data["model"]["dtype"] = dtype
@@ -114,12 +114,12 @@ def test_mtp_rejects_non_bf16_target_model(tmp_path, dtype):
 def test_mtp_rejects_vocab_override_at_trainer_construction(tmp_path, monkeypatch):
     from titaninfra.recipes.action import assets
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     enabled = build_config(tmp_path, saturated=True, mtp=draft)
     monkeypatch.setattr(assets, "read_override", lambda path: {"action": True})
 
     with pytest.raises(ValueError, match="original Inkling-2-Mini vocabulary"):
-        TrainerService(enabled, str(tmp_path))
+        RLTrainerService(enabled, str(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -162,7 +162,7 @@ def test_mtp_rejects_vocab_override_at_trainer_construction(tmp_path, monkeypatc
 )
 def test_draft_config_rejects_invalid_or_unrelated_knobs(changes):
     with pytest.raises(ValueError):
-        Inkling2MTPConfig.model_validate({"raw_model_path": "/inputs/mini", **changes})
+        MTPConfig.model_validate({"raw_model_path": "/inputs/mini", **changes})
 
 
 def test_draft_rows_preserve_document_and_finite_behavior_boundaries():
@@ -200,14 +200,14 @@ def test_eight_gpu_mtp_recipe_keeps_the_same_target_and_data(tmp_path, mode):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
     base = build_config(tmp_path, saturated=True)
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path), mtp_scale=0.1, anchors_per_microbatch=8)
+    draft = MTPConfig(raw_model_path=str(tmp_path), mtp_scale=0.1, anchors_per_microbatch=8)
     recipe = build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode)
     assert recipe.mtp == draft
     assert recipe.generator.inkling2_dspark == mode
     assert recipe.model_dump(exclude={"mtp": True, "generator": {"inkling2_dspark"}}) == base.model_dump()
     assert recipe.algorithm.num_loss_chunks == 8 and recipe.mtp.anchor_chunk_size == 1
     assert recipe.resources.global_rollout_pool
-    with pytest.raises(ValueError, match="Inkling2MTPConfig"):
+    with pytest.raises(ValueError, match="MTPConfig"):
         build_mtp_config(tmp_path, mtp=None)
     with pytest.raises(ValueError, match="inkling2_dspark"):
         build_mtp_config(tmp_path, mtp=draft, rollout_draft="unverified")
@@ -216,7 +216,7 @@ def test_eight_gpu_mtp_recipe_keeps_the_same_target_and_data(tmp_path, mode):
 def test_deterministic_training_keeps_sampling_and_draft_choices(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     default = build_mtp_config(tmp_path, mtp=draft, rollout_draft="online")
     enabled = build_mtp_config(tmp_path, mtp=draft, rollout_draft="online", deterministic_training=True)
     assert "deterministic_training" not in default.model_dump()
@@ -339,9 +339,9 @@ def test_mtp_document_cap_reserves_all_anchor_slots_and_preserves_default_receip
     from examples.rl.inkling2_mini_grpo import build_mtp_config
     from titaninfra.rl.inkling2_draft import draft_recipe_sha256
 
-    ordinary = Inkling2MTPConfig(raw_model_path=str(tmp_path), anchors_per_microbatch=8)
+    ordinary = MTPConfig(raw_model_path=str(tmp_path), anchors_per_microbatch=8)
     assert "anchors_per_document" not in ordinary.model_dump()
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path), anchors_per_document=2, anchors_per_microbatch=8)
+    draft = MTPConfig(raw_model_path=str(tmp_path), anchors_per_document=2, anchors_per_microbatch=8)
     assert draft_recipe_sha256(draft) != draft_recipe_sha256(ordinary)
     cfg = build_mtp_config(tmp_path, mtp=draft, max_num_documents=4)
     assert cfg.max_num_documents == 4
@@ -350,7 +350,7 @@ def test_mtp_document_cap_reserves_all_anchor_slots_and_preserves_default_receip
         with pytest.raises(ValueError, match="max_num_documents"):
             build_mtp_config(tmp_path, mtp=draft, max_num_documents=cap)
     with pytest.raises(ValueError, match="anchors_per_document"):
-        Inkling2MTPConfig(raw_model_path=str(tmp_path), anchors_per_document=5)
+        MTPConfig(raw_model_path=str(tmp_path), anchors_per_document=5)
 
 
 @pytest.mark.parametrize(
@@ -366,7 +366,7 @@ def test_mtp_document_cap_reserves_all_anchor_slots_and_preserves_default_receip
 )
 def test_warm_draft_requires_an_absolute_path_and_trusted_manifest(settings):
     with pytest.raises(ValueError, match="warm_start"):
-        Inkling2MTPConfig(raw_model_path="/raw", **settings)
+        MTPConfig(raw_model_path="/raw", **settings)
 
 
 def test_warm_draft_identity_survives_relocation_and_requires_calibrated_online_boot(
@@ -376,12 +376,12 @@ def test_warm_draft_identity_survives_relocation_and_requires_calibrated_online_
     from titaninfra.rl.inkling2_draft import draft_recipe_sha256
 
     def identity(path, pin):
-        return Inkling2MTPConfig(raw_model_path="/raw", warm_start_path=path, warm_start_manifest_sha256=pin)
+        return MTPConfig(raw_model_path="/raw", warm_start_path=path, warm_start_manifest_sha256=pin)
 
     warm = identity("/source", "a" * 64)
     assert draft_recipe_sha256(warm) == draft_recipe_sha256(identity("/relocated", "a" * 64))
     assert draft_recipe_sha256(warm) != draft_recipe_sha256(identity("/source", "b" * 64))
-    assert draft_recipe_sha256(warm) != draft_recipe_sha256(Inkling2MTPConfig(raw_model_path="/raw"))
+    assert draft_recipe_sha256(warm) != draft_recipe_sha256(MTPConfig(raw_model_path="/raw"))
     assert build_mtp_config(tmp_path, mtp=warm).generator.inkling2_dspark is None
     assert build_mtp_config(tmp_path, mtp=warm, rollout_draft="factory").generator.inkling2_dspark == "factory"
     train_only = build_mtp_config(tmp_path, mtp=warm).model_dump()
@@ -401,14 +401,14 @@ def test_warm_draft_identity_survives_relocation_and_requires_calibrated_online_
     for invalid in ("C" * 64, "c" * 63, 123):
         with pytest.raises(ValueError, match=field):
             RLConfig.model_validate(train_only | {"generator": train_only["generator"] | {field: invalid}})
-    ordinary = build_mtp_config(tmp_path, mtp=Inkling2MTPConfig(raw_model_path="/raw"), rollout_draft="online")
+    ordinary = build_mtp_config(tmp_path, mtp=MTPConfig(raw_model_path="/raw"), rollout_draft="online")
     assert field not in ordinary.model_dump()["generator"]
     with pytest.raises(ValueError, match=field):
         RLConfig.model_validate(train_only | {"mtp": ordinary.mtp.model_dump()})
 
 
 def test_64_anchor_budget_keeps_independent_chunk_and_document_caps(tmp_path):
-    draft = Inkling2MTPConfig(
+    draft = MTPConfig(
         raw_model_path=str(tmp_path),
         anchors_per_microbatch=64,
         anchor_chunk_size=32,
@@ -424,7 +424,7 @@ def test_64_anchor_budget_keeps_independent_chunk_and_document_caps(tmp_path):
 def test_verification_cap_never_reconfigures_draft_training(tmp_path, mode):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path), anchors_per_microbatch=64, anchor_chunk_size=4)
+    draft = MTPConfig(raw_model_path=str(tmp_path), anchors_per_microbatch=64, anchor_chunk_size=4)
     base = build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode)
     capped = build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode, dspark_verify_cap=1)
     assert capped.generator.inkling2_dspark_verify_cap == 1
@@ -438,7 +438,7 @@ def test_verification_cap_never_reconfigures_draft_training(tmp_path, mode):
 def test_independent_mtp_loss_probe_is_separate_from_auto_logging(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     data = build_mtp_config(tmp_path, mtp=draft).model_dump()
     name = "inkling2_mtp_loss_probe"
     probes = data["train"]["logging"].setdefault("rl", {})
@@ -455,7 +455,7 @@ def test_independent_mtp_loss_probe_is_separate_from_auto_logging(tmp_path):
 def test_first_forward_probe_is_opt_in_and_requires_mini_mtp_determinism(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
     data = base.model_dump()
     probes = data["train"]["logging"].setdefault("rl", {})
@@ -474,7 +474,7 @@ def test_first_forward_probe_is_opt_in_and_requires_mini_mtp_determinism(tmp_pat
 def test_decode_split_never_changes_the_mtp_training_recipe(tmp_path, mode):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     stock = build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode)
     trial = build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode, single_decode_split=True)
     assert trial.generator.inkling2_single_decode_split is True
@@ -486,7 +486,7 @@ def test_decode_split_never_changes_the_mtp_training_recipe(tmp_path, mode):
 def test_mini_ep8_runtime_probe_uses_the_allocated_rank_count(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, ep=8, deterministic_training=True)
     config = base.model_copy(
         update={
@@ -508,7 +508,7 @@ def test_muon_expert_probe_requires_the_supported_training_recipe(tmp_path):
 
     base = build_mtp_config(
         tmp_path,
-        mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path)),
+        mtp=MTPConfig(raw_model_path=str(tmp_path)),
         deterministic_training=True,
     )
     key = "inkling2_muon_expert_probe"
@@ -549,7 +549,7 @@ def test_public_router_probe_requires_forward_probe(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
     from titaninfra.rl.services.inkling2_mtp import OnlineDraft
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
     assert "inkling2_router_probe" not in base.model_dump()["train"]["logging"].get("rl", {})
     with pytest.raises(ValueError, match="requires.*forward_probe"):
@@ -560,7 +560,7 @@ def test_public_mix_probe_requires_router_probe(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
     from titaninfra.rl.services.inkling2_mtp import OnlineDraft
 
-    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    draft = MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
     assert "inkling2_mix_probe" not in base.model_dump()["train"]["logging"].get("rl", {})
     with pytest.raises(ValueError, match="requires.*router_probe"):

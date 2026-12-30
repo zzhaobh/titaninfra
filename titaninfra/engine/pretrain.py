@@ -5,7 +5,6 @@ checkpoint setup, metrics, and optional hooks, then executes the training loop.
 Text streams select Pretrain, messages select SFT, and mixed streams select CPT."""
 
 import dataclasses
-import importlib
 import importlib.util
 import json
 import logging
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from titaninfra.config.schedule import resolve_schedule, validate_model_schedule
 from titaninfra.engine._pretrain_helpers import (
+    _resolve_training_execution,
     apply_calibration_schedule,
     build_and_inject_data_metrics,
     build_torchtitan_trainer_config,
@@ -27,6 +27,7 @@ from titaninfra.utils.wandb import setup_wandb_env
 
 if TYPE_CHECKING:
     from titaninfra.config import TrainConfig
+    from titaninfra.engine.train_step import OfflineTrainer
     from titaninfra.trainer import TrainResult
 
 logger = logging.getLogger(__name__)
@@ -49,16 +50,19 @@ def _log_worker_stats(trainer) -> None:
     in-flight peaks, the per-task timings and the budget consumption, so a run
     can be checked for core oversubscription or an unbalanced pipeline.
     """
-    loader = getattr(trainer, "dataloader", None)
-    stats = getattr(loader, "worker_stats", None)
-    if not callable(stats):
-        return
-    snapshot = stats()
-    if not snapshot:
-        return
     import os
 
     if os.environ.get("RANK", "0") != "0":
+        return
+
+    from titaninfra.checkpointing.grain import GrainPhases
+
+    loader = trainer.dataloader
+    if isinstance(loader, GrainPhases):
+        snapshot = {"calibration": loader.calibration.worker_stats, "main": loader.main.worker_stats}
+    else:
+        snapshot = loader.worker_stats
+    if not snapshot:
         return
     try:
         logger.info("DATA_PIPELINE_STATS=%s", json.dumps(snapshot, sort_keys=True))
@@ -96,50 +100,86 @@ def check_grain_runtime():
             raise RuntimeError(f"Missing or shadowed {name}: found {origin}, expected {path}. Check PYTHONPATH.")
 
 
-def _wire_grain_loss(trainer, train_weighted: bool, eval_weighted: bool | None) -> None:
+def _wrap_weighted_loss(loss):
     """Keep TorchTitan's bound head on the outer chunked loss."""
     from torchtitan.components.loss import ChunkedLossWrapper
 
     from titaninfra.data.loss import WeightedCELoss
 
-    loss = trainer.engine.loss_fn
     if isinstance(loss, ChunkedLossWrapper):
-        if (train_weighted or eval_weighted) and not isinstance(loss.loss_fn, WeightedCELoss):
+        if not isinstance(loss.loss_fn, WeightedCELoss):
             loss.loss_fn = WeightedCELoss(loss.loss_fn)
-    elif train_weighted and not isinstance(loss, WeightedCELoss):
-        trainer.engine.loss_fn = loss = WeightedCELoss(loss)
+        return loss
+    return loss if isinstance(loss, WeightedCELoss) else WeightedCELoss(loss)
+
+
+def _wire_grain_loss(trainer, train_weighted: bool, eval_weighted: bool | None) -> None:
+    if train_weighted:
+        trainer.engine.loss_fn = _wrap_weighted_loss(trainer.engine.loss_fn)
     if eval_weighted is not None:
-        if eval_weighted and not isinstance(loss, (WeightedCELoss, ChunkedLossWrapper)):
-            loss = WeightedCELoss(loss)
-        trainer.validator.loss_fn = loss
+        loss = trainer.engine.loss_fn
+        trainer.validator.loss_fn = _wrap_weighted_loss(loss) if eval_weighted else loss
+
+
+def _wire_stream_loss(trainer, train_ids: tuple[str, ...], eval_ids: tuple[str, ...]) -> None:
+    """Enable unreduced main CE separately for each monitored split."""
+    if train_ids:
+        trainer.engine.loss_fn = _wrap_weighted_loss(trainer.engine.loss_fn)
+    if eval_ids:
+        trainer.validator.loss_fn = _wrap_weighted_loss(trainer.validator.loss_fn)
+
+
+def _bind_offline_mtp(trainer: "OfflineTrainer", train: "TrainConfig", *, monitor: bool) -> bool:
+    """Bind the requested objective after main CE and report whether its metrics are active."""
+    from titaninfra.config.mtp import validate_prediction_updates
+    from titaninfra.engine._pretrain_helpers import bind_builtin_mtp, bind_mini_mtp_metrics
+    from titaninfra.monitoring.mtp_builtin import bind_builtin_mtp_metrics
+
+    if train.mtp.detached:
+        bind_metrics = bind_mini_mtp_metrics
+    else:
+        validate_prediction_updates(train, trainer.engine.model_parts[0], rl=False)
+        bind_builtin_mtp(trainer, mtp_scale=train.mtp.mtp_scale)
+        bind_metrics = bind_builtin_mtp_metrics
+    return monitor and bind_metrics(trainer)
 
 
 def run_train(
-    model_config, train_config, streams: list, hf_ckpt_path: str | None = None,
-    task_name: str | None = None, _batch_validator=None, *, _binding=None,
+    model_config, train_config: "TrainConfig", streams: list, hf_ckpt_path: str | None = None,
+    task_name: str | None = None, _batch_validator=None, *, _binding=None, _trainer: "OfflineTrainer | None" = None,
 ) -> "TrainResult":
     return _launch(model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator,
-                   _binding=_binding)
+                   _binding=_binding, _trainer=_trainer)
 
 
-def _launch(model_config, train_config: "TrainConfig", streams, hf_ckpt_path=None, task_name=None,
-            _batch_validator=None, *, mini_mode=None, _binding=None):
+def _launch(
+    model_config, train_config: "TrainConfig", streams, hf_ckpt_path=None, task_name=None,
+    _batch_validator=None, *, mini_mode=None, _binding=None, _trainer: "OfflineTrainer | None" = None,
+) -> "TrainResult":
     if sys.version_info < (3, 12):  # noqa: UP036 - source checkouts can bypass pip
         raise RuntimeError("TitanInfra requires Python >=3.12")
     from titaninfra.config._dist_muon import resolve_dist_muon_ctas, validate_muon_layout
     from titaninfra.config._execution import resolve_execution
-    from titaninfra.config._kernels import validate_kernel_selection
+    from titaninfra.config._kernels import moonvit_sdpa_targets, validate_kernel_selection
     from titaninfra.config._moe_balance import validate_bias_schedule
     from titaninfra.config._pipeline import validate_pipeline_batch
     from titaninfra.config._regions import validate_activation_offload_device, validate_region_training
     from titaninfra.planning.admission import bind_report
+    from titaninfra.planning.inputs import resolve_grain_training
 
     if train_config.receives_rollouts:
         raise ValueError("Ordinary training cannot consume an RL rollout configuration")
+    train_config = resolve_grain_training(train_config, streams)
+    _validate_lora_initialization(model_config, train_config, hf_ckpt_path)
+    if getattr(train_config, "mtp", None) is not None:
+        from titaninfra.config.mtp import validate_mtp, validate_mtp_assets
+
+        validate_mtp(model_config, train_config, train_config.mtp, streams=streams)
+        validate_mtp_assets(train_config.mtp, train=train_config, hf_ckpt_path=hf_ckpt_path)
     validate_muon_layout(train_config, model_config)
     world = worker_world_size()
     if _binding is None:
-        _binding = bind_report(model=model_config, train=train_config, world_size=world)
+        _binding = bind_report(model=model_config, train=train_config, streams=streams, world_size=world)
     _admitted, plan_sha256 = _binding or (None, None)
     resolve_dist_muon_ctas(train_config, model_config)
     optimizer = train_config.optimizer
@@ -150,6 +190,8 @@ def _launch(model_config, train_config: "TrainConfig", streams, hf_ckpt_path=Non
     validate_pipeline_batch(model_config, train_config, world_size=world)
     validate_region_training(model_config, train_config)
     validate_kernel_selection(model_config, train_config)
+    if moonvit_sdpa_targets(model_config) and _infer_stage(streams) != "sft":
+        raise ValueError("MoonViTSDPA requires ordinary SFT with message streams only")
     validate_activation_offload_device(model_config)
     if optimizer.name == "AdamW" and optimizer.adamw_moment_cpu_offload_fraction:
         import torch
@@ -171,9 +213,22 @@ def _launch(model_config, train_config: "TrainConfig", streams, hf_ckpt_path=Non
     if mini_mode is not None:
         _validate_mini(model_config, train_config, streams, hf_ckpt_path, mini_mode)
     if train_config.uses_grain:
-        from titaninfra.config._grain import validate_grain_decoder
+        from titaninfra.config._grain import (
+            uses_grain_record_batches,
+            validate_grain_decoder,
+            validate_grain_record_batch,
+        )
 
-        validate_grain_decoder(model_config, train_config, world_size=world)
+        validate_grain_decoder(model_config, train_config, world_size=world, streams=streams)
+        if model_config.pp > 1:
+            from titaninfra.config._pipeline import validate_grain_pipeline_streams
+
+            validate_grain_pipeline_streams(streams, weighted=False)
+        if uses_grain_record_batches(train_config, streams):
+            from titaninfra.planning.mesh import resolve_mesh
+
+            mesh = resolve_mesh(model_config, None, world)
+            validate_grain_record_batch(model_config, train_config, streams, dp=mesh.dp)
         check_grain_runtime()
     elif train_config.data_loading != "full_preload":
         raise ValueError(f"unknown data_loading: {train_config.data_loading!r}")
@@ -206,7 +261,7 @@ def _launch(model_config, train_config: "TrainConfig", streams, hf_ckpt_path=Non
             output.persist()
         return _run_train(model_config, train_config, streams, hf_ckpt_path, task_name,
                           _batch_validator=_batch_validator, _run_output=output, mini_mode=mini_mode,
-                          model_spec=model_spec, _admitted=_admitted)
+                          model_spec=model_spec, _admitted=_admitted, _trainer=_trainer)
 
 
 def _verify_admitted_mesh(output, engine, candidate):
@@ -239,6 +294,33 @@ def _verify_kernel_overrides(trainer, model_config, output):
         output.persist()
 
 
+def _validate_lora_initialization(model, train, hf_ckpt_path: str | None) -> None:
+    """Keep the frozen base independent from any automatic or explicit adapter resume."""
+    if getattr(model, "lora", None) is None:
+        return
+    from titaninfra.config.lora import validate_lora_checkpoint
+
+    validate_lora_checkpoint(train)
+    base = train.initial_load_path or hf_ckpt_path
+    if not base:
+        raise ValueError("model.lora requires the original base via train.initial_load_path or hf_ckpt_path")
+    hf = train.initial_load_in_hf if train.initial_load_path else _is_hf_path(str(base))
+    if train.initial_load_model_only is False or (not hf and train.initial_load_model_only is None):
+        raise ValueError("model.lora requires train.initial_load_model_only=True for the original base")
+
+
+def _verify_lora(trainer, model_config, train_config, output):
+    if model_config.lora is not None:
+        from titaninfra.lora import audit_lora_engine
+
+        output.state["lora"] = audit_lora_engine(
+            trainer.engine, model_config.lora, freeze_params=train_config.freeze_params,
+        )
+        binding = trainer.engine.checkpointer.lora_binding
+        output.state["lora"].update(binding_sha256=binding.sha256, base_sha256=binding.base_sha256)
+        output.persist()
+
+
 def _wire_custom_kernels(trainer, model_config):
     """Verify actual rank-local targets before starting experiment loggers."""
     if not getattr(model_config, "kernel_impls", None):
@@ -256,7 +338,7 @@ def _wire_custom_kernels(trainer, model_config):
 
 def _validate_mini(m, t: "TrainConfig", streams, hf_ckpt_path, mode):
     from titaninfra.config import ResolutionPolicy
-    from titaninfra.config.data import validate_scheduling_combination, validate_streams_mixing_mode
+    from titaninfra.config.data import validate_scheduling_combination
     from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
 
     world, _ = resolve_data_parallel(m, world_size=worker_world_size())
@@ -264,21 +346,23 @@ def _validate_mini(m, t: "TrainConfig", streams, hf_ckpt_path, mode):
     scratch = mode == "scratch"
     pretrain = mode == "pretrain"
     sft = mode in ("sft", "vision-sft")
-    if not (scratch or pretrain or sft) or len(streams) != 1:
-        raise ValueError("expected a Mini Grain mode with one stream")
-    stream = streams[0]
+    if not (scratch or pretrain or sft) or not streams:
+        raise ValueError("expected a Mini Grain mode with at least one stream")
     policy = ResolutionPolicy(min_pixels=1, max_pixels=4096**2) if mode == "vision-sft" else None
     if not (
         m.name == "inkling2_loop/Mini" and m.freeze_expert_bias is (not scratch)
         and (m.attn_backend, m.attn_mask_type) == ("flex", "block_causal")
         and (m.dtype, m.param_dtype, m.ac_mode) == ("bf16", "fp32", "full")
         and not (m.compile or t.moe_bias_schedule or t.use_torchtitan_npu or m.use_mxfp8)
-        and m.moe_top_k is None and m.lora_rank is None
-        and t.uses_grain and not t.val_streams and stream.remote is None
-        and stream.family == stream.tokenizer_name == m.family
-        and stream.data_type == ("messages" if sft else "text")
-        and stream.pack_strategy.value == ("full_sample" if sft else "hard_truncate")
-        and stream.add_bos_eos is (not sft) and stream.resolution_policy == policy
+        and m.moe_top_k is None and m.lora is None
+        and t.uses_grain and not t.val_streams
+        and all(
+            stream.remote is None and stream.family == stream.tokenizer_name == m.family
+            and stream.data_type == ("messages" if sft else "text")
+            and stream.pack_strategy.value == ("full_sample" if sft else "hard_truncate")
+            and stream.add_bos_eos is (not sft) and stream.resolution_policy == policy
+            for stream in streams
+        )
         and (t.local_batch_size, t.seq_len) == (1, 2048) and t.global_batch_size in (-1, world)
         and (t.steps, t.scheduler.warmup_steps) == ((15, 3) if sft else (20, 5))
         and t.chunked_loss and t.loss_num_chunks == 8
@@ -287,7 +371,7 @@ def _validate_mini(m, t: "TrainConfig", streams, hf_ckpt_path, mode):
         and (optimizer.beta1, optimizer.beta2, optimizer.eps, optimizer.weight_decay) == (0.9, 0.95, 1e-8, 0.1)
         and t.max_grad_norm == 1.0
         and (t.scheduler.min_lr_ratio, t.scheduler.name) == (0.1, "cosine")
-        and (t.seed, t.shuffle_seed, t.shuffle, t.num_workers) == (42, 42, True, 1)
+        and (t.seed, t.shuffle_seed, t.shuffle) == (42, 42, True)
         and t.ckpt_interval == (10 if pretrain else 100) and t.keep_latest_k == 2
         and t.enable_first_step_checkpoint is (not pretrain) and t.async_checkpoint == "disabled"
         and not (t.last_save_model_only or t.last_save_in_hf)
@@ -296,12 +380,11 @@ def _validate_mini(m, t: "TrainConfig", streams, hf_ckpt_path, mode):
         and t.initial_load_in_hf is (not scratch)
     ):
         raise ValueError(f"expected the Mini Grain {mode} recipe with one local batch per data rank")
-    validate_streams_mixing_mode(streams)
     validate_scheduling_combination(streams, t)
 
 
 def _log_training_start(model_config, train_config):
-    auto = getattr(train_config, "uses_grain", False) and "steps" not in train_config.model_fields_set
+    auto = "steps" not in train_config.model_fields_set
     steps = "待规划" if auto else train_config.steps
     logger.info(
         f"开始训练：模型={model_config.name}，步数={steps}，"
@@ -322,6 +405,75 @@ def _resume_metrics(train, setup, *, selection=None):
     return bool(train.resume_from) or (initial_dcp and not train.initial_load_model_only)
 
 
+def _offline_draft_target(selection, source, recovery):
+    """Use the loaded HF source on step zero and its sealed identity on continuation."""
+    if not source:
+        raise ValueError("draft_only requires a frozen HF target")
+    path = Path(source).resolve(strict=True)
+    pin = getattr(recovery, "draft_target_sha256", None)
+    if selection.info is None:
+        if not (selection.hf and selection.model_only and selection.path == path):
+            raise ValueError("draft_only requires a fresh HF target or its full Grain continuation")
+    else:
+        saved = selection.info["schedule"].get("draft_target_sha256")
+        if not saved or (pin is not None and pin != saved):
+            raise ValueError("draft_only frozen target differs from the selected Grain checkpoint")
+        pin = saved
+    return path, pin
+
+
+def _export_grain_model(trainer, train: "TrainConfig", *, source: Path, target: Path) -> None:
+    """Publish the final HF model and its optional decoder as one directory."""
+    import tempfile
+    from contextlib import ExitStack
+
+    from titaninfra.checkpointing.hf import export_live_hf
+
+    engine = trainer.engine
+    group = trainer.dataloader.group
+    paired = train.mtp is not None and train.mtp.detached
+    offline = getattr(train.mtp, "draft_only", False)
+
+    def check():
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+        if paired != (getattr(engine, "mini_draft", None) is not None):
+            raise ValueError("Grain export requires the configured detached decoder on every rank")
+        if offline:
+            engine._frozen_draft_target()
+        return target.resolve(), engine.num_completed_steps, paired, offline
+
+    destination, step, paired, offline = group.agree(check)
+    with ExitStack() as stack:
+        def stage():
+            folder = tempfile.TemporaryDirectory(prefix=".export-", dir=destination.parent)
+            return Path(stack.enter_context(folder))
+
+        root = group.leader(stage)
+        if offline:
+            from titaninfra.speculative.checkpoint import save_draft_only_for_hf
+
+            save_draft_only_for_hf(
+                root / "draft", engine.mini_draft, hf_path=source,
+                target_snapshot_sha256=engine.draft_target_sha256, consumed_steps=step,
+                target_inventory=engine.draft_target_inventory,
+            )
+        else:
+            hf_path = root / "hf"
+            export_live_hf(engine, hf_path=hf_path, source=source, dtype=train.export_dtype)
+            if paired:
+                from titaninfra.speculative.checkpoint import save_sft_draft_for_hf
+
+                save_sft_draft_for_hf(root / "draft", engine.mini_draft, hf_path=hf_path, step=step)
+
+        def publish():
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(destination)
+            root.rename(destination)
+
+        group.leader(publish)
+
+
 def _run_train(
     model_config,
     train_config,
@@ -334,6 +486,7 @@ def _run_train(
     mini_mode=None,
     model_spec=None,
     _admitted=None,
+    _trainer: "OfflineTrainer | None" = None,
 ) -> "TrainResult":
     """Run train."""
     for stream in (*streams, *(getattr(train_config, "val_streams", None) or ())):
@@ -376,7 +529,7 @@ def _run_train(
     if train_config.data_loading == "full_preload":
         return _run_torchtitan_token_backend(
             model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator,
-            _run_output, model_spec, hf_assets_path, stage, _admitted=_admitted,
+            _run_output, model_spec, hf_assets_path, stage, _admitted=_admitted, _trainer=_trainer,
         )
     # Grain resolves seeds, automatic resumes and source migrations in select().
     # Do not scan the output or infer random initialization before rank agreement.
@@ -388,18 +541,30 @@ def _run_train(
     from dataclasses import replace
 
     from titaninfra.checkpointing.grain import discover, select
+    from titaninfra.config._dist_muon import saved_matrix_layout
+
+    lora_base = None
+
+    def selected_setup(choice):
+        if lora_base is None:
+            return choice.setup(ckpt_setup)
+        return choice.setup(ckpt_setup, lora_base=lora_base)
 
     def choose():
+        nonlocal lora_base
         initial = train_config.initial_load_path or hf_ckpt_path
-        choice = select(train_config, replace(
+        source = replace(
             ckpt_setup, initial_load_path=initial,
             initial_load_in_hf=(train_config.initial_load_in_hf if train_config.initial_load_path
                                 else bool(initial and _is_hf_path(initial))),
-        ))
+        )
+        if model_config.lora is not None:
+            lora_base = source
+        choice = select(train_config, source)
         if mini_mode and choice.path is not None and not choice.info:
             if not (choice.hf and train_config.initial_load_in_hf):
                 raise ValueError(f"Mini {mini_mode} requires a full Grain checkpoint")
-        validate_initial_checkpoint(choice.setup(ckpt_setup))
+        validate_initial_checkpoint(selected_setup(choice))
         return choice
 
     if train_config.resume_from and not train_config.logging.save_weights:
@@ -420,9 +585,31 @@ def _run_train(
                 member.owner, member.epoch, member.generation, identity.plan_sha256, identity.membership_slot
             )
         selection = discover(choose, writer=writer)
-    ckpt_setup = selection.setup(ckpt_setup)
+    ckpt_setup = selected_setup(selection)
     ckpt_subdir = ckpt_setup.ckpt_subdir
     dump_folder = ckpt_setup.dump_folder
+    offline = getattr(getattr(train_config, "mtp", None), "draft_only", False)
+    target_options = {}
+    if train_config.last_save_in_hf or offline:
+        from titaninfra.convert import _check_output
+        from titaninfra.engine._pretrain_helpers import _validate_hf_checkpoint_files
+
+        hf_source = train_config.initial_load_path or hf_ckpt_path
+        if train_config.initial_load_path and not train_config.initial_load_in_hf:
+            hf_source = hf_ckpt_path
+        if not hf_source:
+            raise ValueError("Grain final HF export needs the original HF model with its config and tokenizer")
+        _validate_hf_checkpoint_files(str(hf_source))
+        if offline:
+            source, pin = _offline_draft_target(selection, hf_source, getattr(_admitted, "recovery", None))
+            target_options = dict(draft_target=source, draft_target_sha256=pin)
+    if train_config.last_save_in_hf:
+        if model_config.pp != 1 or selection.writer is not None:
+            raise ValueError("Live HF export requires one model part and a fixed training group")
+        export_root = Path(dump_folder) / "export"
+        if export_root.exists() or export_root.is_symlink():
+            raise FileExistsError(export_root)
+        _check_output(export_root, Path(hf_source))
     if selection.path is None:
         log_random_initialization(stage, Path(dump_folder) / ckpt_subdir)
     else:
@@ -453,6 +640,8 @@ def _run_train(
 
     load = grain.data_loaders if mini_mode else grain.loaders
     options = grain.resume_options(selection.data, train_config)
+    if not mini_mode and not hf_ckpt_path:
+        options["source"] = selection
     if _admitted is not None:
         from titaninfra.planning.admission import bind_grain_target
 
@@ -462,9 +651,16 @@ def _run_train(
     dataloader_cfg, validator_cfg = load(
         streams, train_config, model_config, spec=model_spec, path=hf_assets_path,
         dump_folder=dump_folder,
+        distributed=True,
         **options,
     )
 
+    # Only a full restart inherits the previous execution layout. Resolve
+    # once with the worker's device, model and actual input signature.
+    execution = _resolve_training_execution(
+        model_config, train_config, model_spec, streams=dataloader_cfg.streams, weighted=dataloader_cfg.weighted,
+        saved_schedule=selection.info["schedule"] if selection.info is not None and not selection.model_only else None,
+    )
     trainer_cfg = build_torchtitan_trainer_config(
         model_spec=model_spec,
         hf_assets_path=hf_assets_path,
@@ -473,20 +669,28 @@ def _run_train(
         validator_cfg=validator_cfg,
         train_config=train_config,
         model_config=model_config,
+        execution=execution,
         ckpt_setup=ckpt_setup,
+        saved_matrix_layout=saved_matrix_layout(selection.info) if not selection.model_only else None,
         ckpt_dir=ckpt_subdir,
-        build_quantization_config_fn=_build_quantization_config,
         run_paths=_run_output.paths,
     )
 
     _log_training_start(model_config, train_config)
 
-    trainer_cfg.checkpointer.initial_load_model_only = selection.model_only
-    trainer = grain.build(trainer_cfg, train_config, _run_output, selection)
+    trainer_cfg.checkpointer.initial_load_model_only = lora_base is not None or selection.model_only
+    trainer = grain.build(
+        trainer_cfg, train_config, _run_output, selection, model_config=model_config, trainer=_trainer,
+        execution=execution,
+        draft_optimizer=_admitted.draft_optimizer if _admitted is not None else None,
+        **target_options,
+    )
     _run_output.trainer = trainer
     if _admitted is not None:
         _verify_admitted_mesh(_run_output, trainer.engine, _admitted)
+    _verify_kernel_overrides(trainer, model_config, _run_output)
     _wire_custom_kernels(trainer, model_config)
+    _verify_lora(trainer, model_config, train_config, _run_output)
     if hasattr(_run_output, "initialize_experiment"):
         _run_output.initialize_experiment(train_config)
     trainer._monitoring_attempt = getattr(getattr(_run_output, "identity", None), "attempt", 1)
@@ -496,9 +700,6 @@ def _run_train(
 
         bind_engine_evidence(_run_output, trainer.engine, grain=True)
         _run_output.stack.callback(_run_output.checkpoint_evidence.deactivate)
-    if policy.has_metrics and hasattr(trainer, "metrics_processor"):
-        _run_output.connect_metrics()
-
     if _batch_validator is not None:
         trainer._batch_validator = _batch_validator
 
@@ -506,14 +707,26 @@ def _run_train(
         trainer, dataloader_cfg.weighted,
         validator_cfg.dataloader.weighted if validator_cfg is not None else None,
     )
+    train_ids = getattr(dataloader_cfg, "stream_loss_ids", ())
+    eval_ids = getattr(validator_cfg.dataloader, "stream_loss_ids", ()) if validator_cfg is not None else ()
+    _wire_stream_loss(trainer, train_ids, eval_ids)
+    if getattr(train_config, "mtp", None) is not None:
+        active = _bind_offline_mtp(trainer, train_config, monitor=policy.metrics.enabled)
+        if policy.metrics.enabled and not active:
+            raise RuntimeError("Grain MTP metrics require an active prediction objective")
+    if policy.has_metrics and hasattr(trainer, "metrics_processor"):
+        _run_output.connect_metrics()
 
     if train_config.chunked_loss:
         logger.info(
             f"已启用分块 CE loss（upstream ChunkedLossWrapper，num_chunks={train_config.loss_num_chunks}）"
         )
 
-    setup_training_hooks(trainer, train_config, model_config=model_config)
+    if not offline:
+        setup_training_hooks(trainer, train_config, model_config=model_config)
     build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
+    if model_config.moe_aux_loss_coeff:
+        _run_output.record_loss_execution()
     logger.info("Grain target=%s main_steps=%s", trainer.dataloader.target, trainer.dataloader.main_steps)
 
     if policy.wandb:
@@ -532,17 +745,42 @@ def _run_train(
 
     def _load_then_barrier(*args, **kwargs):
         result = trainer.transaction.load(_original_ckpt_load, *args, **kwargs)
-        from titaninfra.checkpointing.grain import peek, require
+        from titaninfra.checkpointing.grain import GrainPhases, peek, require
 
         trainer.dataloader.group.agree(lambda: trainer.transaction.validate(result))
+        if offline:
+            from titaninfra.speculative.checkpoint import verify_target_inventory
+
+            if not result:
+                raise ValueError("draft_only requires a loaded frozen target")
+            trainer.dataloader.group.leader(lambda: verify_target_inventory(
+                target_options["draft_target"], target_inventory=trainer.engine.draft_target_inventory,
+                expected_sha256=trainer.engine.draft_target_sha256,
+            ))
         if selection.info:
             require(peek(trainer) == selection.info["next"])
             if _admitted is not None and _admitted.recovery is not None:
                 from titaninfra.planning.admission import verify_grain_step
 
                 trainer.dataloader.group.agree(lambda: verify_grain_step(_admitted, selection, trainer.dataloader))
-        trainer.dataloader.group.agree(lambda: grain.check(trainer))
+        elif train_config.mtp is not None and train_config.mtp.warm_start_path is not None:
+            from titaninfra.engine.inkling2_mtp import warm_start_grain_draft
+
+            warm_start_grain_draft(trainer.engine, selection, loaded=result)
+
+        def loaded_state():
+            # Train IDs are in GrainLoader's preflight vote. The validation
+            # loader is lazy, so agree on its ordered IDs before step one.
+            step = grain.check(trainer)
+            return (step, eval_ids) if eval_ids else step
+
+        trainer.dataloader.group.agree(loaded_state)
         torch.distributed.barrier()
+        loader = trainer.dataloader
+        if isinstance(loader, GrainPhases):
+            loader = loader.main
+        _run_output.record_stream_exposure("start")
+        _run_output.record_mix_unit(loader.mix_unit)
         if result:
             _run_output.checkpoint_loaded()
         logger.info("Phase 2 barrier: all ranks finished checkpoint load")
@@ -552,6 +790,15 @@ def _run_train(
 
     trainer.train()
     trainer.dataloader.group.agree(lambda: grain.check(trainer, finish=True))
+    _run_output.record_stream_exposure("finish")
+    if train_config.last_save_in_hf:
+        _export_grain_model(trainer, train_config, source=Path(hf_source), target=export_root)
+        _run_output.state["final_export"] = {
+            "step": trainer.engine.num_completed_steps,
+            "hf": str(target_options["draft_target"] if offline else export_root / "hf"),
+            "draft": str(export_root / "draft") if train_config.mtp and train_config.mtp.detached else None,
+        }
+        _run_output.persist()
     if policy.metrics.enabled:
         _log_worker_stats(trainer)
 
@@ -562,6 +809,68 @@ def _run_train(
         steps=trainer.config.training.steps,
         model_name=model_config.name,
     )
+
+
+def _preload_ownership(engine):
+    """Verify the root assignment on the tensors remaining after parallelization."""
+    parts = engine.model_parts
+    root = parts[0]._target_ownership
+    local = root
+    if engine.parallelism_context.pp_enabled:
+        import torch.distributed as dist
+        from torchtitan.components.checkpointer.utils import canonical_fqn
+
+        mesh = engine.parallelism_context.get_mesh("pp")
+        names = tuple(
+            canonical_fqn(name) for part in parts for name, _ in part.named_parameters(remove_duplicate=False)
+        )
+        stages = [None] * mesh.size()
+        dist.all_gather_object(stages, names, group=mesh.get_group())
+        local = root.for_stage(stages, mesh.get_local_rank())
+    local.bind_optimizer(parts, engine.optim)
+    return root, local
+
+
+def _preload_quota_schedule(model, train, streams, setup, assets, *, dp, gas, global_bs):
+    """Identify the saved sampler before deriving the training and LR horizon."""
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+
+    from titaninfra.checkpointing.preload import quota_resume
+    from titaninfra.data.preload_quota import build_quota_plan
+    from titaninfra.data.sft_utils import load_hf_tokenizer
+    from titaninfra.data.token_dataloader import compute_repeat_plan, load_stream_rows
+
+    saved = quota_resume(setup, train)
+    if saved.legacy and streams[0].choose is not None:
+        if saved.requested_steps is None:
+            raise ValueError("Legacy full_preload choose was a row weight. Supply the original steps to resume.")
+        return train, None, saved.version
+
+    tokenizer = HuggingFaceTokenizer
+    if model.family == "inkling2_loop":
+        from titaninfra.data.inkling2_tokenizer import Inkling2Tokenizer
+
+        tokenizer = Inkling2Tokenizer
+    elif model.family in ("kimi_vl", "kimi_k2_7"):
+        from titaninfra.data.auto_fallback_tokenizer import AutoFallbackTokenizer
+
+        tokenizer = AutoFallbackTokenizer
+    text = tokenizer.Config().build(tokenizer_path=assets)
+    messages = load_hf_tokenizer(assets) if any(s.data_type == "messages" for s in streams) else None
+    options = dict(seq_len=train.seq_len, shuffle=train.shuffle, shuffle_seed=train.shuffle_seed)
+    if saved.legacy:
+        steps, _ = compute_repeat_plan(
+            [load_stream_rows(s) for s in streams], streams, text, messages,
+            local_batch_size=train.local_batch_size, gas=gas, dp_world_size=dp, **options,
+        )
+        return train.model_copy(update={"steps": steps}), None, saved.version
+
+    plan = build_quota_plan(
+        list(streams), text, messages, global_batch_size=global_bs,
+        preserve_mtp_targets=train.mtp is not None, **options,
+    )
+    saved.validate(steps=plan.steps, digest=plan.digest)
+    return train.model_copy(update={"steps": plan.steps}), plan, saved.version
 
 
 def _run_torchtitan_token_backend(
@@ -577,62 +886,26 @@ def _run_torchtitan_token_backend(
     stage,
     *,
     _admitted=None,
-):
-    """Run general pipeline training through TitanInfraTrainer and TokenTextDataLoader."""
-    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    _trainer: "OfflineTrainer | None" = None,
+) -> "TrainResult":
+    """Run general pipeline training through OfflineTrainer and TokenTextDataLoader."""
     from torchtitan.components.validator import Validator
 
-    from titaninfra.config._pipeline import resolve_dp_degree, validate_pipeline_batch
-    from titaninfra.data.sft_utils import load_hf_tokenizer
-    from titaninfra.data.token_dataloader import (
-        TokenTextDataLoader,
-        compute_repeat_plan,
-        load_stream_rows,
-    )
+    from titaninfra.checkpointing.preload import bind_preload_freeze, check_mix_cursor, select_preload_freeze
+    from titaninfra.config._pipeline import resolve_dp_degree
+    from titaninfra.data.token_dataloader import TokenTextDataLoader
     from titaninfra.engine._pretrain_helpers import _loss_vocab_size
-    from titaninfra.engine.train_step import TitanInfraTrainer
+    from titaninfra.engine.train_step import OfflineTrainer
+    from titaninfra.monitoring.stream_loss import resolve_stream_loss
+    from titaninfra.planning.inputs import plan_inputs
     from titaninfra.trainer import TrainResult
 
+    train_ids = resolve_stream_loss(streams, train_config, model_config).ids
+    eval_ids = resolve_stream_loss(streams, train_config, model_config, validation=True).ids
     world_size = worker_world_size()
     dp_degree = resolve_dp_degree(model_config, 1 if world_size is None else world_size)
-    validate_pipeline_batch(model_config, train_config, dp_degree=dp_degree)
-    local_bs = train_config.local_batch_size
-    group_samples = local_bs * dp_degree * model_config.num_pp_microbatches
-    global_bs = train_config.global_batch_size if train_config.global_batch_size > 0 else group_samples
-    accumulation_groups = global_bs // group_samples
-    # Both stream consumers count individual local batches, including all pipeline microbatches.
-    microbatches_per_step = accumulation_groups * model_config.num_pp_microbatches
-
-    if streams and all(s.repeat is not None for s in streams):
-        family = model_config.family
-        if family == "inkling2_loop":
-            from titaninfra.data.inkling2_tokenizer import Inkling2Tokenizer
-
-            text_tok = Inkling2Tokenizer.Config().build(tokenizer_path=hf_assets_path)
-        elif family in ("kimi_vl", "kimi_k2_7"):
-            from titaninfra.data.auto_fallback_tokenizer import AutoFallbackTokenizer
-
-            text_tok = AutoFallbackTokenizer.Config().build(tokenizer_path=hf_assets_path)
-        else:
-            text_tok = HuggingFaceTokenizer.Config().build(tokenizer_path=hf_assets_path)
-        rows_per_stream = [load_stream_rows(s) for s in streams]
-        has_msg = any(s.data_type == "messages" for s in streams)
-        msg_tok = load_hf_tokenizer(hf_assets_path) if has_msg else None
-        derived_steps, _ = compute_repeat_plan(
-            rows_per_stream,
-            streams,
-            text_tok,
-            msg_tok,
-            seq_len=train_config.seq_len,
-            local_batch_size=local_bs,
-            gas=microbatches_per_step,
-            dp_world_size=dp_degree,
-            shuffle=train_config.shuffle,
-            shuffle_seed=train_config.shuffle_seed,
-        )
-        if derived_steps > 0:
-            logger.info(f"repeat 配额推导 total_steps: {train_config.steps} -> {derived_steps}")
-            train_config = train_config.model_copy(update={"steps": derived_steps})
+    inputs = plan_inputs(model_config, train_config, dp=dp_degree)
+    global_bs, microbatches_per_step = inputs.rows_per_step, inputs.microbatches_per_step
 
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from,
@@ -647,8 +920,37 @@ def _run_torchtitan_token_backend(
         initial_load_in_hf=train_config.initial_load_in_hf,
     )
     validate_initial_checkpoint(ckpt_setup)
+    freeze = select_preload_freeze(ckpt_setup, train_config, model_config)
+    if train_config.freeze_params and not freeze.legacy_zero_lr and train_config.last_save_in_hf:
+        raise ValueError(
+            "full_preload cannot export frozen parameters through TorchTitan's final HF save. "
+            "Set last_save_model_only=False and last_save_in_hf=False to save a full DCP "
+            "and convert it with titaninfra.to_hf for supported models."
+        )
     ckpt_subdir = ckpt_setup.ckpt_subdir
     dump_folder = ckpt_setup.dump_folder
+
+    quota_plan = None
+    legacy_quotas = False
+    finite = bool(streams and (streams[0].repeat is not None or streams[0].choose is not None))
+    expected_mix = None
+    if not finite or train_config.requires_loss_token_cursor:
+        expected_mix = check_mix_cursor(ckpt_setup, train_config)
+    if finite:
+        train_config, quota_plan, version = _preload_quota_schedule(
+            model_config, train_config, streams, ckpt_setup, hf_assets_path,
+            dp=dp_degree, gas=microbatches_per_step, global_bs=global_bs,
+        )
+        legacy_quotas = quota_plan is None
+        receipt = {
+            "mode": "legacy_weighted" if legacy_quotas else "finite_records",
+            "cursor_version_loaded": version,
+            "steps": train_config.steps,
+        }
+        if quota_plan is not None:
+            receipt.update(quota_plan.to_dict())
+        _run_output.state["preload_quota"] = receipt
+        logger.info("Full preload schedule %s", receipt)
 
     policy = getattr(_run_output, "schedule", None) or resolve_schedule(train_config)
     if policy.has_metrics:
@@ -672,21 +974,28 @@ def _run_torchtitan_token_backend(
         _run_output.checkpoint(ckpt_setup)
 
     label_vocab_size = _loss_vocab_size(model_spec)
+    mtp = getattr(train_config, "mtp", None)
     dataloader_cfg = TokenTextDataLoader.Config(
         streams=list(streams),
+        mix_unit=train_config.mix_unit,
+        quota_plan=quota_plan,
+        legacy_quotas=legacy_quotas,
+        stream_loss_ids=train_ids,
         hf_tokenizer_path=hf_assets_path,
         label_vocab_size=label_vocab_size,
+        num_mtp_layers=(1 if mtp.detached else len(model_spec.mtp_layers)) if mtp is not None else 0,
         repeat=True,
         shuffle=train_config.shuffle,
         shuffle_seed=train_config.shuffle_seed,
         training_steps=train_config.steps,
         gas=microbatches_per_step,
-        num_workers=train_config.num_workers,
     )
     validator_cfg = None
     if train_config.val_streams:
         val_dl_cfg = TokenTextDataLoader.Config(
             streams=list(train_config.val_streams),
+            mix_unit="row",
+            stream_loss_ids=eval_ids,
             hf_tokenizer_path=hf_assets_path,
             label_vocab_size=label_vocab_size,
             repeat=False,
@@ -709,23 +1018,57 @@ def _run_torchtitan_token_backend(
         dataloader_cfg=dataloader_cfg,
         validator_cfg=validator_cfg,
         train_config=train_config,
+        legacy_zero_lr=freeze.legacy_zero_lr,
         model_config=model_config,
         ckpt_setup=ckpt_setup,
         ckpt_dir=ckpt_subdir,
-        build_quantization_config_fn=_build_quantization_config,
         run_paths=_run_output.paths,
     )
 
     from titaninfra.checkpointing.execution import bind_execution
     from titaninfra.monitoring.compiler import bind_compiler_seed
 
-    trainer = TitanInfraTrainer(trainer_cfg)
+    if _trainer is None:
+        _trainer = OfflineTrainer(model_config, train_config, streams)
+    if mtp is not None and mtp.detached:
+        from titaninfra.checkpointing.preload import saved_draft_recipe
+        from titaninfra.engine.inkling2_mtp import SupervisedDraft
+        from titaninfra.speculative.binding import bind_draft_optimizer
+
+        private = bind_draft_optimizer(
+            mtp, train_config.optimizer, saved=saved_draft_recipe(ckpt_setup, train_config),
+            planned=_admitted.draft_optimizer if _admitted is not None else None,
+        )
+
+        class DraftEngine(OfflineTrainer.engine_cls):
+            def initialize(self, *, extra_states, **kwargs):
+                self.mini_draft = SupervisedDraft(mtp, optimizer=private.optimizer)
+                super().initialize(extra_states={**extra_states, "inkling2_mtp": self.mini_draft}, **kwargs)
+                self.mini_draft.initialize(self.device)
+
+            def load_checkpoint(self) -> bool:
+                loaded = super().load_checkpoint()
+                self.mini_draft.receipt(self.num_completed_steps)
+                return loaded
+
+        trainer = _trainer._bind_runtime(trainer_cfg, engine_cls=DraftEngine)
+    else:
+        trainer = _trainer._bind_runtime(trainer_cfg)
     _run_output.trainer = trainer
+    root_ownership = local_ownership = None
+    if freeze.patterns:
+        root_ownership, local_ownership = _preload_ownership(trainer.engine)
+    bind_preload_freeze(trainer.engine, freeze, ownership=root_ownership)
+    if finite and not legacy_quotas:
+        from titaninfra.engine._preload_tail import verify_preload_plan
+
+        verify_preload_plan(trainer)
     bind_compiler_seed(_run_output, trainer.engine)
     _verify_kernel_overrides(trainer, model_config, _run_output)
     if _admitted is not None:
         _verify_admitted_mesh(_run_output, trainer.engine, _admitted)
     _wire_custom_kernels(trainer, model_config)
+    _verify_lora(trainer, model_config, train_config, _run_output)
     if hasattr(_run_output, "initialize_experiment"):
         _run_output.initialize_experiment(train_config, resolved_global_batch_size=global_bs)
     if hasattr(trainer.engine, "checkpointer") and hasattr(_run_output, "observe_checkpoint"):
@@ -737,6 +1080,7 @@ def _run_torchtitan_token_backend(
     if _batch_validator is not None:
         trainer._batch_validator = _batch_validator
     trainer._monitoring_attempt = getattr(getattr(_run_output, "identity", None), "attempt", 1)
+    _wire_stream_loss(trainer, train_ids, eval_ids)
     setup_training_hooks(trainer, train_config, model_config=model_config)
     apply_calibration_schedule(trainer, train_config)
     build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
@@ -744,11 +1088,15 @@ def _run_torchtitan_token_backend(
     if getattr(model_config, "moe_aux_loss_coeff", None):
         _run_output.record_loss_execution()
 
-    builtin_mtp = False
-    if policy.metrics.enabled:
+    if mtp is not None:
+        builtin_mtp = _bind_offline_mtp(trainer, train_config, monitor=policy.metrics.enabled)
+    elif policy.metrics.enabled:
+        # Historical models can supply a built-in loss without an explicit MTP request.
         from titaninfra.monitoring.mtp_builtin import bind_builtin_mtp_metrics
 
         builtin_mtp = bind_builtin_mtp_metrics(trainer)
+    else:
+        builtin_mtp = False
     archived = getattr(getattr(_run_output, "paths", None), "project", None) is not None
     scheduled = getattr(getattr(train_config, "logging", None), "scheduled", False)
     if policy.has_metrics and (builtin_mtp or archived or scheduled) and hasattr(_run_output, "connect_metrics"):
@@ -757,14 +1105,44 @@ def _run_torchtitan_token_backend(
         else:
             _run_output.connect_metrics()
 
-    # Upstream Trainer.train() closes metrics processors and finishes the W&B run
-    # on return, so persist run identity BEFORE training (same as Grain branch).
+    stream_loss = None
+    if train_ids or eval_ids:
+        from titaninfra.engine._preload_stream_loss import PreloadStreamLoss
+
+        stream_loss = PreloadStreamLoss(trainer, train_ids, eval_ids)
+
+    if isinstance(getattr(trainer, "dataloader", None), TokenTextDataLoader):
+        load_checkpoint = trainer.engine.load_checkpoint
+
+        def load_and_record_mix_unit() -> bool:
+            # A fresh loader config is also DCP's destination template. Only
+            # after this call is the effective unit authoritative for this run.
+            loaded = load_checkpoint()
+            if local_ownership is not None:
+                optim = trainer.engine.optim
+                local_ownership.verify(
+                    trainer.engine.model_parts, optim.optimizers,
+                    clipping=None if freeze.legacy_zero_lr else optim.parameters,
+                )
+            if expected_mix is not None and (not loaded or trainer.dataloader.mix_unit != expected_mix):
+                raise ValueError(f"full_preload did not restore the selected mix_unit={expected_mix!r} cursor.")
+            _run_output.record_stream_exposure("start")
+            _run_output.record_mix_unit(trainer.dataloader.mix_unit)
+            return loaded
+
+        trainer.engine.load_checkpoint = load_and_record_mix_unit
+
+    # Persist the run identity before training, including on failed launches.
     if policy.wandb:
         _run_output.record_wandb()
 
     # RunOutput.__exit__ closes _run_output.trainer (self.resource) exactly once
     # on both success and failure; do not close it a second time here.
     trainer.train()
+    if stream_loss is not None:
+        stream_loss.finish()
+    if isinstance(getattr(trainer, "dataloader", None), TokenTextDataLoader):
+        _run_output.record_stream_exposure("finish")
 
     return TrainResult(
         stage=stage,
@@ -774,8 +1152,32 @@ def _run_torchtitan_token_backend(
     )
 
 
-def build_model_spec(model_config, train_config):
-    """Resolve and validate the training spec without constructing model weights."""
+def _with_prediction_layers(model_spec, model_config, mtp):
+    """Build prediction blocks from transformed layers before assigning regions."""
+    if mtp is None or mtp.detached:
+        return model_spec
+    family, flavor = model_config.parse_name()
+    if family == "deepseek_v3":
+        from titaninfra.models.deepseek_v3 import enable_mtp
+
+        parallelism = model_config.to_torchtitan_parallelism_config()
+        return enable_mtp(
+            model_spec, flavor=flavor.removesuffix("_titaninfra"), enable_sp=parallelism.enable_sequence_parallel,
+        )
+    if family == "deepseek_v4":
+        from titaninfra.models.deepseek_v4 import enable_mtp
+
+        return enable_mtp(model_spec)
+    if family == "qwen3_5":
+        from titaninfra.models.qwen3_5 import enable_mtp
+
+        parallelism = model_config.to_torchtitan_parallelism_config()
+        return enable_mtp(model_spec, flavor=flavor, enable_sp=parallelism.enable_sequence_parallel)
+    raise ValueError(f"No built-in MTP implementation for {family}/{flavor}")
+
+
+def _training_base_spec(model_config, train_config):
+    """Load the native tree before any stage binds its vocabulary or transforms."""
     family, flavor = model_config.parse_name()
     _parallelism_for_build = model_config.to_torchtitan_parallelism_config()
     model_spec = _load_model_spec(
@@ -790,9 +1192,23 @@ def build_model_spec(model_config, train_config):
         "加载模型 spec：%s/%s，parallelism=%s，dtype=%s，param_dtype=%s，compile=%s",
         family, flavor, _parallelism_for_build, model_config.dtype, model_config.param_dtype, model_config.compile,
     )
+    return model_spec
+
+
+def build_model_spec(model_config, train_config, *, stage="pretrain", rl_mtp=None, base_spec=None):
+    """Apply the model transforms shared by ordinary training and policy workers.
+
+    RL binds its vocabulary to the native tree before calling this builder.
+    Its service applies the worker-specific compiler, kernel and critic checks
+    after regions and before LoRA. Inventory builds require no worker imports.
+    """
+    if stage not in ("pretrain", "rl") or (stage != "rl" and (rl_mtp is not None or base_spec is not None)):
+        raise ValueError("Only RL model assembly accepts a policy objective or pre-bound base spec")
+    family = model_config.family
+    model_spec = _training_base_spec(model_config, train_config) if base_spec is None else base_spec
 
     model_spec.max_context_length = train_config.seq_len
-    if family == "qwen2_5":
+    if stage != "rl" and family == "qwen2_5":
         # CosSinRoPE allocates its cache from the layer config, not the decoder limit.
         for layer in model_spec.layers:
             rope = layer.attention.rope
@@ -805,8 +1221,7 @@ def build_model_spec(model_config, train_config):
 
     model_spec = _apply_attn_backend(model_spec, model_config.attn_backend)
     logger.info(
-        "Selected attn_backend=%r with requested attn_mask_type=%r. "
-        "The full_preload packer preserves document boundaries in token positions.",
+        "Selected attn_backend=%r with requested attn_mask_type=%r.",
         model_config.attn_backend, model_config.attn_mask_type,
     )
 
@@ -847,16 +1262,16 @@ def build_model_spec(model_config, train_config):
         )
         logger.info(f"已覆盖 MoE token_dispatcher → ep_backend={model_config.ep_backend!r}")
 
-    if model_config.lora_rank is not None:
-        model_spec = _apply_lora_transform(model_spec, model_config)
-        logger.info(
-            f"已应用 LoRATransform（rank={model_config.lora_rank}, "
-            f"alpha={model_config.lora_alpha}, "
-            f"target={model_config.lora_target_modules}）"
-        )
-
     from titaninfra.config._regions import apply_model_regions
 
+    if stage == "rl" and getattr(model_spec, "hf_tie_word_embeddings", False) is True:
+        # The policy and its predictor must share the HF embedding alias.
+        model_spec = dataclasses.replace(model_spec, enable_weight_tying=True)
+    mtp = rl_mtp if stage == "rl" else getattr(train_config, "mtp", None)
+    model_spec = _with_prediction_layers(model_spec, model_config, mtp)
+    if stage == "rl":
+        apply_model_regions(model_config, model_spec, stage="rl")
+        return model_spec
     apply_model_regions(model_config, model_spec)
     if getattr(model_config, "kernels", None) and model_config.kernels.overrides:
         from titaninfra.config._kernels import validate_kernel_selection
@@ -864,6 +1279,9 @@ def build_model_spec(model_config, train_config):
 
         validate_kernel_selection(model_config, train_config)
         model_spec = apply_kernel_overrides(model_config, model_spec)
+    if model_config.lora is not None:
+        # Resolve once the prediction blocks and projection implementations are final.
+        model_spec = _apply_lora_transform(model_spec, model_config)
     return model_spec
 
 
@@ -897,87 +1315,16 @@ def _load_model_spec(
     attn_backend: str = "flex",
     enable_compile: bool = True,
 ):
-    """Load and return the requested data."""
-    try:
-        from titaninfra.models import is_supported as _titaninfra_is_supported
+    """Use the same family implementation as weight conversion."""
+    from titaninfra.models import load_model_spec
 
-        _in_titaninfra = _titaninfra_is_supported(family)
-    except ImportError:
-        _in_titaninfra = False
-    _in_torchtitan = importlib.util.find_spec(f"torchtitan.models.{family}") is not None
-
-    if not (_in_titaninfra or _in_torchtitan):
-        raise ValueError(
-            f"不支持的模型系列 '{family}'（titaninfra.models 未注册且 torchtitan.models 无此模块）\n"
-            f"model name 格式：'<family>/<flavor>'，如 'qwen3/8B'"
-        )
-
-    import inspect
-
-    from titaninfra.models import is_supported, load_model_spec
-
-    if is_supported(family):
-        logger.info(f"从 titaninfra.models.{family} 加载模型：{flavor}")
-        model_spec = load_model_spec(
-            family, flavor, parallelism=parallelism, attn_backend=attn_backend, seq_len=seq_len
-        )
-        validate = getattr(model_spec, "validate_training_config", None)
-        if validate is not None:
-            validate(seq_len=seq_len, attn_backend=attn_backend, enable_compile=enable_compile)
-        return model_spec
-
-    module = importlib.import_module(f"torchtitan.models.{family}")
-
-    try:
-        if hasattr(module, "build_model_config"):
-            factory = module.build_model_config
-            if parallelism is None:
-                from torchtitan.config.parallelism import ParallelismConfig
-
-                parallelism = ParallelismConfig()
-            requested = {
-                "parallelism": parallelism,
-                "seq_len": seq_len,
-                "attn_backend": attn_backend,
-            }
-            parameters = inspect.signature(factory).parameters
-            accepts_kwargs = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-            )
-            factory_kwargs = {
-                k: v for k, v in requested.items() if accepts_kwargs or k in parameters
-            }
-            if "attn_backend" not in parameters and not accepts_kwargs and attn_backend != "flex":
-                raise ValueError(
-                    f"模型家族 {family} 的 build_model_config 不接受 attn_backend 参数，"
-                    f"不支持请求的 attn_backend={attn_backend!r}。"
-                )
-            model_spec = factory(flavor, **factory_kwargs)
-        elif hasattr(module, "model_registry"):
-            model_spec = module.model_registry(flavor)
-        else:
-            raise AttributeError(
-                f"torchtitan.models.{family} exposes neither build_model_config "
-                "nor model_registry"
-            )
-        logger.info(f"从 torchtitan.models.{family} 加载模型：{flavor}")
-    except KeyError as e:
-        configs_dict = getattr(module, f"{family}_configs", {})
-        available = sorted(configs_dict.keys())
-
-        titaninfra_hint = ""
-        if flavor.endswith("_titaninfra"):
-            titaninfra_hint = (
-                f"\n提示：'{flavor}' 是 TitanInfra 维护版本，"
-                f"请使用 'qwen3/{flavor.replace('_titaninfra', '')}' 加载 TorchTitan 版本。"
-            )
-
-        raise KeyError(
-            f"'{family}' 系列不支持 flavor '{flavor}'，"
-            f"可用的 flavor：{available}"
-            f"{titaninfra_hint}"
-        ) from e
-
+    logger.info(f"从 titaninfra.models.{family} 加载模型：{flavor}")
+    model_spec = load_model_spec(
+        family, flavor, parallelism=parallelism, attn_backend=attn_backend, seq_len=seq_len
+    )
+    validate = getattr(model_spec, "validate_training_config", None)
+    if validate is not None:
+        validate(seq_len=seq_len, attn_backend=attn_backend, enable_compile=enable_compile)
     return model_spec
 
 
@@ -1189,24 +1536,10 @@ def _apply_moe_config(
 
 
 def _apply_lora_transform(model_spec, model_config):
-    """Apply LoRATransform for PEFT (Parameter-Efficient Fine-Tuning).
+    """Bind the same projection policy for ordinary and rollout-driven training."""
+    from titaninfra.lora import apply_lora_transform
 
-    Freezes non-target base weights and trains LoRA adapters plus any explicitly
-    trainable modules. The caller must also set
-    checkpointer.model_param_checkpoint_type_map = lora.param_checkpoint_type
-    so that step checkpoints exclude frozen base weights.
-    """
-    from torchtitan.config.transform import transform_model_config_
-    from torchtitan.config.transform.lora import LoRATransform
-
-    transform = LoRATransform(
-        rank=model_config.lora_rank,
-        alpha=model_config.lora_alpha,
-        target_modules=model_config.lora_target_modules,
-        trainable_modules=model_config.lora_trainable_modules,
-        expert_adapter_layout=model_config.lora_expert_adapter_layout,
-    )
-    return transform_model_config_(model_spec, [transform])
+    return apply_lora_transform(model_spec, model_config.lora)
 
 
 def _apply_moe_comm_backend(

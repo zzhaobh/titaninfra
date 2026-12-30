@@ -7,7 +7,7 @@ from threading import Event, Thread
 from time import monotonic
 from typing import Any, Literal
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import AsyncMode, CheckpointManager
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +139,9 @@ class _TrainingRestore(dict):
 
 class TitanInfraCheckpointManager(CheckpointManager):
     _execution_tag: str | None = None
+    _preload_freeze = None
+    # The native resolver may prefer a local DCP over initial_load_path.
+    loaded_hf_path: str | None = None
 
     @dataclass(kw_only=True, slots=True)
     class Config(CheckpointManager.Config):
@@ -179,25 +182,58 @@ class TitanInfraCheckpointManager(CheckpointManager):
         self.heartbeat_join_timeout_seconds = config.heartbeat_join_timeout_seconds
         super().__init__(config=config, **kwargs)
 
+    def dcp_save(
+        self,
+        state_dict: dict[str, Any],
+        checkpoint_id: str,
+        async_mode: AsyncMode,
+        enable_garbage_collection: bool = False,
+        to_hf: bool = False,
+    ):
+        # TorchTitan 0.5 uses DCP's default file writer for synchronous saves.
+        # Bound the lifetime of CPU tensor copies as in the Grain publisher.
+        if to_hf or async_mode != AsyncMode.DISABLED or "://" in str(checkpoint_id):
+            return super().dcp_save(state_dict, checkpoint_id, async_mode, enable_garbage_collection, to_hf)
+
+        import torch.distributed.checkpoint as dcp
+        from torchtitan.tools.garbage_collector import GarbageCollector
+
+        from ._writer import BoundedFileSystemWriter
+
+        metadata = dcp.save(state_dict, storage_writer=BoundedFileSystemWriter(checkpoint_id))
+        if enable_garbage_collection:
+            GarbageCollector.collect("GC collection invoked by checkpointer.")
+        return metadata
+
     def _flattened_model_states_sd(self, state_dict=None):
         states = super()._flattened_model_states_sd(state_dict)
         # The pinned manager calls without arguments for full saves only.
         # Last-step weight exports bypass this path.
-        if state_dict is None and self._execution_tag:
+        freeze_key = self._preload_freeze.save_key if self._preload_freeze is not None else None
+        if state_dict is None and (self._execution_tag or freeze_key):
             from .execution import _KEY
 
-            states["train_state"] = {**states["train_state"].state_dict(), _KEY + self._execution_tag: True}
+            fields = dict(states["train_state"].state_dict())
+            if self._execution_tag:
+                fields[_KEY + self._execution_tag] = True
+            if freeze_key:
+                fields[freeze_key] = True
+            states["train_state"] = fields
         return states
 
     def _states_to_load(self, model_only):
         states = super()._states_to_load(model_only)
-        return states if model_only or self._execution_tag is None else _TrainingRestore(states)
+        check_freeze = self._preload_freeze is not None and "optimizer" in states
+        return states if model_only or (self._execution_tag is None and not check_freeze) else _TrainingRestore(states)
 
     def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
+        self.loaded_hf_path = None
         if from_hf or not isinstance(states, _TrainingRestore):
             super()._load_checkpoint(
                 states, checkpoint_id, from_hf=from_hf, from_quantized=from_quantized
             )
+            if from_hf and not from_quantized:
+                self.loaded_hf_path = str(checkpoint_id)
         else:
             import torch.distributed.checkpoint as dcp
 
@@ -206,16 +242,20 @@ class TitanInfraCheckpointManager(CheckpointManager):
             # Mirror TorchTitan 0.5's native DCP branch with a checked storage reader.
             # DCP propagates metadata errors through its existing plan collective.
             data = self._flattened_model_states_sd(states)
-            dcp.load(data, storage_reader=execution_reader(checkpoint_id, self._execution_tag))
+            reader = execution_reader(
+                checkpoint_id,
+                self._execution_tag,
+                optimizer=self.states.get("optimizer"),
+                preload_freeze=self._preload_freeze if "optimizer" in states else None,
+            )
+            dcp.load(data, storage_reader=reader)
             states["model"].load_state_dict(data)
 
         # DCP restores Stateful leaves in key order. Only now are the loader
         # and optional train_state both authoritative, on either reader.
-        if not from_hf and "dataloader" in states:
-            from titaninfra.data.token_dataloader import TokenTextDataLoader
-
-            loader = states["dataloader"]
-            if isinstance(loader, TokenTextDataLoader):
+        if not from_hf:
+            loader = states.get("dataloader")
+            if hasattr(loader, "reconcile_train_state"):
                 loader.reconcile_train_state(states.get("train_state"))
 
     def maybe_wait_for_staging(self):

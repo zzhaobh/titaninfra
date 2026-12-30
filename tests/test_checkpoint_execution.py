@@ -176,6 +176,34 @@ def test_reserved_execution_metadata_must_be_unique_and_typed():
             check_execution(invalid, "a")
 
 
+@pytest.mark.parametrize("backend", ["titaninfra", "torchtitan"])
+def test_dist_muon_cannot_hide_an_independent_execution_choice(monkeypatch, backend):
+    from titaninfra.config import _decoder
+
+    default = make_test_model_config(name="qwen2_5/debugmodel")
+    changed = default.model_copy(update={"attn_backend": "varlen"})
+    engine = SimpleNamespace(
+        checkpointer=SimpleNamespace(_execution_tag=None),
+        model_config=build_model_spec(changed, make_test_train_config(data_loading="full_preload")),
+    )
+    model_tag = bind_execution(engine, changed)
+    assert model_tag
+    # Simulate a second adapter with both capabilities. Merely declaring
+    # matrix support must not change the active model's recovery identity.
+    monkeypatch.setattr(_decoder, "dist_muon_layout", lambda _: "mla_kda")
+    engine.checkpointer = SimpleNamespace(_execution_tag=None)
+    assert bind_execution(engine, changed) == model_tag
+
+    optimizer_tag = f"dist_muon_mla_kda_{backend}_" + "a" * 64
+    engine.optim = SimpleNamespace(optimizers=SimpleNamespace(dist_muon_execution_tag=optimizer_tag))
+    engine.checkpointer = SimpleNamespace(_execution_tag=None)
+    with pytest.raises(ValueError, match="model execution and DistMuon"):
+        bind_execution(engine, changed)
+    assert engine.checkpointer._execution_tag is None
+    engine.model_config = build_model_spec(default, make_test_train_config(data_loading="full_preload"))
+    assert bind_execution(engine, default) == optimizer_tag
+
+
 def test_grain_rejects_an_incompatible_full_header_before_loading_state(tmp_path, monkeypatch):
     from titaninfra.checkpointing import grain
 

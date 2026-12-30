@@ -1,6 +1,7 @@
-"""Exercise ordinary and Grain training with scalar observation switched off."""
+"""Check Grain scalar windows, disabled observation and failed update boundaries."""
 
 import json
+from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -8,6 +9,8 @@ import pytest
 import torch
 
 from tests.conftest import make_test_train_config
+from tests.mtp_spmd import mtp_mesh as mtp_mesh
+from tests.test_stream_loss_chunked import compile_ce as compile_ce
 from titaninfra.config import LoggingConfig, MetricsConfig, PeriodicDiagnosticsConfig
 
 
@@ -51,11 +54,11 @@ def _processor(train, monkeypatch):
 def test_unmetered_microbatches_keep_validation_and_exhaustion(monkeypatch):
     from torchtitan.components.data.loader import DataloaderExhaustedError
 
-    from titaninfra.engine.train_step import TitanInfraTrainer
+    from titaninfra.engine.train_step import OfflineTrainer
 
     train = _settings(enabled=False, scalars=True, blocks=True, norm=True)
     assert not train.block_metrics.enabled
-    trainer = object.__new__(TitanInfraTrainer)
+    trainer = object.__new__(OfflineTrainer)
     trainer.config = NS(training=NS(num_tokens_per_microbatch_per_dp_rank=2), model=NS(max_context_length=2))
     trainer.metrics_processor = _processor(train, monkeypatch)
     trainer._batch_validator = Mock()
@@ -90,6 +93,7 @@ def _run(tmp_path, monkeypatch, train, *, fail=None):
         processor = NS(loggers=[owner], step_last_log=None, reset=Mock(), flush=Mock(), close=Mock(), _pending=None)
 
         def log_async(step, avg, maximum, norm, extra_metrics, **kwargs):
+            assert len(cursors) == step == len(path.read_bytes().splitlines())
             processor.step_last_log = step
             owner.log({"loss": float(avg), **extra_metrics}, step)
 
@@ -198,6 +202,7 @@ def _run(tmp_path, monkeypatch, train, *, fail=None):
         cfg=NS(block_metrics=train.block_metrics),
         pending=NS(rows=[ref.row]),
         planner=NS(refs=[ref]),
+        balanced_records=False,
         prepare_step=prepare,
         commit=cursors.append,
         state_dict=state,
@@ -240,7 +245,9 @@ def _run(tmp_path, monkeypatch, train, *, fail=None):
                 monkeypatch.setattr(grain, "record", Mock(side_effect=OSError("disk full")))
                 with pytest.raises(OSError, match="disk full"):
                     trainer.train_step()
-                assert not rows
+                assert not rows and len(path.read_bytes().splitlines()) == 1
+                with pytest.raises(RuntimeError, match="failed attempt"):
+                    trainer.train_step()
             else:
                 trainer.train_step()
                 assert cursors == [0, 1] and scheduler.step.call_count == 2
@@ -249,7 +256,7 @@ def _run(tmp_path, monkeypatch, train, *, fail=None):
     processor.flush.assert_not_called()
     if not scalar:
         assert not hasattr(trainer, "_grain_window")
-    assert reads == ([2] if scalar else [])
+    assert reads == ([2] if scalar and fail != "finite" else [])
     return rows, (path.read_bytes(), snapshots, params.detach().tolist(), cursors)
 
 
@@ -267,9 +274,144 @@ def test_disabled_preserves_updates_and_journal(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["finite", "record"])
-def test_failure_never_publishes_blocks(tmp_path, monkeypatch, failure):
-    rows, _ = _run(tmp_path, monkeypatch, _settings(blocks=True), fail=failure)
+@pytest.mark.parametrize(("scalars", "blocks"), [(False, True), (True, False), (True, True)])
+def test_failure_never_publishes_blocks(tmp_path, monkeypatch, failure, scalars, blocks):
+    rows, _ = _run(tmp_path, monkeypatch, _settings(scalars=scalars, blocks=blocks), fail=failure)
     assert not rows
+
+
+def test_scalar_switch_reuses_compiled_ce_region(tmp_path, monkeypatch, mtp_mesh, compile_ce):
+    """Only the native CE region is compiled. This is neither device replay nor joint FX."""
+    from torchtitan.distributed import local_compile
+
+    local_compile.LocalCompileConfig(regions=["loss"]).apply()
+    rows, observed = _run(tmp_path, monkeypatch, _settings(scalars=True, blocks=True))
+    assert compile_ce == [2]
+    disabled, control = _run(tmp_path, monkeypatch, _settings(enabled=False, scalars=True, blocks=True))
+    assert not disabled and control == observed
+    assert compile_ce == [4]
+    assert len(rows) == 1
+    step, metrics = rows[0]
+    _, snapshots, _, _ = control
+    assert step == metrics["grain/window_steps"] == metrics["grain/window_labels"] == 2
+    assert metrics["n_tokens_seen"] == metrics["grain/window_inputs"] == 4
+    assert metrics["loss"] == snapshots[-1][0]
+    assert metrics["tokens_block/text"] == 2
+    assert metrics["loss_block/text"] == pytest.approx(sum(x[0] for x in snapshots) / 2)
+
+
+@pytest.mark.parametrize("mode", ["all_groups", "per_group"])
+def test_fixed_group_reports_survive_reused_output_and_cold_cursor_restore(tmp_path, mode, monkeypatch):
+    """Run the graph layout and commit checks on CPU. No device graph is captured here."""
+    from tests.test_grain_accelerator_graph import _loader, _open, _pair
+    from titaninfra.config._execution import GrainGraph, grain_graph_schedule
+    from titaninfra.engine import grain
+    from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
+
+    model, base = _pair(mode, policy="strict")
+    train = base.model_copy(update={"logging": _settings(scalars=True).logging})
+    config = _loader(tmp_path, policy="strict")
+    ticks = iter(range(100))
+    monkeypatch.setattr(grain, "perf_counter", lambda: next(ticks))
+
+    def attempt(number, loader, events, saved=None):
+        values = torch.nn.Parameter(torch.tensor([0.25, -0.75]))
+        adam = torch.optim.AdamW([values], lr=0.01, foreach=False)
+        if saved is not None:
+            cursor, weights, state = saved
+            loader.load_state_dict(cursor)
+            values.detach().copy_(weights)
+            adam.load_state_dict(state)
+        schedule = grain_graph_schedule(train, model, dp=1, target=loader.target)
+        graph = GrainGraph(**schedule["accelerator_graph"])
+        assert graph.mode == mode and graph.groups == 2
+        start = loader.index
+        outputs, gradients, reports = [], [], []
+        storage = torch.empty(())
+        scheduler = Mock()
+        scheduler.get_metrics.return_value = {"lr/main": 0.01}
+
+        def forward(*, microbatch_groups, global_loss_token_counts, global_routing_token_counts):
+            adam.zero_grad()
+            assert global_loss_token_counts.shape == () and global_routing_token_counts.shape == (1,)
+            assert global_loss_token_counts.dtype == global_routing_token_counts.dtype == torch.int64
+            assert int(global_loss_token_counts) == int(global_routing_token_counts) == 384
+            storage.zero_()
+            for (batch,) in microbatch_groups:
+                labels = batch.labels
+                targets = torch.where(labels == -100, labels, labels % 2)
+                loss = torch.nn.functional.cross_entropy(values.expand(len(labels), -1), targets, reduction="sum")
+                term = loss / global_loss_token_counts
+                term.backward()
+                storage.add_(term.detach())
+            outputs.append(float(storage))
+            gradients.append(values.grad.tolist())
+            return NS(loss=storage, num_flops=len(microbatch_groups))
+
+        def clip(params, maximum, **kwargs):
+            return torch.nn.utils.clip_grad_norm_(params, maximum)
+
+        engine = NS(
+            grain_graph=graph, num_completed_steps=start, forward_backward=forward, loss=storage,
+            device=torch.device("cpu"), checkpointer=Mock(load_only=True), save_checkpoint=Mock(),
+            optim=NS(
+                optimizers=adam, lr_schedulers=scheduler, ema=None, _is_first_step_call=False,
+                parameters=[values], config=NS(max_norm=1.0), gradient_clipper=NS(clip_grad_norm_=clip),
+                parallelism_context=NS(get_optional_mesh=lambda name: None),
+            ),
+        )
+
+        def observe(step, avg, maximum, norm, extra_metrics, *, num_flops, trace_scalars):
+            assert step == loader.index == engine.num_completed_steps
+            assert avg.data_ptr() == maximum.data_ptr() == storage.data_ptr()
+            assert int(trace_scalars["global_valid_tokens"]) == 384
+            assert extra_metrics["n_tokens_seen"] == step * 384
+            assert extra_metrics["grain/window_steps"] == 2 and num_flops == 4
+            assert extra_metrics["grain/window_labels"] == extra_metrics["grain/window_inputs"] == 768
+            assert extra_metrics["grain/window_slots"] == 1024 and extra_metrics["grain/fill_ratio"] == 0.75
+            assert metrics.data_loading_times == [1.25, 0.25, 1.25, 0.25]
+            assert extra_metrics["grain/local_data_wait_p50_ms"] == 1500
+            assert extra_metrics["grain/local_data_wait_p95_ms"] == 1500
+            for key in ("grain/local_data_wait_p50_ms", "grain/local_data_wait_p95_ms"):
+                assert type(trace_scalars[key]) is float
+                assert trace_scalars[key] == extra_metrics[key]
+            reports.append((step, float(avg), float(norm)))
+            metrics.step_last_log = step
+
+        timings = [99.0]  # Last window before a fresh start or cold restore.
+        metrics = NS(
+            step_last_log=None, loggers=[], reset=timings.clear, data_loading_times=timings,
+            flush=Mock(), close=Mock(), log_async=observe,
+        )
+
+        def batches():
+            for batch in loader:
+                timings.append(0.25)
+                yield batch
+        trainer = NS(
+            engine=engine, metrics_processor=metrics, dataloader=loader, events=events,
+            config=NS(training=NS(steps=train.steps)), output=NS(identity=NS(attempt=number)),
+            transaction=NS(run="monitor", selection=NS(info=None), seen={}),
+        )
+        trainer.train_step = lambda: grain.update(trainer, grain.dense_step, batches())
+        build_and_inject_data_metrics(trainer, train)
+        for step in range(start + 1, train.steps + 1):
+            trainer.train_step()
+            if step == 2:
+                saved = loader.state_dict(), values.detach().clone(), deepcopy(adam.state_dict())
+        metrics.close()
+        assert loader.prepare_step() is None and len(outputs) == scheduler.step.call_count == train.steps - start
+        assert [step for step, _, _ in reports] == list(range(start + 2, train.steps + 1, 2))
+        assert all(loss == outputs[step - start - 1] for step, loss, _ in reports)
+        return saved, reports, outputs, gradients, values.tolist(), loader.state_dict()
+
+    with _open(config) as loader, (tmp_path / "first").open("x") as events:
+        saved, reports, outputs, gradients, weights, cursor = attempt(1, loader, events)
+    assert outputs[1] != outputs[2] and weights != saved[1].tolist()
+    with _open(config) as loader, (tmp_path / "restored").open("x") as events:
+        _, logs, replay, grads, final, restored = attempt(2, loader, events, saved)
+    assert logs == reports[1:] and replay == outputs[2:] and grads == gradients[2:]
+    assert final == weights and restored == cursor
 
 
 @pytest.mark.parametrize("scope", ["sequence", "global"])

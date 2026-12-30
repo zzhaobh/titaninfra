@@ -1,9 +1,70 @@
-"""Read optimizer and scheduler inputs from verified flat training manifests."""
+"""Read optimizer and scheduler inputs from verified training manifests."""
+
+from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError
 
 from titaninfra.config.optimizer import _MUON_REQUIRED_FIELDS, MuonAdamWConfig
+
+if TYPE_CHECKING:
+    from titaninfra.config._dist_muon import ResolvedDistMuon
+    from titaninfra.config.model import ModelConfig
+    from titaninfra.config.train import TrainConfig
+
+
+# A separate DCP marker keeps the general matrix layout disjoint from the
+# historical Loop and vision layouts even when the Muon settings agree.
+MATRIX_DIST_MUON_KEY = "titaninfra.dist_muon.matrix.v1"
+QKV_DIST_MUON_KEY = "titaninfra.dist_muon.qkv.v1"
+V4_DIST_MUON_KEY = "titaninfra.dist_muon.v4_hybrid.v1"
+MLA_KDA_DIST_MUON_KEY = "titaninfra.dist_muon.mla_kda.v1"
+MATRIX_DIST_MUON_KEYS = {
+    "matrix": MATRIX_DIST_MUON_KEY,
+    "qkv": QKV_DIST_MUON_KEY,
+    "v4_hybrid": V4_DIST_MUON_KEY,
+    "mla_kda": MLA_KDA_DIST_MUON_KEY,
+}
+
+
+def matrix_dist_muon_recipe(
+    train: TrainConfig, resolved: ResolvedDistMuon, model: ModelConfig | None = None
+) -> dict[str, object]:
+    """The physical group digest is checked separately against the bound optimizer."""
+    from titaninfra.config._dist_muon import muon_recipe
+
+    optimizer = train.optimizer
+    if not train.uses_grain or optimizer.name != "DistMuon" or resolved.layout not in MATRIX_DIST_MUON_KEYS:
+        raise ValueError("Matrix DistMuon recovery requires its resolved Grain layout.")
+    muon = muon_recipe(train, resolved=resolved)
+    recipe: dict[str, object] = {
+        "layout": resolved.layout,
+        "compile_ns": resolved.compile_ns,
+        "ns_backend": resolved.ns_backend,
+        "implementation": optimizer.implementation,
+        "muon": muon,
+    }
+    if resolved.layout == "mla_kda":
+        if (
+            optimizer.has_matrix_threshold
+            or resolved.compile_ns
+            or resolved.ns_backend != optimizer.dist_muon_ns_backend
+        ):
+            raise ValueError("MLA/KDA recovery requires the resolved eager named-matrix optimizer")
+        # Selection uses the named head and expert layouts, never a matrix size cutoff.
+        muon.pop("muon_min_ndim_size")
+        recipe["adjust_lr_fn"] = "match_rms_adamw"
+    elif resolved.layout == "v4_hybrid":
+        from titaninfra.config._decoder import v4_matrix_layout
+
+        shape = v4_matrix_layout(model) if model is not None else None
+        if shape is None:
+            raise ValueError("V4 hybrid DistMuon recovery requires the released hash routing layout.")
+        recipe.update(ns_schedule="hybrid-8+2", momentum_rule="raw-sum", hash_routes=shape.hash_routes())
+    return recipe
+
 
 # Fixed historical keys only. Adding a field to a current recipe must never
 # make the same spelling valid in an older manifest.
@@ -62,12 +123,46 @@ def _migrate_inactive_defaults(data: dict[str, Any]) -> None:
     if name == "DistMuon":
         _discard_exact(data, "muon_qk_clip_tau", None)
         if data.get("dist_muon_compile_ns") is None:
+            # The historical builder selected K3 when the compile flag was absent.
+            if data.get("dist_muon_ns_backend") is None:
+                data["dist_muon_ns_backend"] = "torchtitan"
             # K3 used named matrices and match_rms_adamw even when its full
             # export still recorded MuonAdamW's selection and scaling defaults.
             _discard_exact(data, "muon_scale_factor", 1.0)
             _discard_exact(data, "muon_include_router", False)
             _discard_exact(data, "muon_gather_mode", False)
             _discard_exact(data, "muon_min_ndim_size", 4096)
+            if "muon_min_ndim_size" in data or "muon_gather_mode" in data:
+                raise _invalid_saved_optimizer("invalid saved K3 muon_min_ndim_size or muon_gather_mode")
+        else:
+            # Legacy full-matrix records had to declare both roles explicitly.
+            # Do not repair an incomplete archive with today's defaults.
+            _require_saved_matrix_settings(data, data.get("freeze_params"))
+
+
+def _require_saved_matrix_settings(settings: Mapping[str, Any], frozen: object) -> None:
+    missing = [key for key in _MUON_REQUIRED_FIELDS if key not in settings]
+    if missing:
+        raise _invalid_saved_optimizer(f"Mini DistMuon requires explicit Muon settings: {', '.join(missing)}")
+
+    # These flat or backend-less archives predate the general matrix
+    # layout. They never described an unfrozen text decoder.
+    if frozen not in (["vision_encoder"], ("vision_encoder",)):
+        raise _invalid_saved_optimizer("legacy full-matrix DistMuon requires freeze_params=['vision_encoder']")
+
+
+def _invalid_saved_optimizer(message: str) -> ValidationError:
+    return ValidationError.from_exception_data(
+        "TrainConfig",
+        [
+            {
+                "type": "value_error",
+                "loc": ("optimizer", "DistMuon"),
+                "input": None,
+                "ctx": {"error": ValueError(message)},
+            }
+        ],
+    )
 
 
 def migrate_optimization(fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -75,8 +170,36 @@ def migrate_optimization(fields: Mapping[str, Any]) -> dict[str, Any]:
     data = dict(fields)
     if "optimizer" in data or "scheduler" in data:
         # Mixed layouts must fail validation even if the two copies agree.
+        opt = data.get("optimizer")
+        if (
+            isinstance(opt, Mapping) and opt.get("name") == "DistMuon"
+            and data.get("data_loading", "streaming") == "streaming"
+            and "muon_min_ndim_size" not in opt
+        ):
+            # The hybrid schedule always seals its threshold. Missing it
+            # cannot turn a partial hybrid export into a named K3 recipe.
+            if "muon_gather_mode" in opt or opt.get("muon_scale_factor") == 0.18:
+                raise _invalid_saved_optimizer("missing saved Grain DistMuon matrix selection")
+            # Named Grain recipes always recorded their backend, including
+            # TorchTitan. Only preload predates this field on the K3 path.
+            if opt.get("dist_muon_ns_backend") is None and opt.get("dist_muon_compile_ns") is None:
+                raise _invalid_saved_optimizer("missing saved Grain DistMuon named-matrix backend")
+        if isinstance(opt, Mapping) and opt.get("name") == "DistMuon" and opt.get("dist_muon_ns_backend") is None:
+            if opt.get("dist_muon_compile_ns") is None:
+                if "muon_min_ndim_size" in opt or "muon_gather_mode" in opt:
+                    raise _invalid_saved_optimizer(
+                        "ambiguous legacy DistMuon manifest with a threshold but no backend or compile mode"
+                    )
+                data["optimizer"] = {**opt, "dist_muon_ns_backend": "torchtitan"}
+            else:
+                _require_saved_matrix_settings(opt, data.get("freeze_params"))
         return data
     if "optimizer_name" in data:
+        if (
+            data["optimizer_name"] == "DistMuon" and data.get("dist_muon_compile_ns") is None
+            and data.get("data_loading", "streaming") == "streaming"
+        ):
+            raise _invalid_saved_optimizer("legacy named-matrix DistMuon requires full_preload")
         _migrate_inactive_defaults(data)
         optimizer = {"name": data.pop("optimizer_name")}
         if "optimizer_implementation" in data:

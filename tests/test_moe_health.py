@@ -260,8 +260,8 @@ class TestMoEHealthPlugin:
         metrics2 = plugin.collect(step=2, trainer=None)
         assert "moe/expert_load_cv" not in metrics2 or metrics2["moe/expert_load_cv"] < 0.01
 
-    def test_ac_halves_counts(self):
-        """Verify ac halves counts."""
+    def test_ac_does_not_rescale_a_forward_without_recomputation(self):
+        """Activation checkpointing alone does not imply a second router visit."""
         plugin_no_ac, model_no_ac = self._make_plugin(n_moe_layers=1, num_experts=4, has_ac=False)
         plugin_ac, model_ac = self._make_plugin(n_moe_layers=1, num_experts=4, has_ac=True)
 
@@ -269,6 +269,8 @@ class TestMoEHealthPlugin:
         _run_router_with_counts(_get_moes(model_no_ac)[0], counts)
         _run_router_with_counts(_get_moes(model_ac)[0], counts)
 
+        assert torch.equal(plugin_ac._counters[0], counts)
+        assert torch.equal(plugin_no_ac._counters[0], counts)
         m_no_ac = plugin_no_ac.collect(step=1, trainer=None)
         m_ac = plugin_ac.collect(step=1, trainer=None)
 

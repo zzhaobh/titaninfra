@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config, build_mtp_config, parse_effort
 from tests.rl.public_config_fixtures import _make_config
-from titaninfra.config import Inkling2MTPConfig, RLConfig, RolloutConfig
+from titaninfra.config import MTPConfig, RLConfig, RolloutConfig
 
 
 def test_refill_uses_the_same_unfiltered_stream_and_keeps_training_capacity():
@@ -56,7 +56,7 @@ def test_typed_effort_and_sampling_round_trip(effort, level):
 @pytest.mark.parametrize("draft", [False, True])
 def test_fresh_recipe_binds_numeric_zero_in_rollout_and_renderer(tmp_path, draft):
     if draft:
-        cfg = build_mtp_config(mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path)))
+        cfg = build_mtp_config(mtp=MTPConfig(raw_model_path=str(tmp_path)))
     else:
         cfg = build_config()
     assert cfg.rollout.effort == cfg.renderer.reasoning_effort == 0.0
@@ -66,7 +66,7 @@ def test_fresh_recipe_binds_numeric_zero_in_rollout_and_renderer(tmp_path, draft
 
 def test_mtp_keeps_the_same_target_controls(tmp_path):
     cfg = build_mtp_config(
-        mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path)),
+        mtp=MTPConfig(raw_model_path=str(tmp_path)),
         context_tokens=12288,
         reasoning_effort="low",
         temperature=0.6,

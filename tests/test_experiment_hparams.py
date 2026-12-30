@@ -11,9 +11,10 @@ from titaninfra.monitoring.experiment import selected_hparams
 
 
 def test_selected_hparams_use_validated_defaults_and_final_overrides():
+    # Keep the historical MuonAdamW SDK keys. Projection alone does not
+    # authorize this optimizer and layer rule for a Mini training run.
     model = make_test_model_config(name="inkling2_loop/Mini", dp_replicate=2)
     train = make_test_train_config(
-        data_loading="full_preload",
         optimizer={"name": "MuonAdamW", "layer_lr_overrides": {r"^layers\.6\.": 0.5}},
         scheduler={"warmup_ratio": 0.25, "decay_ratio": 0.5},
         seed=7,
@@ -49,7 +50,6 @@ def test_selected_hparams_use_validated_defaults_and_final_overrides():
                 "master_dtype": "float32",
                 "reduce_dtype": "float32",
                 "sequence_parallel_degree": 1,
-                # Mini declares the vision encoder even for a text-only recipe.
                 "accelerator_graph": "off",
                 "preprocess_microbatch_groups_lazily": False,
             },
@@ -89,7 +89,7 @@ def test_selected_hparams_use_validated_defaults_and_final_overrides():
 def test_sdk_layer_multipliers_preserve_recipe_order_without_regex_text():
     model = make_test_model_config(name="inkling2_loop/Mini")
     rules = {r"^layers\.(?#/private/source?token=SECRET)8\.": 0.25, r"^embed\.": 0.5, r"^head\.": 0.25}
-    train = make_test_train_config(data_loading="full_preload", optimizer={"layer_lr_overrides": rules})
+    train = make_test_train_config(optimizer={"layer_lr_overrides": rules})
     local = train.model_dump_json()
     assert json.loads(local)["optimizer"]["layer_lr_overrides"] == rules
     for recipe in (train, type(train).model_validate_json(local)):
@@ -105,12 +105,22 @@ def test_sdk_layer_multipliers_preserve_recipe_order_without_regex_text():
         ("all_groups", False, False, "all_groups"),
         ("per_group", False, True, "per_group"),
         ("auto", False, False, "all_groups"),
+        ("auto", False, True, "per_group"),
         ("auto", True, False, "off"),
     ],
 )
 def test_execution_uses_only_the_final_trainer_flags(request_mode, disabled, per_group, effective):
-    model = make_test_model_config(name="qwen3/8B", tp=4, enable_sequence_parallel=False, reduce_dtype="bf16")
-    train = make_test_train_config(data_loading="full_preload", accelerator_graph=request_mode)
+    # Keep TP4 coverage of disabled sequence parallelism on the eager arm.
+    # Grain group replay requires a dense, block-causal TP1 layout.
+    model = make_test_model_config(
+        name="qwen3/8B", tp=4 if request_mode == "off" else 1, attn_mask_type="block_causal",
+        enable_sequence_parallel=False, reduce_dtype="bf16",
+    )
+    train = make_test_train_config(
+        steps=4, accelerator_graph=request_mode,
+        grain_end_policy="infinite",
+        grain_budget_policy="cumulative" if per_group else "exact",
+    )
     config = SimpleNamespace(
         training=SimpleNamespace(
             disable_accelerator_graphs=disabled,
@@ -122,11 +132,13 @@ def test_execution_uses_only_the_final_trainer_flags(request_mode, disabled, per
     )
     plan = selected_hparams(model, train)["performance"]
     assert plan["execution_source"] == "recipe"
+    assert plan["requested"]["enable_sequence_parallel"] is False
     if request_mode == "auto":
         assert "accelerator_graph" not in plan["resolved"]
     else:
         assert plan["resolved"]["accelerator_graph"] == request_mode
     params = selected_hparams(model, train, trainer_config=config)
+    assert params["tp"] == model.tp
     assert all(value not in json.dumps(params) for value in ("SECRET", "/private/weights"))
     performance = params["performance"]
     assert performance["requested"]["accelerator_graph"] == request_mode
@@ -141,12 +153,16 @@ def test_execution_uses_only_the_final_trainer_flags(request_mode, disabled, per
         "reduce_dtype": "bfloat16",
         "sequence_parallel_degree": 1,
     }
+    if request_mode in ("all_groups", "per_group"):
+        with pytest.raises(ValueError, match="TP=CP=PP=EP=1"):
+            selected_hparams(model.model_copy(update={"tp": 4}), train)
 
 
 @pytest.mark.parametrize("lookahead,stored", [("auto", "auto"), ("full", "full"), ((1, 2), [1, 2])])
 def test_pipeline_and_lazy_execution_keep_requested_layout_and_known_decisions(lookahead, stored):
     model = make_test_model_config(
         name="qwen3/8B",
+        attn_mask_type="block_causal",
         tp=2,
         pp=2,
         num_pp_microbatches=4,
@@ -159,7 +175,7 @@ def test_pipeline_and_lazy_execution_keep_requested_layout_and_known_decisions(l
         pp_num_unshard_lookahead_factor=lookahead,
         fsdp_defer_gradient_reduction=True,
     )
-    train = make_test_train_config(data_loading="full_preload", preprocess_microbatch_groups_lazily=True)
+    train = make_test_train_config(preprocess_microbatch_groups_lazily=True)
     performance = selected_hparams(model, train)["performance"]
     requested = performance["requested"]
     assert requested["num_pp_microbatches"] == 4 and requested["fsdp_defer_gradient_reduction"]
@@ -214,7 +230,7 @@ def test_fsdp_settings_need_a_bound_config_before_reporting_engine_values(field,
     import torch
 
     model = make_test_model_config(name="qwen3/8B", dp_shard=2, **{field: value})
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: pytest.fail("SDK projection probed the accelerator"))
     recipe = selected_hparams(model, train)["performance"]
     assert recipe["requested"][field] == value
@@ -244,7 +260,7 @@ def test_region_text_stays_local_even_if_the_worker_supplies_unvalidated_names()
         ac_offload_regions=("attention.inner_attention",),
         local_compile_regions=("rope", "fused_binary_activation"),
     )
-    train = make_test_train_config(data_loading="streaming")
+    train = make_test_train_config()
     config = SimpleNamespace(
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -288,9 +304,8 @@ def test_rl_preflight_leaves_device_dependent_auto_selection_open():
 
 @pytest.mark.parametrize("cap,limit", [(None, 8), (0, 0), (4, 4)])
 def test_dist_muon_projects_the_configured_cap_separately_from_the_resolved_limit(cap, limit):
-    model = make_test_model_config(name="kimi_k3/debugmodel")
+    model = make_test_model_config(name="kimi_k3/debugmodel", attn_backend="varlen", attn_mask_type="block_causal")
     train = make_test_train_config(
-        data_loading="full_preload",
         optimizer={
             "name": "DistMuon",
             "max_nccl_ctas_for_comms": cap,
@@ -306,39 +321,63 @@ def test_dist_muon_projects_the_configured_cap_separately_from_the_resolved_limi
 def test_mini_dist_muon_has_no_implicit_nccl_cap():
     from tests.test_inkling2_grain_profile import _mini_dist_settings
 
-    model = make_test_model_config(name="inkling2_loop/Mini")
-    train = make_test_train_config(data_loading="streaming", **_mini_dist_settings())
+    model = make_test_model_config(name="inkling2_loop/Mini", dp_replicate=1, dp_shard=8, ep=8)
+    train = make_test_train_config(**_mini_dist_settings())
     performance = selected_hparams(model, train)["performance"]
     assert performance["requested"]["max_nccl_ctas_for_comms"] is None
     assert performance["resolved"]["max_nccl_ctas_for_comms"] == 0
 
 
-def test_grain_planning_width_distinguishes_request_from_loader_readback():
+def test_grain_planning_width_is_observed_only_on_the_bound_loader():
     model = make_test_model_config(name="qwen3/8B")
-    train = make_test_train_config(data_loading="streaming", grain_planner_window=128)
+    train = make_test_train_config()
+    assert train.uses_grain and train.prefetch_depth == 2
     pending = selected_hparams(model, train)["performance"]
-    assert pending["requested"]["grain_planner_window"] == 128
-    assert "grain_planner_window" not in pending["resolved"]
+    assert all("grain_planner_window" not in pending[part] for part in ("requested", "resolved"))
 
     training = SimpleNamespace(
         disable_accelerator_graphs=True,
         accelerator_graph_per_microbatch_group=False,
         preprocess_microbatch_groups_lazily=False,
     )
-    config = SimpleNamespace(training=training, dataloader=SimpleNamespace(window=16))
-    bound = selected_hparams(model, train, trainer_config=config)["performance"]
-    assert bound["requested"]["grain_planner_window"] == 128
-    assert bound["resolved"]["grain_planner_window"] == 16
-    ordinary = make_test_train_config(data_loading="full_preload")
-    inactive = selected_hparams(model, ordinary, trainer_config=config)["performance"]
+    config = SimpleNamespace(training=training, dataloader=SimpleNamespace())
+    for window in (None, True, 0, 1025, 16):
+        config.dataloader.window = window
+        bound = selected_hparams(model, train, trainer_config=config)["performance"]
+        assert "grain_planner_window" not in bound["requested"]
+        if window == 16:
+            assert bound["resolved"]["grain_planner_window"] == 16
+        else:
+            assert "grain_planner_window" not in bound["resolved"]
+    # A historical non-Grain loader must ignore an unrelated window attribute.
+    legacy = make_test_train_config(data_loading="full_preload")
+    inactive = selected_hparams(model, legacy, trainer_config=config)["performance"]
     assert all("grain_planner_window" not in inactive[part] for part in ("requested", "resolved"))
+
+
+def test_saved_grain_window_survives_raw_readback_without_becoming_a_recipe_request():
+    from titaninfra.config import TrainConfig
+
+    model = make_test_model_config(name="qwen3/8B")
+    raw = make_test_train_config(data_loading="streaming").model_dump(mode="json", exclude_unset=True)
+    raw.update(prefetch_factor=3, grain_planner_window=128)
+    original = json.dumps(raw, sort_keys=True)
+    restored = TrainConfig.from_manifest(raw)
+    assert restored.prefetch_depth == 3
+    pending = selected_hparams(model, restored)["performance"]
+    assert all("grain_planner_window" not in pending[section] for section in ("requested", "resolved"))
+    config = SimpleNamespace(dataloader=SimpleNamespace(window=128))
+    bound = selected_hparams(model, restored, trainer_config=config)["performance"]
+    assert "grain_planner_window" not in bound["requested"]
+    assert bound["resolved"]["grain_planner_window"] == 128
+    assert json.dumps(raw, sort_keys=True) == original
 
 
 def test_local_only_records_bound_execution_without_sdk_or_loader_state(tmp_path):
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput
 
     model = make_test_model_config(name="qwen3/8B")
-    train = make_test_train_config(data_loading="streaming", dump_folder=str(tmp_path), enable_wandb=False)
+    train = make_test_train_config(dump_folder=str(tmp_path), enable_wandb=False)
     with OrdinaryRunOutput(model, train, [], stage="pretrain", hf_ckpt_path=None, task_name=None) as output:
         training = SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -357,8 +396,8 @@ def test_local_only_records_bound_execution_without_sdk_or_loader_state(tmp_path
     assert output.paths.resolved_config.read_bytes() == recipe
 
 
-@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
-def test_ordinary_init_waits_for_loader_and_keeps_auto_batch_input(tmp_path, monkeypatch, loading):
+@pytest.mark.parametrize("legacy", [False, True], ids=["grain-default", "historical-preload"])
+def test_ordinary_init_waits_for_loader_and_keeps_auto_batch_input(tmp_path, monkeypatch, legacy):
     from titaninfra.monitoring import adapters
     from titaninfra.monitoring.lifecycle import resolve_lifecycle
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput
@@ -366,8 +405,10 @@ def test_ordinary_init_waits_for_loader_and_keeps_auto_batch_input(tmp_path, mon
 
     model = make_test_model_config(name="qwen3/0.6B")
     train = make_test_train_config(
-        data_loading=loading, dump_folder=str(tmp_path), enable_wandb=True, scheduler={"warmup_ratio": 0.25}
+        dump_folder=str(tmp_path), enable_wandb=True, scheduler={"warmup_ratio": 0.25},
+        **({"data_loading": "full_preload"} if legacy else {}),
     )
+    assert train.uses_grain is not legacy
     paths = resolve_lifecycle(train, inferred_task="cpt").paths
     assert paths.project is None
     settings = build_metrics_config(train, run_paths=paths, model_config=model, defer_wandb=True)
@@ -382,24 +423,25 @@ def test_ordinary_init_waits_for_loader_and_keeps_auto_batch_input(tmp_path, mon
     owner = object.__new__(OrdinaryRunOutput)
     owner.state, owner.persist = {}, lambda: None
     owner._model = model
-    owner._train = train if loading == "streaming" else train.model_copy(update={"steps": 30})
+    owner._train = train.model_copy(update={"steps": 30}) if legacy else train
     owner.metrics_rank = owner.rank = 0
     owner.trainer = SimpleNamespace(
         metrics_processor=SimpleNamespace(loggers=[pending]),
         dataloader=SimpleNamespace(main_steps=17),
         grain_target=8 * train.seq_len,
     )
-    if loading == "streaming":
-        owner.initialize_experiment(train)
-    else:
+    if legacy:
+        # The old loader replaced the requested steps before logger startup.
         owner.initialize_experiment(train.model_copy(update={"steps": 17}), resolved_global_batch_size=8)
+    else:
+        owner.initialize_experiment(train)
     (call,) = calls
     assert call["log_dir"] == str(paths.attempt_root) and call["tag"] == "model"
     params = call["config_dict"]
     assert owner.state["performance"] == params["performance"]
     assert params["global_batch_size"] == -1 and params["resolved_global_batch_size"] == 8
     assert params["steps"] == 17 and params["warmup_steps"] == 4
-    if loading == "full_preload":
+    if legacy:
         assert params["requested_steps"] == 30
     else:
         assert "requested_steps" not in params
@@ -408,10 +450,14 @@ def test_ordinary_init_waits_for_loader_and_keeps_auto_batch_input(tmp_path, mon
 
 
 @pytest.mark.parametrize(
-    ("loading", "warmup", "decay_type", "decay_steps"),
-    [("streaming", 8, "linear", 0), ("full_preload", 2, "constant", 2)],
+    ("legacy", "warmup", "decay_type", "decay_steps"),
+    [
+        pytest.param(False, 8, "linear", 0, id="grain-default-linear"),
+        pytest.param(False, 2, "constant", 2, id="grain-default-constant"),
+        pytest.param(True, 2, "constant", 2, id="historical-preload-constant"),
+    ],
 )
-def test_effective_phases_match_bound_scheduler_and_exclude_calibration(loading, warmup, decay_type, decay_steps):
+def test_effective_phases_match_bound_scheduler_and_exclude_calibration(legacy, warmup, decay_type, decay_steps):
     from unittest.mock import MagicMock
 
     import torch
@@ -423,12 +469,13 @@ def test_effective_phases_match_bound_scheduler_and_exclude_calibration(loading,
 
     model = make_test_model_config(name="qwen3/0.6B")
     train = make_test_train_config(
-        data_loading=loading,
         steps=4,
         scheduler={"warmup_steps": warmup, "decay_ratio": 0.75, "name": decay_type},
         moe_bias_schedule={"calibration_steps": 2},
         logging={"trackio": {"enabled": True}},
+        **({"data_loading": "full_preload"} if legacy else {}),
     )
+    assert train.uses_grain is not legacy
     config = build_torchtitan_trainer_config(
         model_spec=MagicMock(),
         model_config=model,
@@ -439,10 +486,9 @@ def test_effective_phases_match_bound_scheduler_and_exclude_calibration(loading,
         validator_cfg=MagicMock(),
         ckpt_setup=CheckpointSetup("checkpoints", "./outputs", None, False),
         ckpt_dir="checkpoints",
-        build_quantization_config_fn=lambda mc: {},
     )
     loader = SimpleNamespace(main_steps=4, cfg=SimpleNamespace(calibration=2))
-    if loading == "streaming":
+    if train.uses_grain:
         bind_schedule(config, train, loader)
         # Grain constructs the scheduler on the main phase, then prepends calibration.
         config.training.steps = loader.main_steps
@@ -460,10 +506,11 @@ def test_effective_phases_match_bound_scheduler_and_exclude_calibration(loading,
         dataloader=loader,
         grain_target=4 * train.seq_len,
     )
-    if loading == "streaming":
+    if train.uses_grain:
         apply_calibration_schedule(owner.trainer, train)
     owner.initialize_experiment(train, resolved_global_batch_size=4)
-    if loading == "full_preload":
+    if legacy:
+        # This path historically prepended calibration only after SDK binding.
         apply_calibration_schedule(owner.trainer, train)
     settings = owner._hparams
     observed = settings["performance"]

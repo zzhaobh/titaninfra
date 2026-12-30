@@ -155,6 +155,82 @@ def test_same_chat_request_reaches_the_default_server_and_trainer(fused, tmp_pat
     assert restored.train.receives_rollouts and not restored.train.uses_grain
 
 
+def test_chat_export_format_does_not_grant_renderer_or_kernel_support():
+    from titaninfra.rl.numerics import resolve_numerics, verify_worker_numerics
+
+    recipe = _chat_config()
+    settings = verify_worker_numerics(recipe)
+    assert settings.weight_export == "qwen3_chat" and settings.renderer_family == "qwen3"
+    assert settings.stop_token_ids == STOPS
+    assert settings.generator_dtype is None and "generator_cast_points" in settings.pending
+    historical = recipe.model_copy(update={"renderer": RendererConfig()})
+    assert resolve_numerics(historical).weight_export == settings.weight_export
+    with pytest.raises(ValueError, match="qwen3 chat renderer"):
+        verify_worker_numerics(historical)
+
+
+def test_chat_renderer_uses_the_declared_worker_not_the_name_or_export(monkeypatch):
+    from titaninfra.config import _rl_numerics
+    from titaninfra.config._decoder import RLWorker
+
+    recipe = _chat_config()
+    alias = SimpleNamespace(
+        model=SimpleNamespace(name="qwen3/equivalent", family="qwen3"),
+        renderer=recipe.renderer,
+        generator=recipe.generator,
+    )
+    # The template adapter alone does not grant checkpoint publication.
+    monkeypatch.setattr(_rl_numerics, "rl_worker", lambda _: RLWorker(qwen3_chat=True))
+    assert _resolve_renderer_family(alias) == "qwen3"
+    monkeypatch.setattr(_rl_numerics, "rl_worker", lambda _: RLWorker(weight_export="qwen3_chat"))
+    with pytest.raises(ValueError, match="text-only"):
+        _resolve_renderer_family(recipe)
+
+
+def test_legacy_engine_probe_cannot_start_a_runtime_or_publish_without_a_template(tmp_path):
+    import asyncio
+    from unittest.mock import Mock
+
+    from titaninfra.config._rl_numerics import requires_worker_renderer
+    from titaninfra.rl.numerics import verify_worker_numerics
+    from titaninfra.rl.runtime.monarch import MonarchRuntime
+    from titaninfra.rl.services.trainer import RLTrainerService
+
+    legacy = _make_config(model=make_test_model_config(name="qwen3/8B"))
+    assert not requires_worker_renderer(legacy)
+    assert verify_worker_numerics(legacy).renderer_family == "kimi_vl"
+    assert requires_worker_renderer(_chat_config())
+    assert requires_worker_renderer(_make_config())
+    with pytest.raises(ValueError, match="does not match"):
+        MonarchRuntime(legacy, hf_ckpt_path=str(tmp_path))
+
+    transfer = Mock()
+    service = RLTrainerService(legacy, str(tmp_path), transfer_factory=transfer)
+    service._initialized = True
+    service._version = 0
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(service.publish_weights(0))
+    transfer.assert_not_called()
+    assert not service._publish_incomplete
+
+
+@pytest.mark.parametrize("flag", ["--worker-cls", "--worker_cls=unverified"])
+def test_unrequested_generator_kernel_provider_is_rejected_at_the_actor_boundary(flag):
+    from titaninfra.rl.runtime.monarch import GeneratorServiceFactory
+
+    cfg = _chat_config()
+    options = (flag,) if "=" in flag else (flag, "unverified")
+    with pytest.raises(ValueError, match="kernel worker"):
+        GeneratorServiceFactory(
+            vllm_config=cfg.generator_for_replica(),
+            hf_ckpt_path="/unused",
+            model_family="qwen3",
+            renderer_family="qwen3",
+            server_command=("vllm", "serve", "/unused", *options),
+            server_port=18090,
+        )
+
+
 @pytest.mark.parametrize(
     ("section", "change"),
     [
@@ -204,7 +280,7 @@ def test_trainer_checks_actual_publication_target_before_engine(tmp_path, fused,
 
     from titaninfra.config import FusedSwiGLU, KernelConfig
     from titaninfra.rl.runtime.monarch import _generator_configs
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
 
     config = _chat_config()
     if fused:
@@ -223,7 +299,7 @@ def test_trainer_checks_actual_publication_target_before_engine(tmp_path, fused,
         "seed_type": (malformed,),
     }[change]
     create = Mock(side_effect=AssertionError("reached engine"))
-    service = TrainerService(config, str(tmp_path), generator_configs=targets, engine_factory=create)
+    service = RLTrainerService(config, str(tmp_path), generator_configs=targets, engine_factory=create)
     if change in {"omitted", "matching"}:
         with pytest.raises(AssertionError, match="reached engine"):
             asyncio.run(service.initialize())

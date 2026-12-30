@@ -67,7 +67,7 @@ def _archive(**updates):
 @pytest.mark.parametrize("section", ["optimizer", "scheduler"])
 def test_typed_sections_require_settings_and_reject_bare_strings(section):
     assert TrainConfig.model_fields[section].discriminator == "name"
-    payload = _train(num_workers=1).model_dump()
+    payload = _train().model_dump()
     tag = payload.pop(section)["name"]
     with pytest.raises(ValidationError) as missing:
         TrainConfig.model_validate(payload)
@@ -184,7 +184,7 @@ def test_invalid_mixed_choices_reuse_only_the_current_branch_and_keep_rl_prefix(
 
 
 def test_changing_union_tags_requires_complete_replacements_and_drops_old_settings():
-    source = _train(data_loading="full_preload")
+    source = _train()
     with pytest.raises(ValidationError, match="min_lr_ratio"):
         source.model_copy(update={"scheduler": {"name": "linear", "warmup_ratio": 0.1}})
     with pytest.raises(ValidationError, match="state_dtype"):
@@ -228,7 +228,7 @@ def test_failed_assignment_and_parent_revalidation_reject_cross_domain_changes()
 
 
 def test_edited_optimizer_cannot_enable_grain_only_offload_before_launch():
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.config import ClusterConfig, preflight
     from titaninfra.rl import RLTrainer
 
@@ -239,7 +239,7 @@ def test_edited_optimizer_cannot_enable_grain_only_offload_before_launch():
 
     # Fail before resolving devices or reading training data.
     for launch in (
-        lambda: Trainer(rl.model, ordinary, []),
+        lambda: OfflineTrainer(rl.model, ordinary, []).run(),
         lambda: preflight(model=rl.model, train=ordinary, cluster=ClusterConfig(gpus_per_node=4)),
         lambda: RLConfig.model_validate(rl),
         lambda: preflight(rl=rl, cluster=ClusterConfig(gpus_per_node=4)),
@@ -342,7 +342,7 @@ def test_rollout_binding_isolates_mutable_training_settings_in_both_directions(s
     assert bound.model_fields_set == source.model_fields_set
     assert bound.optimizer.model_fields_set == source.optimizer.model_fields_set
     assert bound.scheduler.model_fields_set == source.scheduler.model_fields_set
-    assert bound.receives_rollouts and not bound.uses_grain and bound.num_workers == 0
+    assert bound.receives_rollouts and not bound.uses_grain
     assert "data_loading" not in bound.model_dump()
     assert "num_workers" not in bound.model_fields_set
 

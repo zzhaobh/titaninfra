@@ -8,7 +8,7 @@ import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
 from tests.rl.public_config_fixtures import _make_config
-from titaninfra.config import FusedSwiGLU, KernelConfig, VisionTrainingConfig
+from titaninfra.config import FusedSwiGLU, KernelConfig, LoRAConfig, VisionTrainingConfig
 from titaninfra.config._kernels import FUSED_SWIGLU_IMPLEMENTATION
 from titaninfra.planning.mesh import Mesh
 from titaninfra.planning.verification import GROUP_AXES
@@ -82,7 +82,7 @@ def test_real_transformed_spec_binds_once_on_meta(config):
         ("name", "inkling2_loop/Mini", "SiTUGLU"),
         ("name", "qwen3/debugmodel_moe", "dense"),
         ("dtype", "mxfp8", "BF16"),
-        ("lora_rank", 8, "LoRA"),
+        ("lora", LoRAConfig(rank=8), "LoRA"),
         ("cpu_offload", True, "cpu_offload"),
         ("local_compile_regions", ["fused_binary_activation"], "fused_binary_activation"),
         ("kernel_impls", ["hc_pre"], "kernel_impls"),
@@ -229,7 +229,7 @@ def test_private_service_checks_the_installed_activation_across_load(config, eng
         return True
 
     engine.load_checkpoint = restore
-    service = trainer.TrainerService(
+    service = trainer.RLTrainerService(
         config, str(tmp_path), engine_factory=lambda *_: engine, generator_configs=(config.generator,)
     )
     with pytest.raises(ValueError, match=r"layers\.3"):

@@ -52,7 +52,7 @@ Agreed service seams (faked below, real ones land in ``services/``):
   ``group_id`` per group and passes it through.
 * trainer service: async ``train(groups, expected_version) -> int`` (the
   new policy version) and async ``publish_weights(version) -> receipt``.
-  The real ``TrainerService`` performs the official ``send_weights`` —
+  The real ``RLTrainerService`` performs the official ``send_weights`` —
   HTTP metadata plus the NCCL rendezvous/transfer — inside
   ``publish_weights`` as a single step; the controller must not split the
   two NCCL sides into separate calls. The controller prefers
@@ -608,6 +608,21 @@ def test_empty_step_advances_only_cursor_and_sidecar():
     assert state["totals"] == {"accepted": 0, "excluded": 4, "pending": 0}
     event = next(event for event in services.events if event[0] == "save_checkpoint")
     assert event[2] is False
+
+
+def test_final_empty_draw_forwards_force_without_updating_the_version():
+    services = _services({"s1": (1.0, 1.0), "s2": (2.0, 2.0)})
+    controller = _controller(services)
+    calls = []
+
+    async def save(state, *, optimizer_updated, force):
+        calls.append((state["policy_version"], state["data_cursor"], optimizer_updated, force))
+        return False
+
+    services.trainer.save_checkpoint = save
+    result = _run(controller.run_step(_SAMPLES, force_checkpoint=True))
+    assert result.state is RunState.COMMITTED and not result.optimizer_updated
+    assert calls == [(0, 2, False, True)]
 
 
 def test_exited_generator_keeps_the_previous_update_and_durable_cursor():

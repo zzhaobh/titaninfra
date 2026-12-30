@@ -13,7 +13,7 @@ from torchtitan.components.loss import ChunkedLossWrapper
 from tests.rl.public_config_fixtures import _make_config
 from titaninfra.config import DisjointGPUConfig, LoggingConfig, MetricsConfig, TISConfig, VLLMConfig
 from titaninfra.rl.services.old_policy import OldPolicyMixin, run_tis_correction_writeback
-from titaninfra.rl.services.trainer import TrainerService, TrainerStateError
+from titaninfra.rl.services.trainer import RLTrainerService, TrainerStateError
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +253,7 @@ def test_train_local_column(rank, enabled, logging_enabled, metrics_enabled, mon
     )
 
     generator = VLLMConfig(base_url="http://127.0.0.1:18091")
-    service = TrainerService(
+    service = RLTrainerService(
         SimpleNamespace(
             algorithm=algo,
             mtp=None,

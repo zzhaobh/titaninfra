@@ -1,6 +1,8 @@
 import json
 
 from titaninfra.config.message_mask import block_multiplier
+from titaninfra.data.inkling2_base import EOS as BASE_EOS
+from titaninfra.data.inkling2_base import base_sft_segments, uses_base_sft_template
 from titaninfra.data.inkling2_effort import INKLING_EFFORTS
 from titaninfra.data.schema import (
     ActionBlock,
@@ -97,11 +99,15 @@ class Inkling2Encoder:
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
+        self._base_sft = uses_base_sft_template(tokenizer)
+        self.supports_supervise_only = not self._base_sft
 
     def generation_transition(self, sample):
         return ""
 
     def stop_policy(self):
+        if self._base_sft:
+            return StopPolicy(self.name, (BASE_EOS,), BASE_EOS)
         ids = tuple(self.tokenizer.encode(_INKLING2.eos_token, add_special_tokens=False))
         eos = getattr(self.tokenizer, "eos_token_id", None)
         if ids != (200006,) or eos not in (None, 200006):
@@ -109,6 +115,8 @@ class Inkling2Encoder:
         return StopPolicy(self.name, ids, eos)
 
     def parse_completion(self, token_ids, *, finish_reason, context=None):
+        if self._base_sft:
+            raise ValueError("Mini Base SFT does not support rollout parsing")
         if action_enabled(self.tokenizer):
             from titaninfra.recipes.action.parsing import parse_inkling_action
 
@@ -128,6 +136,8 @@ class Inkling2Encoder:
         return ParsedCompletion(Message("assistant", blocks), content, stop, finish_reason)
 
     def encode_segments(self, sample: NormalizedSample, *, type_overrides=None) -> list[Segment]:
+        if self._base_sft:
+            return base_sft_segments(self.tokenizer, sample, type_overrides=type_overrides)
         segments = []
         if sample.tools:
             specs = [tool_spec(tool) for tool in sample.tools]

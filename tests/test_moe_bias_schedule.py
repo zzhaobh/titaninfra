@@ -79,7 +79,7 @@ def _make_trainer(model):
     # optimizer container itself moved one level deeper to
     # trainer.engine.optim.optimizers (Optim wraps OptimizersContainer) —
     # see _pretrain_helpers.py's matching trainer.engine.optim.optimizers
-    # reads and engine/train_step.py's TitanInfraTrainingEngine for the
+    # reads and engine/train_step.py's TrainingEngine for the
     # real optim_step()/num_completed_steps semantics this mock mirrors.
     trainer.engine._apply_bias_schedule = None
     trainer.engine.model_parts = [model]
@@ -262,11 +262,11 @@ def test_native_bias_schedule(coeff, completed, frozen):
     Inkling2Mini._register_optimizer_hooks(optimizer, [model], context)
     from unittest.mock import patch
 
-    from torchtitan.training_engine import TrainingEngine
+    from torchtitan.training_engine import TrainingEngine as TorchTitanTrainingEngine
 
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
 
-    engine = object.__new__(TitanInfraTrainingEngine)
+    engine = object.__new__(TrainingEngine)
     engine.model_parts = [model]
     engine.optim = NS(optimizers=optimizer)
     engine.num_completed_steps = 0
@@ -276,8 +276,8 @@ def test_native_bias_schedule(coeff, completed, frozen):
     for scale in [10, 10, 1, 0, 0][completed:]:
         before = moe.expert_bias_E.clone()
         moe.router.tokens_per_expert_E.copy_(torch.tensor([5, 1, 0, 0]))
-        with patch.object(TrainingEngine, "forward_backward"):
-            TitanInfraTrainingEngine.forward_backward(
+        with patch.object(TorchTitanTrainingEngine, "forward_backward"):
+            TrainingEngine.forward_backward(
                 engine, microbatch_groups=[[], []], global_loss_token_counts=3,
                 global_routing_token_counts=torch.tensor([6]),
             )

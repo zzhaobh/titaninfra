@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from time import sleep as _settle_sleep
 from typing import BinaryIO, TypedDict
 
 from titaninfra.utils.atomic_directory import install
@@ -21,8 +22,10 @@ SIDECAR_NAME = "rl_state.json"
 CHECKPOINT_INTEGRITY_KEY = "checkpoint_integrity"
 _STEP = re.compile(r"step-(0|[1-9][0-9]*)")
 _SHARD = re.compile(r"__([0-9]+)_[0-9]+\.distcp")
+_SEGMENT = re.compile(r"__(0|[1-9][0-9]*)_(?:0|[1-9][0-9]*)_0\.distcp")
 _METADATA = ".metadata"
 _PRUNED = "PRUNED_NOT_RESUMABLE.json"
+_FileStamps = dict[str, tuple[int, int, int, int, int]]
 
 
 class CheckpointIntegrityError(ValueError):
@@ -51,7 +54,7 @@ def _checkpoint_files(step_dir: Path) -> set[str]:
     return {name for name in entries if name == _METADATA or name.endswith(".distcp")}
 
 
-def _file_stamps(step_dir: Path, names: set[str]) -> dict[str, tuple[int, int, int, int, int]]:
+def _file_stamps(step_dir: Path, names: set[str]) -> _FileStamps:
     try:
         return {name: _fingerprint((step_dir / name).lstat()) for name in names}
     except OSError as exc:
@@ -128,6 +131,7 @@ def _receipt_files(
     scan_stats: dict | None = None,
     copy_to: Path | None = None,
     prefetch_depth: int = 0,
+    prepared: _FileStamps | None = None,
 ) -> dict[str, FileReceipt]:
     def read_file(name: str) -> FileReceipt:
         path = step_dir / name
@@ -140,6 +144,8 @@ def _receipt_files(
     # The per-file check ends when that descriptor closes. Pin earlier files
     # until the slowest reader finishes, without another pass over shard bytes.
     before = _file_stamps(step_dir, names)
+    if prepared is not None and before != prepared:
+        raise CheckpointIntegrityError(f"checkpoint {step_dir} changed before the integrity scan")
     scan_start = _scan_clock() if scan_stats is not None else None
     io_before = _read_io_counters() if scan_start is not None else {}
     # Filter metadata first so a failure there avoids reading any large shards.
@@ -163,8 +169,22 @@ def _receipt_files(
                 timings[name] = timing
     if _checkpoint_files(step_dir) != names:
         raise CheckpointIntegrityError(f"checkpoint {step_dir} file inventory changed while being read")
-    if before != _file_stamps(step_dir, names):
-        raise CheckpointIntegrityError(f"checkpoint {step_dir} files changed during the integrity scan")
+    after = _file_stamps(step_dir, names)
+    if before != after:
+        # Keep checkpoint_hash._fingerprint order. Report the two original observations without a third stat.
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        changes = {
+            name: {
+                key: {"before": old, "after": new}
+                for key, old, new in zip(fields, before[name], after[name], strict=True)
+                if old != new
+            }
+            for name in sorted(names)
+            if before[name] != after[name]
+        }
+        raise CheckpointIntegrityError(
+            f"checkpoint {step_dir} files changed during the integrity scan: changed_stamps={json.dumps(changes)}"
+        )
     if scan_stats is not None and len(timings) == len(shards):
         io_after = _read_io_counters()
         scan_stats.update(
@@ -179,15 +199,65 @@ def _writer_files(step_dir: Path, expected_rank_count: int | None) -> set[str]:
     names = _checkpoint_files(step_dir)
     if _METADATA not in names:
         raise CheckpointIntegrityError(f"checkpoint {step_dir} is missing {_METADATA}")
+    _validate_shards(step_dir, names, expected_rank_count)
+    return names
+
+
+def _validate_shards(step_dir: Path, names: set[str], expected_rank_count: int | None) -> None:
+    """BoundedFileSystemWriter numbers earlier parts by item offset and keeps the native final shard."""
     ranks = set()
     for name in names - {_METADATA}:
         match = _SHARD.fullmatch(name)
-        if match is None:
+        if match is not None:
+            ranks.add(int(match[1]))
+            continue
+        segment = _SEGMENT.fullmatch(name)
+        if segment is None:
             raise CheckpointIntegrityError(f"checkpoint {step_dir} has an unexpected DCP shard {name}")
-        ranks.add(int(match[1]))
+        rank = segment[1]
+        # Offsets can have gaps. The committed inventory pins every intermediate file.
+        if f"__{rank}_0_0.distcp" not in names or f"__{rank}_0.distcp" not in names:
+            raise CheckpointIntegrityError(f"checkpoint {step_dir} has incomplete DCP segments for rank {rank}")
     if not ranks or (expected_rank_count is not None and ranks != set(range(expected_rank_count))):
         raise CheckpointIntegrityError(f"checkpoint {step_dir} is incomplete: found DCP shard ranks {sorted(ranks)}")
-    return names
+
+
+def _on_efc(step_dir: Path) -> bool:
+    """Match the actual Linux device, including bind mounts, independently of the path prefix."""
+    try:
+        device = step_dir.stat().st_dev
+        number = f"{os.major(device)}:{os.minor(device)}".encode()
+        with Path("/proc/self/mountinfo").open("rb") as mounts:
+            return any(b" - fuse.aliyun-alinas-efc " in line and line.split(maxsplit=3)[2] == number for line in mounts)
+    except (AttributeError, OSError):
+        return False
+
+
+def _prepare_efc_write(step_dir: Path, names: set[str]) -> tuple[_FileStamps, dict[str, FileReceipt]]:
+    """Bind the freshly renamed DCP metadata before the first scan on EFC."""
+    initial = _file_stamps(step_dir, names)
+    metadata = initial[_METADATA]
+    if metadata[4] <= metadata[3]:
+        return initial, {}
+
+    # EFC can initially report the local rename time, then return the original
+    # mtime as ctime. Only accept that exact transition before the scan, and
+    # only with identical metadata bytes. Never retry an integrity failure.
+    anchor = _file_receipt(step_dir / _METADATA, None)
+    refreshed = {**initial, _METADATA: (*metadata[:4], metadata[3])}
+    # Bound the wait even when ctime is legitimately newer. A stable file
+    # still has to pass the full scan, including the original metadata hash.
+    current = initial
+    for _ in range(45):
+        _settle_sleep(1)
+        current = _file_stamps(step_dir, names)
+        if current == refreshed:
+            break
+        if current != initial:
+            raise CheckpointIntegrityError(f"checkpoint {step_dir} changed while awaiting metadata refresh")
+    if _checkpoint_files(step_dir) != names:
+        raise CheckpointIntegrityError(f"checkpoint {step_dir} inventory changed before the integrity scan")
+    return current, {_METADATA: anchor}
 
 
 def build_checkpoint_integrity(
@@ -205,8 +275,15 @@ def build_checkpoint_integrity(
     _validate_hash_workers(hash_workers)
     validate_prefetch_depth(prefetch_depth)
     names = _writer_files(step_dir, expected_rank_count)
+    prepared, expected = _prepare_efc_write(step_dir, names) if _on_efc(step_dir) else (None, {})
     files = _receipt_files(
-        step_dir, names, {}, hash_workers=hash_workers, scan_stats=scan_stats, prefetch_depth=prefetch_depth
+        step_dir,
+        names,
+        expected,
+        hash_workers=hash_workers,
+        scan_stats=scan_stats,
+        prefetch_depth=prefetch_depth,
+        prepared=prepared,
     )
     return {"schema_version": 1, "files": files}
 
@@ -237,7 +314,6 @@ def _validated_inventory(step_dir: Path, manifest: object) -> dict[str, FileRece
     for name, receipt in files.items():
         if (
             not isinstance(name, str)
-            or (name != _METADATA and _SHARD.fullmatch(name) is None)
             or not isinstance(receipt, dict)
             or type(receipt.get("size_bytes")) is not int
             or receipt["size_bytes"] < 0
@@ -252,6 +328,7 @@ def _validated_inventory(step_dir: Path, manifest: object) -> dict[str, FileRece
         raise CheckpointIntegrityError(
             f"checkpoint {step_dir} file inventory mismatch (missing={missing}, unexpected={unexpected})"
         )
+    _validate_shards(step_dir, names, None)
     return files
 
 

@@ -15,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "recipes/inkling2_mini"
 LAUNCHER = ROOT / "scripts/tools/launch_multinode.sh"
+CONTROLS = {"pretrain": "pretrain_adamw", "sft": "sft_adamw", "grpo": "grpo_muon_adamw"}
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +25,7 @@ def recipe_argv(monkeypatch):
     monkeypatch.delenv("NPROC_PER_NODE", raising=False)
 
 
-@pytest.mark.parametrize("name", ["pretrain", "sft", "grpo"])
+@pytest.mark.parametrize("name", [*CONTROLS, *CONTROLS.values()])
 def test_fresh_cpu_preview_and_preflight_ignore_the_launch_environment(name, tmp_path):
     # Test cold imports. Other tests in the pytest process may have already initialized the engines.
     script = """
@@ -114,18 +115,27 @@ def test_import_only_constructs_typed_configs(name, tmp_path, monkeypatch):
 
     path = RECIPES / f"{name}.py"
     tree = ast.parse(path.read_text())
-    assert not any(isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) for node in ast.walk(tree))
+    definitions = [
+        node.name for node in ast.walk(tree)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    assert definitions == (["geometry3k_config", "run_geometry3k"] if name == "grpo" else [])
+    assert not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in definitions
+        for node in ast.walk(tree)
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["preview", "--no-cli"])
     monkeypatch.setenv("WORLD_SIZE", "7")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "3")
     monkeypatch.delenv("TITANINFRA_INKLING2_RAW", raising=False)
     recipe = runpy.run_path(str(path))
-    assert recipe["cluster"] == ClusterConfig(nodes=1, gpus_per_node=4 if name == "grpo" else 1)
+    assert recipe["cluster"] == ClusterConfig(nodes=1, gpus_per_node=8)
     assert isinstance(recipe["model"], ModelConfig)
     assert recipe["model"].dp_shard == recipe["model"].ep == recipe["cluster"].gpus_per_node
     train = recipe["train"]
     assert isinstance(train, TrainConfig)
+    assert train.optimizer.name == "DistMuon"
     assert train.log_interval == recipe["logging"].metrics.interval == 1
     assert train.ckpt_interval == recipe["logging"].checkpoint.interval == {"pretrain": 10, "sft": 5, "grpo": 1}[name]
     if name == "grpo":
@@ -133,11 +143,12 @@ def test_import_only_constructs_typed_configs(name, tmp_path, monkeypatch):
         assert isinstance(cfg, RLConfig)
         assert isinstance(cfg.resources, ColocatedGPUConfig)
         assert isinstance(cfg.generator, RLGeneratorConfig)
-        assert cfg.resources.trainer_gpus == cfg.resources.allocated_gpu_count == 4
+        assert cfg.resources.trainer_gpus == cfg.resources.allocated_gpu_count == 8
         assert "data_loading" not in train.model_fields_set
-        assert cfg.train.receives_rollouts and not cfg.train.uses_grain and cfg.train.num_workers == 0
+        assert cfg.train.receives_rollouts and not cfg.train.uses_grain
         saved = cfg.model_dump(mode="json")
-        assert "data_loading" not in saved["train"]
+        offline = {"data_loading", "num_workers", "worker_cpu_cores", "multimodal_worker_cpu_ratio"}
+        assert offline.isdisjoint(saved["train"])
         assert saved["resources"]["placement"] == "colocated"
         assert "mode" not in saved["schedule"]
         assert not {
@@ -156,27 +167,32 @@ def test_import_only_constructs_typed_configs(name, tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("name,nodes", [("pretrain", 2), ("sft", 2), ("grpo", 1)])
-def test_edited_cpu_proposal_matches_awarded_recipe(name, nodes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["pretrain", "sft", "grpo"])
+@pytest.mark.parametrize("control", [False, True])
+def test_edited_cpu_proposal_matches_awarded_recipe(name, control, tmp_path, monkeypatch):
     import torch
 
     import titaninfra
     import titaninfra.rl as rl
     from titaninfra.config import preflight
 
-    source = (RECIPES / f"{name}.py").read_text()
-    old = f"preview = ClusterConfig(nodes=1, gpus_per_node={4 if name == 'grpo' else 1})"
+    file = CONTROLS[name] if control else name
+    source = (RECIPES / f"{file}.py").read_text()
+    nodes = 1 if name == "grpo" else 2
+    local = 8 if control or name == "grpo" else 4
+    default = (4 if name == "grpo" else 1) if control else 8
+    old = f"preview = ClusterConfig(nodes=1, gpus_per_node={default})"
     path = tmp_path / f"{name}.py"
-    path.write_text(source.replace(old, f"preview = ClusterConfig(nodes={nodes}, gpus_per_node=8)"))
+    path.write_text(source.replace(old, f"preview = ClusterConfig(nodes={nodes}, gpus_per_node={local})"))
     proposed = runpy.run_path(str(path))
-    assert (proposed["cluster"].nodes, proposed["cluster"].gpus_per_node) == (nodes, 8)
-    monkeypatch.setattr(titaninfra, "Trainer", Mock())
+    assert (proposed["cluster"].nodes, proposed["cluster"].gpus_per_node) == (nodes, local)
+    monkeypatch.setitem(vars(titaninfra), "OfflineTrainer", Mock())
     monkeypatch.setattr(rl, "RLTrainer", Mock())
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.setenv("TITANINFRA_INKLING2_RAW", "unused")
     monkeypatch.delenv("LOCAL_RANK", raising=False)
-    monkeypatch.setenv("WORLD_SIZE", "1" if name == "grpo" else str(nodes * 8))
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("WORLD_SIZE", "1" if name == "grpo" else str(nodes * local))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local))
     actual = runpy.run_path(str(path), run_name="__main__")
 
     def plan(recipe):
@@ -191,7 +207,7 @@ def test_edited_cpu_proposal_matches_awarded_recipe(name, nodes, tmp_path, monke
 @pytest.mark.parametrize("nodes,gpus,error", [(2, 4, "single host"), (1, 3, "even number"), (1, 10, "hard_math")])
 def test_invalid_grpo_proposal_is_rejected_before_allocation(nodes, gpus, error, tmp_path):
     path = tmp_path / "grpo.py"
-    source = (RECIPES / path.name).read_text()
+    source = (RECIPES / "grpo_muon_adamw.py").read_text()
     path.write_text(source.replace("nodes=1, gpus_per_node=4", f"nodes={nodes}, gpus_per_node={gpus}"))
     with pytest.raises(ValueError, match=error):
         runpy.run_path(str(path))
@@ -207,10 +223,11 @@ def test_grain_launcher_passes_the_allocated_mesh_and_input_budget(monkeypatch, 
     monkeypatch.setenv("WORLD_SIZE", str(world))
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local))
     trainer = Mock()
-    monkeypatch.setattr(titaninfra, "Trainer", trainer)
-    recipe = runpy.run_path(str(RECIPES / f"{name}.py"), run_name="__main__")
+    monkeypatch.setitem(vars(titaninfra), "OfflineTrainer", trainer)
+    recipe = runpy.run_path(str(RECIPES / f"{name}_adamw.py"), run_name="__main__")
     model, train, streams = recipe["model"], recipe["train"], recipe["streams"]
     trainer.assert_called_once_with(model=model, train=train, streams=streams)
+    trainer.return_value.run.assert_called_once_with()
     assert (recipe["cluster"].nodes, recipe["cluster"].gpus_per_node) == (world // local, local)
     assert resolve_data_parallel(model) == (world, local)
     assert (model.dp_replicate, model.ep) == (world // local, ep)
@@ -269,10 +286,12 @@ def test_single_grpo_controller_uses_awarded_devices(monkeypatch, visible, grant
     trainer = Mock()
     trainer.return_value.run.return_value = SimpleNamespace(steps=2)
     monkeypatch.setattr(rl, "RLTrainer", trainer)
-    recipe = runpy.run_path(str(RECIPES / "grpo.py"), run_name="__main__")
+    recipe = runpy.run_path(str(RECIPES / "grpo_muon_adamw.py"), run_name="__main__")
     cfg = recipe["config"]
     assert (recipe["cluster"].nodes, recipe["cluster"].gpus_per_node) == (1, gpus)
-    assert cfg.resources.sleep_preserve_parameter_names == cfg.resources.serving_preserve_parameter_globs(cfg.model.family)
+    assert cfg.resources.sleep_preserve_parameter_names == cfg.resources.serving_preserve_parameter_globs(
+        cfg.model.family
+    )
     trainer.assert_called_once_with(cfg, hf_ckpt_path=recipe["hf"])
     trainer.return_value.run.assert_called_once_with()
     assert os.environ["TITANINFRA_INKLING2_RAW"] == recipe["raw"]
@@ -337,7 +356,7 @@ def test_grpo_rejects_incomplete_groups_or_too_few_questions(monkeypatch, gpus, 
     trainer = Mock(side_effect=AssertionError("invalid allocation reached the trainer"))
     monkeypatch.setattr(rl, "RLTrainer", trainer)
     with pytest.raises(ValueError, match=error):
-        runpy.run_path(str(RECIPES / "grpo.py"), run_name="__main__")
+        runpy.run_path(str(RECIPES / "grpo_muon_adamw.py"), run_name="__main__")
     trainer.assert_not_called()
 
 
@@ -353,14 +372,14 @@ def test_invalid_preflight_stops_before_trainer_or_raw_weights(monkeypatch, name
     check.return_value.require_valid.side_effect = ValueError("invalid plan")
     forbidden = Mock(side_effect=AssertionError("invalid plan reached the trainer"))
     monkeypatch.setattr(configs, "preflight", check)
-    monkeypatch.setattr(titaninfra, "Trainer", forbidden)
+    monkeypatch.setitem(vars(titaninfra), "OfflineTrainer", forbidden)
     monkeypatch.setattr(rl, "RLTrainer", forbidden)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.delenv("LOCAL_RANK", raising=False)
     monkeypatch.setenv("TITANINFRA_INKLING2_RAW", "untouched")
-    monkeypatch.setenv("WORLD_SIZE", "1" if name == "grpo" else "12")
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
-    monkeypatch.setenv("NPROC_PER_NODE", "4")
+    monkeypatch.setenv("WORLD_SIZE", "1" if name == "grpo" else "8")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("NPROC_PER_NODE", "8")
 
     with pytest.raises(ValueError, match="invalid plan"):
         runpy.run_path(str(RECIPES / f"{name}.py"), run_name="__main__")
@@ -370,13 +389,13 @@ def test_invalid_preflight_stops_before_trainer_or_raw_weights(monkeypatch, name
     check.return_value.require_valid.assert_called_once_with()
     bound = check.call_args.kwargs
     cluster = bound["cluster"]
-    assert cluster == configs.ClusterConfig(nodes=1 if name == "grpo" else 3, gpus_per_node=4)
+    assert cluster == configs.ClusterConfig(nodes=1, gpus_per_node=8)
     if name == "grpo":
         assert set(bound) == {"rl", "cluster"}
-        assert bound["rl"].resources.allocated_gpu_count == 4
+        assert bound["rl"].resources.allocated_gpu_count == 8
     else:
         assert set(bound) == {"model", "train", "cluster"}
-        assert (bound["model"].dp_replicate, bound["model"].dp_shard) == (3, 4)
+        assert (bound["model"].dp_replicate, bound["model"].dp_shard) == (1, 8)
 
 
 def _mini_recipe_spec(path, name, gpus):
@@ -454,7 +473,7 @@ def test_mini_backend_is_the_only_recipe_change(name, gpus, tmp_path, monkeypatc
     # The CPU-only spec and the standard dispatcher must work without DeepEP installed.
     monkeypatch.setitem(sys.modules, "deep_ep", None)
     path = tmp_path / f"{name}.py"
-    source = (RECIPES / path.name).read_text()
+    source = (RECIPES / f"{CONTROLS[name]}.py").read_text()
     assert source.count('ep_backend="standard"') == 1
     payloads = []
     for backend, owner in (("standard", AllToAllTokenDispatcher), ("deepep", GroupUniformDeepEPTokenDispatcher)):
@@ -487,7 +506,7 @@ def test_mini_backend_is_the_only_recipe_change(name, gpus, tmp_path, monkeypatc
     assert payloads[0] == payloads[1]
 
 
-@pytest.mark.parametrize("name", ["pretrain", "sft", "grpo"])
+@pytest.mark.parametrize("name", [*CONTROLS, *CONTROLS.values()])
 def test_direct_recipe_rejects_arguments_before_cuda_or_trainer(monkeypatch, name):
     import torch
 
@@ -496,7 +515,7 @@ def test_direct_recipe_rejects_arguments_before_cuda_or_trainer(monkeypatch, nam
 
     forbidden = Mock(side_effect=AssertionError("unexpected device probe or training"))
     monkeypatch.setattr(torch.cuda, "device_count", forbidden)
-    monkeypatch.setattr(titaninfra, "Trainer", forbidden)
+    monkeypatch.setitem(vars(titaninfra), "OfflineTrainer", forbidden)
     monkeypatch.setattr(rl, "RLTrainer", forbidden)
     monkeypatch.setattr(sys, "argv", [name, "--lr=-1"])
     with pytest.raises(SystemExit, match="accepts no script arguments"):
@@ -647,12 +666,12 @@ def test_bad_flags_fail_before_cache_setup(launch, tmp_path, env, field):
     assert "executable=" not in result.stdout and not (tmp_path / "cache").exists()
 
 
-@pytest.mark.parametrize("name", ["pretrain", "sft", "grpo"])
+@pytest.mark.parametrize("name", [*CONTROLS, *CONTROLS.values()])
 def test_mini_rejects_script_arguments_before_launch(launch, tmp_path, name):
     path = RECIPES / f"{name}.py"
     alias = tmp_path / "alias.py"
     alias.symlink_to(path)
-    prefix = ["--controller"] if name == "grpo" else []
+    prefix = ["--controller"] if name in {"grpo", CONTROLS["grpo"]} else []
     for target in (path.relative_to(ROOT), alias):
         result = launch(*prefix, str(target), "--lr=-1")
         assert result.returncode != 0 and "accepts no script arguments" in result.stderr

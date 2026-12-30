@@ -1,4 +1,4 @@
-"""Race-checked SHA-256 reads for checkpoint files."""
+"""SHA-256 of logical tensor contents and race-checked checkpoint files."""
 
 import hashlib
 import os
@@ -10,9 +10,23 @@ from contextlib import closing
 from functools import partial
 from itertools import islice
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 _PREFETCH_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def tensor_digest(tensor: "Tensor") -> str:
+    """Hash dense values in logical order without converting the source dtype."""
+    import torch
+
+    flat = tensor.detach().contiguous().view(-1).view(torch.uint8)
+    digest = hashlib.sha256()
+    for chunk in flat.split(_PREFETCH_CHUNK_BYTES):
+        digest.update(chunk.cpu().numpy())
+    return digest.hexdigest()
 
 
 class CheckpointHashError(ValueError):

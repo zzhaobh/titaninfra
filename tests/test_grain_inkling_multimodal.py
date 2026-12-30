@@ -1,8 +1,10 @@
 import io
 from contextlib import closing
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import torch
 import torch.distributed as dist
 from PIL import Image
@@ -11,6 +13,7 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.multimodal import add_zero_vision_dependency
 
 from titaninfra.config import ResolutionPolicy, StreamConfig
+from titaninfra.config._grain_inputs import grain_inputs
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.models.inkling2_loop.flavors import model_registry
 
@@ -22,6 +25,122 @@ class Text:
     def encode(self, text, *, add_bos, add_eos):
         assert not add_bos and not add_eos
         return list(map(ord, text))
+
+
+@pytest.mark.parametrize("omitted", ["family", "tokenizer_name"])
+def test_loop_training_requires_explicit_stream_identity_but_generic_reader_can_infer_it(omitted):
+    from recipes.inkling2_mini.sft import model, streams, train
+    from titaninfra.config._grain import validate_dist_muon_stream
+
+    (native,) = streams
+    raw = native.model_copy(update={omitted: None})
+    with pytest.raises(ValueError, match="explicit family and tokenizer_name"):
+        validate_dist_muon_stream(model, train, raw)
+    resolved = grain_inputs(model).bind(raw)
+    assert resolved.replay_options() == native.replay_options()
+    validate_dist_muon_stream(model, train, resolved)
+
+
+def test_vision_sft_resume_preserves_native_markers_masks_and_next_image(tmp_path):
+    from recipes.inkling2_mini.sft import model
+    from titaninfra.data.grain_documents import process_window
+    from titaninfra.data.grain_sources import RawRow
+    from titaninfra.engine.grain import Processor
+
+    root = Path(__file__).parent / "fixtures/tokenizers/inkling2_loop"
+    factory = Processor(str(root), True)
+    tokenizer = factory()
+    rows = []
+    for color in ("red", "blue"):
+        png = io.BytesIO()
+        Image.new("RGB", (80, 40), color).save(png, format="PNG")
+        image = {"type": "image", "source": {"type": "bytes", "data": png.getvalue()}}
+        rows.append(
+            {
+                "messages": [
+                    {"role": "user", "blocks": [image, {"type": "text", "text": "Count the sides."}]},
+                    {
+                        "role": "assistant",
+                        "blocks": [{"type": "thinking", "text": "A triangle."}, {"type": "text", "text": "3"}],
+                    },
+                ]
+            }
+        )
+    path = tmp_path / "vision.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    inputs = grain_inputs(model)
+    stream = inputs.bind(
+        StreamConfig(
+            local=str(path),
+            stream_id="vision",
+            data_type="messages",
+            sft_mask_mode="manual",
+            thinking_scale=0.25,
+            resolution_policy=inputs.native_resolution(),
+        )
+    )
+    gold = process_window(
+        [RawRow("snapshot", i, row) for i, row in enumerate(rows)],
+        stream,
+        tokenizer,
+        seq_len=512,
+        epoch=0,
+        start_ordinal=0,
+    )
+    assert all(item.reason is None for item in gold)
+    first, second = (item.document for item in gold)
+    assert first.tokens == second.tokens and not torch.equal(first.images[0], second.images[0])
+    ids, labels, weights = zip(*first.tokens, strict=True)
+    assert ids[-1] == labels[-1] == 200006 and ids.count(200054) == 2
+    assert set(weights) == {0.0, 0.25, 1.0}
+    size = len(ids) - 1
+    cfg = GrainLoader.Config(
+        streams=[stream],
+        processors=[factory],
+        asset_files=[(str(root / "tokenizer.json"),)],
+        label_vocab_size=200058,
+        pad_id=199999,
+        spatial_merge_size=1,
+        steps=2,
+        global_batch_size=1,
+        shuffle=False,
+        weighted=True,
+        lookahead=1,
+    )
+
+    def open_reader():
+        return closing(
+            cfg.build(
+                dp_world_size=1,
+                dp_rank=0,
+                tokenizer=tokenizer,
+                vision_processor=None,
+                max_context_length=size,
+                num_tokens_per_microbatch=size,
+            )
+        )
+
+    def consume(reader, index, document):
+        step = reader.prepare_step()
+        assert step.step == index and step.global_trajectories == step.gas == 1
+        batch = next(iter(reader))
+        assert batch.input.tolist() == list(ids[:-1]) and batch.labels.tolist() == list(labels[1:])
+        assert batch.positions.tolist() == list(range(size)) and not batch.padding_mask.any()
+        assert batch.model_kwargs["loss_kwargs"]["loss_weights"].tolist() == list(weights[1:])
+        assert batch.model_kwargs["grid_thw"].tolist() == [[1, 1, 2]]
+        torch.testing.assert_close(batch.model_kwargs["pixel_values"], document.images[0])
+        assert step.global_loss_tokens == int(batch.labels.ne(-100).sum())
+        reader.commit(index)
+
+    with open_reader() as reader:
+        consume(reader, 0, first)
+        saved = reader.state_dict()
+        consume(reader, 1, second)
+        final = reader.state_dict()
+    with open_reader() as resumed:
+        resumed.load_state_dict(saved)
+        consume(resumed, 1, second)
+        assert resumed.state_dict() == final
 
 
 def test_mixed_vision_steps(tmp_path):

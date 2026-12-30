@@ -44,10 +44,11 @@ def make_kimi_geometry3k_config(
     base = make_kimi_math_config(
         dump_folder=dump_folder, ckpt_subdir=ckpt_subdir, base_url=base_url, expert_replay=False
     )
-    data = base.model_dump()
+    # Let RLConfig derive the nominal batch from the new draw, not the text recipe.
+    data = base.model_dump(exclude={"train": {"global_batch_size"}})
     prompts, siblings, steps = (1, 2, 1) if smoke else (4, 4, 2)
     data["algorithm"].update(num_prompts_per_step=prompts, group_size=siblings)
-    data["train"].update(global_batch_size=prompts * siblings, steps=steps)
+    data["train"]["steps"] = steps
     # A single generator processes one group at a time, with its siblings in flight together.
     data["resources"].update(device_ids=device_ids, max_concurrent_rollouts=siblings)
 

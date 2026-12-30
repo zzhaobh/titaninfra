@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Package the exact TorchTitan v0.5.0 release with TitanInfra's Grain requirement.
 set -euo pipefail
-source_spec=${1:?usage: bash scripts/build_grain_engine.sh --pypi|TORCHTITAN_TARBALL|TORCHTITAN_CHECKOUT WHEEL_DIR}
+local_models=false
+if [[ ${1:-} == --local-models ]]; then
+    local_models=true
+    shift
+fi
+source_spec=${1:?usage: bash scripts/build_grain_engine.sh [--local-models] --pypi|TORCHTITAN_TARBALL|TORCHTITAN_CHECKOUT WHEEL_DIR}
 out=${2:?missing wheel directory}
 pin=cfd0d6e12a137fd36175b5fa3a69d240705894da
 python - <<'PYTHON'
@@ -59,4 +64,9 @@ if sha256(new).hexdigest() != "60d1be220ab0a9d9225b695c51d6c8f67fdc97cdfe166cb73
 req.write_bytes(new)
 version.write_text("0.5.0+titaninfra.grain019\n")
 PY
-python -m pip wheel --no-deps --wheel-dir "$out" "$tmp/src"
+if [[ "$local_models" == true ]]; then
+    # A separate test build must never replace a live checkout or wheel.
+    python -I "$(dirname "${BASH_SOURCE[0]}")/_build_grain_models.py" "$tmp/src" "$out"
+else
+    python -m pip wheel --no-deps --wheel-dir "$out" "$tmp/src"
+fi

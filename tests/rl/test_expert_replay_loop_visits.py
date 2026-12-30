@@ -122,6 +122,58 @@ def test_expert_replay_config_loop_fields_and_from_model_config():
     assert (mini_spec.top_k, mini_spec.num_experts) == (8, 128)
 
 
+@pytest.mark.parametrize("family", ["kimi", "mini"])
+def test_binding_keeps_the_dense_wire_column_and_every_loop_visit(family):
+    from tests.rl.public_config_fixtures import _model
+    from titaninfra.engine.pretrain import _load_model_spec
+    from titaninfra.models.deepseek_v3 import model_registry
+    from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform
+
+    if family == "kimi":
+        model = _model()
+        config = model_registry("kimi_vl_a3b")
+        slots = tuple(range(1, 27))
+    else:
+        model = _model().model_copy(update={"name": "inkling2_loop/Mini"})
+        config = _load_model_spec("inkling2_loop", "Mini")
+        slots = tuple(range(48))
+    spec = ExpertReplayConfig().resolve_policy(model)
+    assert spec == ExpertReplayConfig.from_model_config(config)
+    actual = apply_expert_replay_transform(config, spec)
+    assert actual == slots
+    spec.verify_binding(model, layer_count=len(config.layers), routed_slots=actual)
+    with pytest.raises(ValueError, match="routed slots"):
+        spec.verify_binding(model, layer_count=len(config.layers), routed_slots=actual[1:])
+    with pytest.raises(ValueError, match="routed slots"):
+        spec.verify_binding(model, layer_count=len(config.layers), routed_slots=actual[::-1])
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("width", r"top_k=4.*top_k=6"),
+        ("missing_first_router", "routed slots"),
+        ("extra_dense_layer", "physical layers"),
+    ],
+)
+def test_kimi_engine_rejects_a_different_bound_decoder(fault, message):
+    from tests.rl.public_config_fixtures import _make_config
+    from titaninfra.models.deepseek_v3 import model_registry
+    from titaninfra.rl.services.trainer import _select_engine_base
+
+    policy = _make_config()
+    config = model_registry("kimi_vl_a3b")
+    if fault == "width":
+        config.layers[1].feed_forward.router.top_k = 4
+    elif fault == "missing_first_router":
+        # Still contiguous. The transform's generic gap check cannot catch a change at the edge.
+        config.layers[1].feed_forward = copy.deepcopy(config.layers[0].feed_forward)
+    else:
+        config.layers = [*config.layers, copy.deepcopy(config.layers[0])]
+    with pytest.raises(ValueError, match=message):
+        _select_engine_base(policy, config)
+
+
 def test_transform_loop_assigns_per_stage_visit_slots_and_closure_slots():
     from titaninfra.engine.pretrain import _load_model_spec
     from titaninfra.models.expert_replay.router import ExpertReplayRouter

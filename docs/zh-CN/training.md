@@ -9,13 +9,14 @@ Thinking 权重开始训练，写入独立目录。将每段 Python 代码单独
 修改路径后再启动。示例按四张 GPU 配置，长跑前请在实际设备上检查显存和断点恢复。
 
 TorchTitan 注册的模型名为 `kimi_k2_7/Kimi-VL-A3B`，数据流编码器使用
-`kimi_vl`。请显式设置 `data_loading="full_preload"`。默认的 `data_loading="streaming"` 通过 Grain 按窗口读取
-有索引的数据源。这个 Kimi-VL 模型须使用全量预加载。[Grain 支持范围](#grain-cp-sft)与 [Inkling 2 Mini](#inkling-2-mini)
-各自适用不同的训练路径。
+`kimi_vl`。新配方省略 `train.data_loading` 即使用 Grain，已有的 `"streaming"` 写法保持有效。
+请按实际模型和布局核对 [Grain 支持范围](#grain-cp-sft)。Kimi-VL 搭配 AdamW 时使用按文档隔离的
+FlexAttention、标准 EP、`tp=pp=cp=1` 和原生路由。冻结 `vision_encoder` 时，须省略验证流和
+分层学习率配置。正式训练前请先在目标环境验证示例。
 
 **修改训练设置。** 在 `TrainConfig` 中用 `optimizer=AdamWConfig(...)` 设置基础学习率
 `lr` 和矩状态精度 `state_dtype`，用 `scheduler=CosineSchedulerConfig(...)` 设置预热和衰减。
-`max_grad_norm` 和 `data_loading` 保持在外层。切换优化器前请核对
+`max_grad_norm` 保持在外层。切换优化器前请核对
 [字段归属和限制](config.md#优化器与-lr-调度)。调整学习率后，可在申请设备前
 [检查每个参数组的峰值](training-settings.md#核对计划与实际运行值)。
 
@@ -29,30 +30,32 @@ TorchTitan 引擎，另确认环境中有 `tiktoken`。所有进程都要能读�
 `tiktoken.model`、`tokenizer_config.json` 和 `tokenization_moonshot.py`。
 分词器加载时可能执行本地 Python 代码，请使用可信版本。
 
-两种加载方式都可读取本地 JSONL、Parquet、Lance 和完整的
+Grain 可在支持的数据流上读取本地 JSONL、Parquet、Lance 和完整的
 [RecordV1 目录](data.md#recordv1)。使用数据包时，`local` 指向整个目录，
 省略 `stream_id` 和 `split`，让训练器从清单继承。各流应使用不同的 ID。
 
-每个进程都会读取全部输入，在主机内存中构建打包行，再取出本进程的份额。
-请先用有代表性的小数据集估算本机所有进程的总内存占用。`num_workers` 省略或设为 0，
-省略进程池和预取参数。每条流至少需要一个可用的打包行。
-即使设置 `shuffle=False` 保留各流内部顺序，加载器仍按 `proportion` 加权抽取打包行，某条流耗尽后从下一轮继续读取。
-显式设置 `steps` 控制训练长度。比例表示抽样概率，单批组成和实际 token 占比都可能偏离该比例。
+Grain 按窗口规划，各数据并行 rank 重建分配到的行。加载进程由 Grain 自动分配。三个示例都显式指定 `steps`，
+使用默认的 `strict` 耗尽策略。过滤和打包后须有足够的有效输入才能完成所设步数。
+多条流均指定比例时，默认按非填充输入分配。
 
-在 `full_preload` 下，`choose` 也表示打包行抽样权重，须显式指定 `steps`。
-用 `repeat` 并省略 `steps` 时，按打包行数推导预算。
-在 `streaming` 下，`choose` 指定正整数记录配额。有限的 `choose` 和 `repeat` 都省略
-`steps`。Grain 默认每个 rank 使用一个加载进程。详见[加载与恢复](data.md#选择训练数据加载方式)。
+若 CPT 或预训练中的小流会提前读完，可在 `TrainConfig` 中加入
+`grain_end_policy="infinite"`。各流可独立续读，Grain 持续按累计输入配比。
+例如，占比 30% 的代码流可能在通用文本第一遍读完前已经循环多次。
+更改步数或预算前可核对[混合规则](data.md#混合与调度)。
+
+若要固定记录用量，把所有比例换成 `choose` 或 `repeat`，并省略 `steps`。
+例如，`choose=700` 和 `choose=300` 表示不放回地选取 700 条通用文本和 300 条代码。
+先核对两路有效记录是否充足。训练步数由打包结果决定，启动前请重新检查预热步数。
+详见[有限配额与旧预加载实验](data.md#混合与调度)。
 
 ## 2. 完整 Pretrain recipe
 
 保存为 `train_pretrain.py`。两路数据的每条记录都应含一个 `text` 字符串，
 原文中不预加首尾标记。分词器处理文档边界，`HARD_TRUNCATE` 允许长文档跨行。
-通用文本和代码的抽样权重分别为 70% 和 30%。本例从已有 HF 权重继续训练。
-按示例中的序列长度，一次更新最多容纳 4 × 16,384 = 65,536 个输入位置，短行可能有填充。
+通用文本和代码的目标输入占比分别为 70% 和 30%。本例从已有 HF 权重继续训练。
+默认的 `exact` 预算要求每步读取 `4 × 16,384 = 65,536` 个非填充输入 token。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -82,7 +85,7 @@ model = ModelConfig(
     ac_mode="selective",  # Recompute selected activations to save memory.
     compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-# Proportions select packed rows. Token counts depend on the lengths of those rows.
+# A fresh run targets a 70/30 split of nonpadding inputs across these two streams.
 streams = [
     StreamConfig(
         family="kimi_vl",  # Use Kimi's native message and text conventions.
@@ -90,7 +93,7 @@ streams = [
         local="/data/general.jsonl",
         stream_id="general-text",
         data_type="text",
-        proportion=0.7,  # Sampling weight per packed row.
+        proportion=0.7,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -100,7 +103,7 @@ streams = [
         local="/data/code.parquet",
         stream_id="code-text",
         data_type="text",
-        proportion=0.3,  # Sampling weight per packed row.
+        proportion=0.3,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -116,8 +119,6 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
     local_batch_size=1,  # Rows per data rank per microbatch.
@@ -144,7 +145,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -169,14 +172,13 @@ torchrun --standalone --nproc-per-node=4 train_pretrain.py
 原生编码器处理对话边界和助手标签。本例使用 `FULL_SAMPLE`。
 8,192 个输入位置可容纳编码后的 8,193 个 token，最后一个仅作预测目标。
 更长的对话会被整条跳过。
-本例固定训练 1,000 步，数据集大小只影响遍历次数。
+Grain 按完整行对齐累计预算，目标为每步 `4 × 8,192 = 32,768` 个非填充输入 token。请备足 1,000 步所需的对话。
 
 ```json
 {"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}
 ```
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -214,7 +216,7 @@ streams = [
         local="/data/sft.jsonl",
         stream_id="instruction-messages",
         data_type="messages",
-        proportion=1.0,  # Sampling weight per packed row.
+        proportion=1.0,  # One stream with an explicit step budget.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -230,10 +232,9 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # One local row per rank gives four rows per optimizer update.
+    # Target four full rows of input tokens. Keep the last conversation intact.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
@@ -263,7 +264,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -274,14 +277,14 @@ torchrun --standalone --nproc-per-node=4 train_sft.py
 **按层调整学习率。** AdamW 按顺序用正则表达式匹配模型注册的参数名。
 以 `1e-5` 为基础学习率，经过分组后，第 0 至 3 层使用 `5e-6`，
 词嵌入使用 `1e-6`，其他参数保留 `1e-5`。预热和衰减再按同一进度缩放各组。
-修改 `train.optimizer.lr` 会同时改变各组学习率。该模型采用首个匹配的参数组，
-分层规则先于 `freeze_params` 生效，因此两者的匹配范围应当分开。
-若想统一学习率，在新任务中省略 `optimizer.layer_lr_overrides`。
+修改 `train.optimizer.lr` 会同时改变各组学习率。该模型采用首个匹配的参数组。
+新任务若要统一学习率或设置 `freeze_params=["vision_encoder"]`，请省略
+`optimizer.layer_lr_overrides`。
 
 **训练前检查数据。** 可选的转换命令先导出数据，再对照源数据检查记录。用[原生分词示例](api.md)核对助手标签。
 目标目录必须是新路径。使用导出包时，将 `local` 改为 `/data/chat.parquet`。
 编码长度和监督范围仍需用实际分词器核对。若要接续第 2 节的预训练结果，
-按第 7 节导出对应检查点，再将 SFT 的 `Trainer` 调用中的 `hf_ckpt_path`
+按第 7 节导出对应检查点，再将 SFT 的 `OfflineTrainer` 调用中的 `hf_ckpt_path`
 改为导出目录。`tokenizer_path=hf` 仍指向原始可信快照。
 
 ```bash
@@ -294,11 +297,10 @@ python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/
 修改 [train_cpt.py](../assets/kimi_vl/train_cpt.py) 中的路径，从仓库根目录运行。
 文本沿用第 2 节的格式，对话沿用第 3 节的格式。每段对话编码后最多可有
 4,097 个 token，包含最后一个预测目标。超长对话整条跳过。
-每次更新每个进程累积两个微批，八行合计最多容纳 32,768 个输入位置。
-填充和被掩蔽的提示词会减少参与损失计算的标签数。
+目标为每步 `8 × 4,096 = 32,768` 个非填充输入 token。`grain_budget_policy="cumulative"`
+按完整行对齐累计预算，每步行数和微批数可能变化。被掩蔽的提示词会减少监督量。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     AdamWConfig,
     CheckpointSchedule,
@@ -330,7 +332,7 @@ model = ModelConfig(
     ac_mode="selective",  # Recompute selected activations to save memory.
     compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-# Proportions select packed rows. Token counts depend on the lengths of those rows.
+# A fresh run targets a 70/30 split of nonpadding inputs across these two streams.
 streams = [
     StreamConfig(
         family="kimi_vl",  # Use Kimi's native message and text conventions.
@@ -338,7 +340,7 @@ streams = [
         local="/data/raw/pretrain.jsonl",
         stream_id="text",
         data_type="text",
-        proportion=0.7,  # Sampling weight per packed row.
+        proportion=0.7,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.HARD_TRUNCATE,
         add_bos_eos=True,
     ),
@@ -348,7 +350,7 @@ streams = [
         local="/data/raw/sft.parquet",
         stream_id="messages",
         data_type="messages",
-        proportion=0.3,  # Sampling weight per packed row.
+        proportion=0.3,  # Target share of nonpadding inputs.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
     ),
@@ -364,12 +366,11 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # Eight rows per update / (four ranks x one row) = two microbatch groups.
+    # Target eight full rows of input tokens. Whole conversations can change the group count.
     accelerator_graph="off",  # EP=4 already requires eager execution.
-    # Compare preparing both groups up front with preparing each just before use.
+    # Compare preparing all groups up front with preparing each just before use.
     preprocess_microbatch_groups_lazily=False,  # Set True for the second run.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=8,
@@ -394,7 +395,9 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
-    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    from titaninfra import OfflineTrainer
+
+    result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()
     print(result)
 ```
 
@@ -422,12 +425,11 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_cpt.py
 此前 Kimi-VL 的双路 TP 试验在第一次优化器更新时因 QK 裁剪失败，因此保留
 `tp=1`。这些示例也没有验证该模型的 PP 或 CP 训练。
 
-**调整梯度累积。** 将 `global_batch_size` 除以
-`dp_replicate × dp_shard × local_batch_size × num_pp_microbatches`，结果必须是正整数。
-这里的配方[每组只有一个微批](config.md#并行与显存)。
-本地批量为 1 时，预训练和 SFT 每步每卡各用一个微批，CPT 用两个微批。
-如果将 CPT 本地批量增至 2，全局批量保持 8，每步每卡只需一个微批。
-调整前请重新评估峰值显存。
+**核对梯度累积。** 四个 DP 进程使用 `local_batch_size=1`，
+[每组只有一个微批](config.md#并行与显存)，每组最多可容纳 `4 × seq_len` 个输入位置。
+预训练和 SFT 的目标各相当于装满一组，CPT 的目标相当于装满两组。
+SFT 与 CPT 使用累计预算，每步实际使用的完整行数与微批数可能变化。
+查看 `grain.jsonl` 中的 `gas` 核对每个进程的微批数，用 `per_stream` 核对各流的输入和监督 token 数。
 
 ### 用保存的计划启动
 
@@ -482,23 +484,25 @@ bash scripts/tools/launch_multinode.sh train_mini.py
 可以从 `report.valid_node_counts` 中选定一个固定规模，或把候选值逐个列给支持离散取值的调度器。
 调整规模前还要检查 [Grain 恢复条件](#grain-dcp)。
 
-使用 `full_preload` 时，用 `preflight` 比较所选范围内每种规模的 `rows_per_step`。
-只有 Grain 支持向预检传入 `checkpoint=`。全量预加载在[恢复时](#6-checkpoint-恢复)核对已保存的游标。
-例如，纯数据并行且每卡每次读一行时，31 台和 32 台八卡机器都可以单独启动。
-自动批量（`global_batch_size=-1`）会让每步读取量从 248 行变成 256 行，
-所以启动器会拒绝 `31:32`。新任务可固定节点数，或选择两种规模都能整分的全局批量。
-例如，设置 `global_batch_size=7936` 后，DP 为 248 时每步累积 32 组，DP 为 256 时每步累积 31 组。
+对各候选规模比较 `token_target`。准备 [Grain 恢复](#6-checkpoint-恢复)时，向预检传入 `checkpoint=`，
+扩缩容前核对已存预算和下一步游标。历史 `full_preload` 报告记录 `rows_per_step`，
+自动设置的行数可能随 DP 规模变化。
 
 RL 请[单独生成单机计划](config.md#单机-rl)，在一台主机上用启动脚本的
 `--controller` 选项运行。控制器会自行启动训练和生成进程。
 
 ## 6. Checkpoint 恢复
 
-Grain 请按 [Grain DCP](#grain-dcp) 恢复。使用 `full_preload` 时，用同一脚本和输出目录重启，
-从 `dump_folder/checkpoints` 下最近的完整 DCP 同时恢复模型、优化器、调度器、
-`dataloader` 和 `train_state`。切换训练阶段时，使用导出的权重和新的输出目录。
+上面的示例请按 [Grain DCP](#grain-dcp) 恢复。切换训练阶段时使用导出权重和新目录。
+跨加载器迁移请保留原配方和检查点。
 
-保持源数据内容及顺序、分词器、流权重、打乱设置和种子、`seq_len`、模型并行布局
+**历史 `full_preload` 恢复。** 使用原版本从 `dump_folder/checkpoints` 下最近的完整 DCP 同时恢复模型、
+优化器、调度器、`dataloader` 和 `train_state`。仅更改加载模式无法转换游标。以下说明限此旧格式。
+
+恢复[旧预加载实验](data.md#混合与调度)时保留原来的 `choose` 或 `repeat` 配方。
+若要迁移到按比例抽取打包行的配方，请新开实验。
+
+保持源数据内容及顺序、分词器、流权重或配额、打乱设置和种子、`seq_len`、模型并行布局
 （TP、PP、CP、EP）及每步全局打包行数不变。加载器重新构造打包行并重放已完成的抽样。
 训练后期恢复时，重放耗时可能增加。
 
@@ -543,7 +547,7 @@ to_hf(
 ## 8. 原生 RL（GRPO 与 PPO）
 
 从 `titaninfra.config` 导入 `ModelConfig`、`TrainConfig`、`RLConfig` 和算法配置。
-用 `from titaninfra.rl import RLTrainer, RLResult` 导入控制器和结果类型。
+用 `from titaninfra import RLTrainer` 导入控制器，用 `from titaninfra.rl import RLResult` 导入结果类型。
 控制器采集消息、给回答打分、更新策略，再将权重发布到推理副本。
 GRPO 和 PPO 都须省略 `train.data_loading`。训练器直接接收 rollout 批次。
 用 `environment.dataset` 和 `dataset_kwargs` 选择题目来源。
@@ -557,8 +561,18 @@ GRPO、PPO、专家回放、调度和恢复的支持组合见 [RL 参数指南](
 
 ## Grain 兼容性说明
 
-下列检查只适用于明确列出的 Grain 模型和布局。上面的 Kimi-VL 示例使用
-`full_preload`，不采用 Grain 的精确输入预算、校准阶段或弹性恢复规则。
+这些检查仅适用于所列的模型和布局。Kimi-VL AdamW 示例对纯文本使用精确预算，含对话时使用累计预算。
+校准、验证流和弹性恢复须分别核实。
+
+**扩容前核对实际执行。** 稠密 Qwen3 可用同一批 Grain 数据对照[融合激活函数](config.md#kernelconfig)
+和原生实现。两组均使用 FlexAttention、`tp=pp=cp=ep=1`，保持保存或重算的投影层一致。
+CPU 检查覆盖规划、组批后的标签与实际绑定的逐层策略。比较训练速度前，需在 CUDA 上核对
+前向损失和梯度。
+
+[稠密模型 TP 或 PP](config.md#并行与显存)先用 AdamW 和无权重文本。
+小规模 Gloo 对照覆盖了分片组件，目标 GPU 布局的完整训练和恢复仍需验证。
+[Kimi K3 DistMuon](config.md#优化器与-lr-调度)使用精确的文本预算与原生分词器。
+请分别核对优化器分组、已保存的后端与[数据游标连续性](data.md#选择训练数据加载方式)。
 
 ### Grain 分块指标
 
@@ -576,7 +590,7 @@ DCP 恢复须保持 `chunked_loss` 开关一致，启用时还须保持 `loss_nu
 
 ## GPT-OSS 20B Grain 纯文本
 
-`gpt_oss/20b_titaninfra` 使用双进程（`dp_shard=2`，`dp_replicate=tp=pp=cp=ep=1`）、Flex `block_causal`、BF16 参数与计算、全量激活重计算，设置 `compile=False`。MuonAdamW 设置 `muon_gather_mode=False`、`muon_include_router=False`。指定 `data_loading="streaming"`、`grain_budget_policy="exact"`、`grain_end_policy="cycle"`，本地/全局批量 1/2，序列长 4096，30 步，打乱种子 42。`dump_folder` 与 HF 权重和输入分开存放。
+`gpt_oss/20b_titaninfra` 使用双进程（`dp_shard=2`，`dp_replicate=tp=pp=cp=ep=1`）、Flex `block_causal`、BF16 参数与计算、全量激活重计算，设置 `compile=False`。MuonAdamW 设置 `muon_gather_mode=False`、`muon_include_router=False`。指定 `grain_budget_policy="exact"`、`grain_end_policy="infinite"`，本地/全局批量 1/2，序列长 4096，30 步，打乱种子 42。`dump_folder` 与 HF 权重和输入分开存放。
 
 单个本地 `text` 流指向原始 JSONL 或完整 RecordV1 包。使用权重附带的分词器，指定 `family=tokenizer_name="gpt_oss"`、`proportion=1.0`、`hard_truncate` 和 `add_bos_eos=True`。长文跨行时也只在文档首尾各加一次 BOS 和 EOS。实测范围为双进程 CPU/Gloo 数据路径。
 
@@ -636,6 +650,7 @@ AdamW 训练的全局批量为 32，本地批量为 1，序列长度为 36,096�
 `qwen3/30B-A3B_titaninfra` 的实验性 Grain MoE 文本布局包括双路 DP
 配合本地专家或标准 EP2，以及八路 DP 配合本地专家或 DeepEP EP8。
 两者都要求精确预算和逐流循环，使用硬切分的完整文本行。
+单流和混流均使用 `grain_end_policy="infinite"`。
 其优化器、注意力和检查点要求仅适用于各自布局。
 
 在支持验证的 Grain 布局中，训练和验证分别绑定分词器。验证从头按源顺序
@@ -649,7 +664,7 @@ AdamW 训练的全局批量为 32，本地批量为 1，序列长度为 36,096�
 - Grain 在 `dump_folder` 下选择带 `.metadata` 的最新 `checkpoints/step-N`，若有计划还会核对恢复条件。保持逻辑配方、分词器、快照、总步数和移位后预算一致。调整 DP 或本地批量会改变布局和 GAS；`global_batch_size=-1` 复用已保存预算。显式预算冲突会失败；恢复原设置或新建目录只加载权重。
 - 迁移用 `resume_from="/shared/old/checkpoints"` 和新的 `dump_folder`。即使传 `step-N` 也选同级最新步。目标已有检查点时必须与源一致或为其后代，优先使用目标。
 - 如果 FULL 检查点记录了弹性作业的写入者，首次在目标目录保存前，Grain 直接从源目录读取，目标目录独立管理写入权限。只要还指定了 `resume_from`，包括中断重试时，都应保持源目录内容不变且可访问。核验首个本地 FULL 检查点后，新启动的作业可以省略 `resume_from`，用该检查点重新生成计划。
-- 未选择续训检查点时，`initial_load_path` 优先于 `Trainer(..., hf_ckpt_path=...)`。HF 设 `initial_load_in_hf=True`；DCP 设 `False`，可传根目录或精确步。兼容旧权重用空目录和 `initial_load_model_only=True`；第零步仅作初始化。完整 Grain 恢复需要包含 `READY` 的完整事务。
+- 未选择续训检查点时，`initial_load_path` 优先于 `OfflineTrainer(..., hf_ckpt_path=...)`。HF 设 `initial_load_in_hf=True`；DCP 设 `False`，可传根目录或精确步。兼容旧权重用空目录和 `initial_load_model_only=True`；第零步仅作初始化。完整 Grain 恢复需要包含 `READY` 的完整事务。
 - 从 `logs/<stage>/*/attempt-*/grain.jsonl` 检查 `gas`、`per_stream`、`occurrences`、`exclusions`、`pending`、`spans`、填充、负载偏差和计划摘要。核对已接纳数 = 已训练 + 待处理 + 已丢弃。检查点根目录用 `titaninfra.tools.training_checks.check_checkpoint_dir(root, checkpoint_format="grain", expected_next=expected_next)`。非终点需从相同配方独立重放获取下一计划证据，不能取自待检检查点；终点可省略。
 - 新版提交事件和 DCP `steps.jsonl` 的 `coordinates.sources` 按流保存源快照摘要。`rows` 按全局打包顺序列出 `[stream_id, 切片列表]`，行号为 `first_row` 加零基下标。切片 `[epoch, ordinal, index, start, stop]` 依次表示轮次、抽取序号、源记录下标及移位前编码文档的半开区间 `[start, stop)`。包括完整消息，不含预取或占位行。旧日志缺失该字段时仅能使用已有证据。
 
@@ -715,8 +730,7 @@ Mini 的 DeepEP 支持仍处于实验阶段，端到端训练、恢复和提速�
 
 ### 纯文本 SFT 的 DistMuon 配置
 
-在下列 Mini 布局上新建分布式 Muon 训练任务时，优先使用 **DistMuon**。
-随附的 SFT 配方使用 AdamW，可保留为优化器对照基线。
+[Mini SFT 配方](../../recipes/inkling2_mini/sft.py) 使用 **DistMuon**。已有 AdamW 任务和独立对照可沿用 [AdamW 配方](../../recipes/inkling2_mini/sft_adamw.py)。
 在另一组八卡 EP8 的两步对照中，按通用问题答案的
 20 个 token 计算，平均负对数似然在 TitanInfra 和 TorchTitan 两种实现下分别上升了
 0.132 和 0.120 纳特，均超过该小样本设定的每 token 0.02 纳特上限。
@@ -724,7 +738,7 @@ Mini 的 DeepEP 支持仍处于实验阶段，端到端训练、恢复和提速�
 
 1. 将 [`sft.py`](../../recipes/inkling2_mini/sft.py) 复制为 `recipes/inkling2_mini/distmuon_sft.py`。保留导入和模型设置，基线使用 `freeze_expert_bias=True` 和 `ep_backend="standard"`。将 `hf` 指向已转换的 Mini 浮点权重目录，该目录不能含 `vocab_override.json`。
 2. 只保留一条纯文本 `messages` 流，将 `StreamConfig` 中的 `local` 改为本地 Parquet 文件（如 `"/data/chat.parquet"`）或 Parquet 格式的 RecordV1 目录。保持 `full_sample` 和 `add_bos_eos=False`，不设 `resolution_policy`。移位前每段对话不能超过 `seq_len + 1` 个 token。
-3. 将副本中从 `logging = LoggingConfig(` 到文件末尾的内容替换为下面的代码。将 `dump_folder` 设为所有 rank 均可访问的新目录。序列长度只支持 512 或 1,024。保持 QK 裁剪和 `vision_training` 未设置。
+3. 将副本中从 `logging = LoggingConfig(` 到文件末尾的内容替换为下面的代码。将 `dump_folder` 设为所有 rank 均可访问的新目录。复现短程对照时使用 512 或 1,024 个位置，其他长度请核对 [Mini DistMuon 约束](config.md#mini-distmuon)。保持 QK 裁剪和 `vision_training` 未设置。
 
 ```python
 from titaninfra.config import DistMuonConfig
@@ -735,7 +749,6 @@ logging = LoggingConfig(
 )
 base_lr = 5e-6
 train = TrainConfig(
-    data_loading="streaming",
     grain_budget_policy="cumulative",
     grain_end_policy="infinite",
     seq_len=512,
@@ -750,7 +763,6 @@ train = TrainConfig(
     deterministic_training=True,
     shuffle=False,
     shuffle_seed=42,
-    num_workers=0,
     chunked_loss=True,
     loss_num_chunks=8,
     freeze_params=["vision_encoder"],
@@ -762,8 +774,6 @@ train = TrainConfig(
         beta2=0.95,
         eps=1e-8,
         weight_decay=0.1,
-        dist_muon_ns_backend="titaninfra",
-        dist_muon_compile_ns=False,
         muon_lr=base_lr,
         muon_momentum=0.95,
         muon_nesterov=True,
@@ -772,8 +782,6 @@ train = TrainConfig(
         muon_weight_decay=0.01,
         muon_min_ndim_size=4096,
         muon_scale_factor=0.2,
-        muon_gather_mode=True,
-        muon_include_router=False,
     ),
     max_grad_norm=1.0,
     logging=logging,
@@ -785,9 +793,9 @@ train = TrainConfig(
 
 if __name__ == "__main__":
     preflight(model=model, train=train, cluster=cluster).require_valid()
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
 
-    Trainer(model=model, train=train, streams=streams)
+    OfflineTrainer(model=model, train=train, streams=streams).run()
 ```
 
 在每个 Pod 的仓库根目录运行一次[共享启动脚本](../../scripts/tools/launch_multinode.sh)。
@@ -798,17 +806,15 @@ if __name__ == "__main__":
 bash scripts/tools/launch_multinode.sh recipes/inkling2_mini/distmuon_sft.py
 ```
 
-示例使用即时执行的 BF16 Newton–Schulz。EP8 和 `"torchtitan"` 参照后端都要求此模式。
-只有 EP4 搭配 `"titaninfra"` 后端时才能设置 `dist_muon_compile_ns=True`，
-此时可用布尔值 `muon_ns_inductor_deterministic` 指定该内核的确定性选项。
-Newton–Schulz 对完整逻辑矩阵进行迭代，每个专家的 W13 中 gate 和 up 两个投影各自独立。
-其余可训练参数使用 AdamW。这份 SFT 配方仅接受纯文本。[Mini GRPO](config.md#mini-distmuon) 有单独的 DistMuon 配置。
+示例显式填写八项 Muon 参数。Mini 适配器自动取 `muon_gather_mode=True` 和 `muon_include_router=False`。每个专家的 W13 门控投影和上投影分别更新。共享循环层先累积各次访问的梯度，每个物理权重只更新一次。其余可训练参数由 AdamW 更新，包括路由器。
+
+示例默认用 `"titaninfra"` 后端即时执行 BF16 Newton–Schulz，省略 `dist_muon_compile_ns` 与设置 `False` 等效。另开即时 BF16 参照组时，设置 `dist_muon_ns_backend="torchtitan"`。仅 Mini EP4 搭配 `"titaninfra"` 时可设 `dist_muon_compile_ns=True`，此时可选 `muon_ns_inductor_deterministic`。精度选项见 [Mini 布局](config.md#mini-distmuon)，在线训练见 [Mini GRPO](rl-settings.md#mini-distmuon)。
 
 检查两步的损失和梯度范数是否均为有限值。做[恢复对照](#grain-dcp)时，
 选择新的 `dump_folder`，将 `initial_load_path` 指向原来的 `checkpoints/step-1`，
 并设置 `initial_load_in_hf=False` 和 `initial_load_model_only=False`。
 保持 `resume_from` 未设置，避免选中更晚的断点。保持网格、输入、后端、优化器分组和两步调度不变，
-用第二步的结果与连续运行对照。从 AdamW 或 MuonAdamW 切换时须重新初始化优化器状态。
+用第二步的结果与连续运行对照。切换优化器或后端时只加载模型权重，重新初始化优化器和学习率调度器。
 
 ### AdamW 的视觉训练设置
 
@@ -840,11 +846,10 @@ stream = StreamConfig(
 )
 ```
 
-`StreamConfig.image_budget` 为可选项，默认 `None`；保持不设置时，旧流的序列化与编码不变。
-目前它要求 Inkling 2 Mini `messages`、非空 `resolution_policy`、`full_sample` 打包且不截断。
-`Inkling2ImageBudgetConfig` 默认边长范围为 40–4096 像素、每图最多 1,024 个视觉 token、整条样本最多 2,048 个。
-边长必须在 `[40, 4096]`，token 上限必须为正数。整条样本预算包括文本、图像标记、视觉网格和回答；
-若图像无法保比例并放入回答预留空间以外的剩余 prompt 预算，整条样本会被拒绝。
+`StreamConfig.image_budget` 默认为 `None`，省略时沿用原有序列化和编码。上例使用 Mini 的默认限制。
+[Kimi-VL（含 Thinking-2506）](data.md#kimi-vl-图像预处理) 使用 `ImageBudgetConfig`、`ResolutionPolicy()` 和手动掩码。
+两种模型均要求完整的 `messages`，使用 `full_sample` 或[受支持的有限配额 `no_pack` 训练流](data.md#为自己的数据选择预算)。
+Grain 在移位前的 `seq_len + 1` 个位置中先为完整回答和结束标记预留空间，再安排图像。RL 训练不支持此预算。
 
 [Mini 训练示例](../../examples/inkling2_loop.py)使用独立家族 `inkling2_loop/Mini`。[官方快照](https://huggingface.co/thinkingmachines/Inkling-2-Mini)有 24 个物理层，第 6–17 层共享权重并固定运行三轮。每轮从同一前缀开始，后两轮通过 Q、K、V 和 MLP 四路门读取上一轮的消息。每个 token 共访问 48 层；最后计算一次交叉熵，梯度贯通三轮。`thinking_intent.effort` 控制提示中的推理强度，循环次数由权重配置确定。
 
@@ -925,7 +930,7 @@ python -m titaninfra.data.grain_cli convert /data/vision-chat.jsonl /data/vision
 - `sft` 和 `vision-sft` 的训练与预检均可显式选择[累计预算](data.md#为自己的数据选择预算)，按给定步数跨轮读取（`infinite`）。四进程预检的 `seq_len=2048` 时，目标值为 122,880。每完成一步 `g`，实际累计输入 `A` 须满足 `-1024 <= A - g*8192 < 1024`。各 rank 的实际计数须与计划一致。
 - Rank 0 逐步输出 JSON，包括零基 `step`、各 rank 的 `inputs` 和有效 `labels`，以及 `coordinates`。最终报告含 `check_data`、`dp`、`ep`、`steps`、输入总数 `inputs`、有效标签总数 `labels` 和 `weight`（损失权重之和，未加权时为有效标签数）。
 
-最终报告包含实际解析的 `dp`、`dp_shard` 和 `ep`。预检不启动 `Trainer`、不加载模型权重，也不恢复 DCP 检查点。GPU 训练和专家通信须另行验证。
+最终报告包含实际解析的 `dp`、`dp_shard` 和 `ep`。预检不调用 `OfflineTrainer.run()`、不加载模型权重，也不恢复 DCP 检查点。GPU 训练和专家通信须另行验证。
 
 规范文本对话和图文对话分别转换到新的 RecordV1 目录，再用四进程 Grain 预检。多模态 Parquet/Lance 消息使用二进制图片字节（`source.type="bytes"`，`source.data` 存原始字节）；JSONL 仅支持纯文本。
 

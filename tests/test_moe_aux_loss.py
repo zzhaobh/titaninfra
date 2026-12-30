@@ -489,7 +489,7 @@ class TestPlugin:
 
 class TestEngineWiring:
     @staticmethod
-    def _engine(monkeypatch, family, coeff, *, chunked=False, native=False, use_scores=False):
+    def _engine(monkeypatch, family, coeff, *, chunked=False, native=False, use_scores=False, train=None):
         from contextlib import nullcontext
         from types import SimpleNamespace
 
@@ -499,15 +499,14 @@ class TestEngineWiring:
         from torchtitan.models.common import HiMidLoLinear, Sigmoid, SqrtSoftplus
 
         from titaninfra.engine._pretrain_helpers import _build_loss_config, build_and_inject_data_metrics
-        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+        from titaninfra.engine.train_step import TrainingEngine
         from titaninfra.models.deepseek_v3.moe import DeepSeekV3Router
         from titaninfra.models.deepseek_v4.router import DeepSeekV4Router
 
         v4 = family == "deepseek_v4"
         model = make_test_model_config(name=f"{family}/debugmodel", moe_aux_loss_coeff=coeff)
-        train = make_test_train_config(
-            data_loading="full_preload", chunked_loss=chunked, loss_num_chunks=2 if chunked else 1
-        )
+        if train is None:
+            train = make_test_train_config(chunked_loss=chunked, loss_num_chunks=2 if chunked else 1)
         gate = HiMidLoLinear.Config(in_features=16, out_features=8, bias=False)
         router_config = (
             DeepSeekV4Router.Config(
@@ -543,7 +542,7 @@ class TestEngineWiring:
                 return x if chunked else projection(x)
 
         # Keep the pinned non-PP forward/backward body and native loss builder.
-        engine = TitanInfraTrainingEngine.__new__(TitanInfraTrainingEngine)
+        engine = TrainingEngine.__new__(TrainingEngine)
         engine.parallelism_context = SimpleNamespace(
             dp_shard=2,
             dp_replicate=2,
@@ -726,7 +725,7 @@ class TestExecution:
         if graph == "auto":
             assert resolve_execution(train, model.model_copy(update={"moe_aux_loss_coeff": 0.0})).mode == "all_groups"
 
-    @pytest.mark.parametrize("setting", ["grain", "pp", "tp", "cp", "mtp"])
+    @pytest.mark.parametrize("setting", ["pp", "tp", "cp", "mtp"])
     def test_unsupported_objective_rejected_even_without_capture(self, setting):
         from types import SimpleNamespace
 
@@ -734,12 +733,9 @@ class TestExecution:
 
         kwargs = {setting: 2} if setting in ("pp", "tp", "cp") else {}
         model = make_test_model_config(name="deepseek_v3/16B", moe_aux_loss_coeff=1e-4, **kwargs)
-        train = make_test_train_config(
-            data_loading="streaming" if setting == "grain" else "full_preload",
-            accelerator_graph="off",
-        )
+        train = make_test_train_config(data_loading="full_preload", accelerator_graph="off")
         spec = SimpleNamespace(mtp_layers=[object()] if setting == "mtp" else [])
-        with pytest.raises(ValueError, match="moe_aux_loss_coeff.*full_preload"):
+        with pytest.raises(ValueError, match="moe_aux_loss_coeff.*pp=tp=cp=1"):
             resolve_execution(train, model, model_spec=spec)
 
     @pytest.mark.parametrize("coeff", [0.0, 1e-4])

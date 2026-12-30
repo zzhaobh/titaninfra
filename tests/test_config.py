@@ -821,14 +821,14 @@ class TestPrecisionConfig:
         assert m.param_dtype == "fp32"
 
     def test_bf16_state_requires_fp32_master_raises(self):
-        from titaninfra import Trainer
+        from titaninfra import OfflineTrainer
         from titaninfra.config import StreamConfig
         m = self._model(param_dtype="bf16")
         t = make_test_train_config(steps=10, optimizer={"state_dtype": "bf16"})
         s = [StreamConfig(local="/tmp/x", tokenizer_name="refmoe",
                           data_type="text", proportion=1.0)]
         with pytest.raises(ValueError, match="param_dtype='fp32'"):
-            Trainer(model=m, train=t, streams=s)
+            OfflineTrainer(model=m, train=t, streams=s).run()
 
     def test_optimizer_state_dtype_bf16_maps_to_bf16_moments(self):
         # optimizer.state_dtype=bf16 -> _build_optimizer_config -> catch-all
@@ -926,10 +926,9 @@ def test_last_save_in_hf_rejected_for_grain():
         make_test_train_config(last_save_in_hf=True, last_save_model_only=False)
 
 
-def test_last_save_model_only_rejected_for_grain():
-    with pytest.raises(ValidationError, match="synchronous full checkpoints"):
-        make_test_train_config(last_save_in_hf=True, last_save_model_only=True,
-                               export_dtype="bfloat16")
+def test_last_save_model_only_without_hf_is_a_grain_weight_export():
+    train = make_test_train_config(last_save_in_hf=False, last_save_model_only=True, export_dtype="bfloat16")
+    assert train.uses_grain and train.last_save_model_only and not train.last_save_in_hf
 
 
 def test_export_dtype_invalid_raises():

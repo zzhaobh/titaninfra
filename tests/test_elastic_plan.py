@@ -166,6 +166,90 @@ def epochs(*sizes):
     return read
 
 
+def test_finite_groups_reserve_later_updates_and_commit_the_last_row_once():
+    seen = []
+
+    def read(epoch, offset):
+        assert epoch == 0
+        for i, row in enumerate(rows(1, 1, 1, 1, 2, 2, 24)[offset:], offset):
+            seen.append(i)
+            yield row
+        yield ep.END_EPOCH
+
+    # 32 inputs over three updates. An uncapped draw would consume six
+    # rows immediately and leave no complete group for update two.
+    scheduler = ep.StepScheduler(read, target=12)
+    first = scheduler._plan(32, group_rows=2, denominator=3, max_rows=4)
+    assert first.global_input_tokens == 4 and seen == [0, 1, 2, 3]
+    assert scheduler.plan() is first and scheduler.cursor == ep.Cursor()
+    scheduler.ack(first)
+    cursor = scheduler.cursor
+    second = scheduler._plan(64 - 4 * 3, group_rows=2, denominator=3, max_rows=2)
+    assert seen == list(range(6)) and second.global_input_tokens == 4
+    restored = ep.StepScheduler(read, target=12, cursor=cursor)
+    replay = restored._plan(64 - 4 * 3, group_rows=2, denominator=3, max_rows=2)
+    assert replay == second and seen[-2:] == [4, 5]
+    restored.ack(replay)
+    final = restored._plan(1, count_rows=True)
+    assert final.global_input_tokens == 24 and seen[-1] == 6
+    restored.ack(final)
+    assert restored.plan() is None and restored.tail is None
+    assert restored.cursor.offset == 7 and restored.cursor.step == 3
+
+
+@pytest.mark.parametrize("needed", [-9, 0, 1])
+def test_finite_groups_consume_at_least_one_group_after_overshoot(needed):
+    scheduler = ep.StepScheduler(epochs(3, 4, 5, 6, 7), target=8)
+    first = scheduler._plan(needed, group_rows=2, denominator=3, max_rows=4)
+    assert [r.input_tokens for r in first.rows] == [3, 4]
+    scheduler.ack(first)
+    assert scheduler._plan(3, count_rows=True).global_input_tokens == 18
+
+
+def test_finite_groups_use_exact_rational_midpoint_and_replay_the_shorter_prefix():
+    # Four and eight tokens are equidistant from six. A single numerator
+    # unit above six must choose eight even when floats cannot distinguish it.
+    scale = 2**60
+    scheduler = ep.StepScheduler(epochs(1, 3, 2, 2, 5), target=8)
+    with pytest.raises(ep.Crossing):
+        scheduler._plan(6 * scale, group_rows=2, denominator=scale, max_rows=4)
+    assert scheduler.cursor == ep.Cursor()
+    short = scheduler._plan(2, count_rows=True)
+    assert short.global_input_tokens == 4
+    scheduler.ack(short)
+    assert scheduler._plan(3, count_rows=True).global_input_tokens == 9
+    scheduler = ep.StepScheduler(epochs(1, 3, 2, 2, 5), target=8)
+    assert scheduler._plan(6 * scale + 1, group_rows=2, denominator=scale, max_rows=4).global_input_tokens == 8
+
+
+@pytest.mark.parametrize("options", [
+    {"max_rows": 0}, {"max_rows": 3}, {"max_rows": True}, {"max_rows": 4.0},
+    {"group_rows": 0}, {"group_rows": 1}, {"group_rows": True},
+    {"denominator": 0}, {"denominator": True}, {"denominator": 1.5},
+    {"target": False}, {"target": 1.5}, {"count_rows": True},
+    {"max_rows": None, "target": 0}, {"max_rows": None, "denominator": 2},
+])
+def test_invalid_finite_group_budget_fails_before_reading(options):
+    def unexpected_read(*_):
+        pytest.fail("invalid group budget reached the source")
+
+    scheduler = ep.StepScheduler(unexpected_read, target=8)
+    with pytest.raises(ValueError):
+        scheduler._plan(**({"target": 8, "group_rows": 2, "max_rows": 4} | options))
+    assert scheduler.cursor == ep.Cursor()
+
+
+def test_reserved_groups_cannot_wrap_or_consume_a_partial_group():
+    with pytest.raises(ValueError, match="strict"):
+        ep.StepScheduler(epochs(1), target=8, mode="infinite")._plan(8, group_rows=2, max_rows=2)
+    scheduler = ep.StepScheduler(epochs(1), target=8)
+    with pytest.raises(ep.FiniteTail):
+        scheduler._plan(8, group_rows=2, max_rows=2)
+    assert scheduler.cursor == ep.Cursor()
+    with pytest.raises(ep.ShortWindow):
+        ep.StepScheduler(lambda *_: iter(rows(1)), target=8)._plan(8, group_rows=2, max_rows=2)
+
+
 def test_default_strict_and_explicit_drop():
     source = epochs(3, 3, 2, 3)
     strict = ep.StepScheduler(source, target=8)
@@ -406,3 +490,50 @@ def test_distinct_boundary_errors():
         ep.StepScheduler(epochs(3), target=8).plan()
     with pytest.raises(ep.Crossing):
         ep.StepScheduler(epochs(3, 6), target=8, mode="drop_last").plan()
+
+
+def test_global_token_mix_precedes_placement_and_empty_rank_masking(tmp_path):
+    from tests.test_grain_plan import stream
+    from tests.test_stream_loss_data import _build, _check, _grain
+
+    # The same 40-token update fits 15 short rows. DP 64 has 49 entirely empty ranks.
+    sources = [
+        stream(tmp_path, [text] * n, sid, proportion=0.5, pack_strategy="no_pack").config
+        for sid, text, n in [("z", "ABC", 10), ("a", "xyzab", 5)]
+    ]
+    cfg = replace(_grain(sources), global_batch_size=8, steps=1, shuffle=False)
+    with _build(cfg) as loader:
+        assert loader.mix_unit == "input_tokens"
+        before = loader.state_dict()
+        step, refs, _ = loader._plan()
+        assert "".join(r.row.stream_id for r in refs) == "zaz" * 5
+        for sid, size in (("z", 10), ("a", 5)):
+            indices = [ref.spans[0].occurrence.index for ref in refs if ref.row.stream_id == sid]
+            assert indices == list(range(size))
+        original = None
+        for dp in (1, 2, 8, 64):
+            grid = place_rows(step, dp=dp, local_batch_size=2)
+            records = []
+            empty = 0
+            for waves in grid:
+                # Simulate each rank's actual CPU collation on one process.
+                _, rows = loader._local(step, refs, (waves,))
+                records.extend(rows)
+                empty += not rows
+                for batch, slots in zip(loader.batches, waves, strict=True):
+                    _check(batch)
+                    for index, labels, padding in zip(
+                        slots, batch.labels.split(5), batch.padding_mask.split(5), strict=True
+                    ):
+                        if index is None:
+                            assert padding.all() and labels.eq(-100).all()
+                        else:
+                            width = 2 if refs[index].row.stream_id == "z" else 4
+                            assert int((~padding).sum()) == int(labels.ne(-100).sum()) == width
+            assert empty == max(0, dp - len(refs))
+            records.sort()
+            assert [i for i, *_ in records] == list(range(15))
+            if original is None:
+                original = records
+            assert records == original and loader.state_dict() == before
+        assert step.global_input_tokens == step.global_loss_tokens == 40

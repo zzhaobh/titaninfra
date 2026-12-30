@@ -14,6 +14,20 @@ def _objective():
     return MTPCrossEntropyLoss(MTPCrossEntropyLoss.Config(mtp_scale=0.4))
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_mini_metrics_keep_timing_but_exclude_full_training_flops_for_frozen_target(frozen):
+    from titaninfra.engine._pretrain_helpers import bind_mini_mtp_metrics
+
+    processor = SimpleNamespace(gpu_peak_flops=1e14, loggers=[])
+    trainer = SimpleNamespace(engine=SimpleNamespace(mini_draft=object(), draft_only=frozen), metrics_processor=processor)
+    assert bind_mini_mtp_metrics(trainer)
+    assert processor.gpu_peak_flops == (None if frozen else 1e14)
+    metrics = {"tflops": 32.0, "mfu(%)": 32.0, "throughput(tps)": 150, "time_metrics/end_to_end(s)": 2.0}
+    original = metrics.copy()
+    processor.loggers[0].log(metrics, 1)
+    assert metrics == ({"throughput(tps)": 150, "time_metrics/end_to_end(s)": 2.0} if frozen else original)
+
+
 def test_builtin_breakdown_stays_in_the_journal_without_extra_curves():
     from titaninfra.monitoring.mtp_loss import MTPJournal
 
@@ -32,6 +46,33 @@ def test_builtin_breakdown_stays_in_the_journal_without_extra_curves():
     logger.log({**detail, "validation_metrics/loss": 0.1, _ACTIVE: 1, _LOSS: 0.2}, 3)
     logger.log({"loss": 0.2}, 4)
     assert len(events) == 2
+
+
+def test_private_counts_and_rates_follow_the_committed_step_only_in_local_journal():
+    from titaninfra.monitoring.mtp_builtin import draft_details
+    from titaninfra.monitoring.mtp_loss import MTPJournal
+
+    events = []
+    logger = BuiltinMTPMetrics()
+    identity = SimpleNamespace(task="sft", run_id="test", attempt=1)
+    logger.journal = MTPJournal(identity, SimpleNamespace(emit=events.append))
+    details = {
+        "mtp/depth-1/count": 4,
+        "mtp/depth-1/eligible_count": 17,
+        "mtp/depth-1/loss/mean": 2.0,
+        "mtp/optimizer/muon/base_lr": 1e-5,
+        "mtp/optimizer/adamw/lr": 1e-5,
+        "mtp/grad_norm": 0.7,
+        "mtp/updated": 1,
+    }
+    private = {**details, "mtp/loss": 0.6, "mtp/gradient/w/local_sha256": "probe"}
+    metrics = {_ACTIVE: 1, _LOSS: 0.6, "loss": 1.2, **draft_details(private)}
+    private["mtp/depth-1/count"] = 1
+    logger.log(metrics, 7)
+    assert metrics == {"loss": 1.2, "mtp/loss": 0.6}
+    assert events[0]["step"] == 7 and events[0]["diagnostics"] == details
+    logger.log({_ACTIVE: 0, _LOSS: 0.0, "mtp/updated": 0, "mtp/depth-1/count": 0}, 8)
+    assert events[1]["event"] == "mtp_diagnostics" and "scalars" not in events[1]
 
 
 def test_built_wrapped_head_registers_once_with_its_actual_objective():

@@ -134,6 +134,11 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             self._to_hf.update(_vision_keys(vision.num_layers))
         self._from_hf = {hf: native for native, hf in self._to_hf.items()}
 
+    def finalize_hf_export(self, path: Path) -> None:
+        from titaninfra.data.inkling2_base import finalize_base_sft_export
+
+        finalize_base_sft_export(path, tokenizer_path=self.hf_assets_path)
+
     def to_hf(
         self, state_dict: dict[str, torch.Tensor], *, to_quantized_layout: bool = False
     ) -> dict[str, torch.Tensor]:

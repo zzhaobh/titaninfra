@@ -12,6 +12,8 @@ _FILES = (
     "config/_base",
     "config/message_mask",
     "data/schema",
+    "data/message_family",
+    "data/budget",
     "data/inkling2_effort",
     "data/error_wire",
     "data/block_metrics",
@@ -59,7 +61,8 @@ def _sources(family):
         files.extend(
             (
                 "config/image_budget",
-                "data/budget",
+                "data/inkling2_base",
+                "utils/checkpoint_hash",
                 "data/templates/definition",
                 "data/multimodal/image_budget",
                 "data/multimodal/inkling2_image_budget",

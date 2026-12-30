@@ -57,7 +57,7 @@ def test_unrelated_optimizers_cannot_set_a_cap(name):
 def test_gpu_storage_is_required_only_for_positive_caps():
     with pytest.raises(ValidationError, match="use_torchtitan_npu"):
         _k3_train(use_torchtitan_npu=True, optimizer={"max_nccl_ctas_for_comms": 4})
-    offload = SimpleNamespace(cpu_offload=True)
+    offload = SimpleNamespace(name="kimi_k3/debugmodel", family="kimi_k3", cpu_offload=True, tp=1)
     with pytest.raises(ValueError, match="cpu_offload"):
         resolve_dist_muon_ctas(_k3_train(), offload)
     assert resolve_dist_muon_ctas(_k3_train(optimizer={"max_nccl_ctas_for_comms": 0}), offload) == 0
@@ -106,8 +106,9 @@ def _assert_options(context, axes, cap):
 
 
 @pytest.mark.parametrize(("cap", "expected"), [(None, 8), (0, 0), (4, 4)])
-def test_native_wrapper_consumes_the_reloaded_cap(cap, expected, monkeypatch, nccl):
-    train = _k3_train()
+@pytest.mark.parametrize("backend", ["torchtitan", "titaninfra"])
+def test_native_wrapper_consumes_the_reloaded_cap(cap, expected, backend, monkeypatch, nccl):
+    train = _k3_train(optimizer={"dist_muon_ns_backend": backend, "dist_muon_compile_ns": False})
     if cap is not None:
         train.optimizer.max_nccl_ctas_for_comms = cap
     train = TrainConfig.model_validate_json(train.model_dump_json(exclude_unset=True))
@@ -124,7 +125,11 @@ def test_native_wrapper_consumes_the_reloaded_cap(cap, expected, monkeypatch, nc
     context = nccl(4)
     if not expected:
         context.build_optimizer_meshes.return_value = ()
-    config.build(params=[], parallelism_context=context)
+    from titaninfra.optimizers.dist_muon_core import DistMuon as SharedDistMuon
+
+    built = config.build(params=[], parallelism_context=context)
+    assert type(built) is SharedDistMuon
+    assert built.ns_backend == backend and built.compile_ns is False
     assert received == [context.build_optimizer_meshes.return_value]
     if expected:
         _assert_options(context, [("dp_shard",), ("edp_shard",)], expected)

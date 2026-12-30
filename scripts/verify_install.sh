@@ -70,8 +70,10 @@ else
     cd "$TARGET"
 fi
 
-"$PYTHON" - <<'PY'
+"$PYTHON" - "$PROJECT_DIR/titaninfra/models" <<'PY'
+import sys
 from importlib.metadata import PackageNotFoundError, distribution, version
+from pathlib import Path
 
 try:
     engine = version("torchtitan")
@@ -104,12 +106,26 @@ if engine is not None:
     from titaninfra.engine.pretrain import check_grain_runtime
 
     check_grain_runtime()
+    # Both builds have the same dependency pin. Verify shared code before
+    # resolving a family against an older class or a second implementation.
+    source = Path(sys.argv[1])
+    engine_models = Path(distribution("torchtitan").locate_file("torchtitan/models"))
+    def shared(root):
+        return {p.relative_to(root): p.read_bytes() for part in ("base", "common")
+                for p in (root / part).rglob("*.py")}
+
+    expected = shared(source)
+    if not expected or shared(engine_models) != expected:
+        raise SystemExit("Shared model sources differ. Build scripts/build_grain_engine.sh --local-models "
+                         "from this checkout and install the wheel in a fresh environment.")
     import torchtitan.trainer
     import titaninfra.engine.grain
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.data.grain_loader import GrainLoader
 
-    print("Grain training imports:", titaninfra.engine.grain.__file__, GrainLoader, Trainer)
+    if not issubclass(OfflineTrainer, torchtitan.trainer.Trainer) or not callable(OfflineTrainer.run):
+        raise SystemExit("Expected OfflineTrainer.run() on the native TorchTitan trainer")
+    print("Grain training imports:", titaninfra.engine.grain.__file__, GrainLoader, OfflineTrainer)
 PY
 
 echo ""

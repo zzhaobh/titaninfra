@@ -1,9 +1,26 @@
 import dataclasses
 import logging
+import math
 from pathlib import Path
+from typing import Literal
 
 from titaninfra.config.schedule import resolve_schedule
 from titaninfra.monitoring.output import RunOutput
+
+
+def grain_data_wait(samples: list[float]) -> dict[str, float]:
+    """Nearest-rank percentiles of this rank's committed per-update data waits in seconds.
+
+    Each sample includes preparation once and all microbatch fetches for the
+    update. It measures exposed host wait, not the maximum across DP ranks.
+    """
+    if not samples:
+        return {}
+    ordered = sorted(samples)
+    return {
+        f"grain/local_data_wait_p{p}_ms": 1000 * ordered[math.ceil(len(ordered) * p / 100) - 1]
+        for p in (50, 95)
+    }
 
 
 class GrainThroughput:
@@ -54,6 +71,18 @@ def _metrics_rank(model, train):
     )
 
 
+def _train_manifest(model, train):
+    """Archive paired defaults so V4 can resume without inferring an optimizer from data settings."""
+    fields = train.model_dump(mode="json")
+    optimizer = train.optimizer
+    if optimizer.name == "DistMuon" and not optimizer.has_matrix_threshold:
+        from titaninfra.config._decoder import dist_muon_layout
+
+        if layout := dist_muon_layout(model):
+            fields["optimizer"] = optimizer._for_layout(layout).model_dump(mode="json")
+    return fields
+
+
 class OrdinaryRunOutput(RunOutput):
     def __init__(self, model, train, streams, *, stage, hf_ckpt_path, task_name, plan_sha256=None):
         self._deepep_worker = None
@@ -70,7 +99,7 @@ class OrdinaryRunOutput(RunOutput):
         self.system_exporter = None
         self._metrics_connected = False
         super().__init__(train, lambda: {
-            "model": model.model_dump(mode="json"), "train": train.model_dump(mode="json"),
+            "model": model.model_dump(mode="json"), "train": _train_manifest(model, train),
             "streams": [stream.model_dump(mode="json") for stream in streams],
             "hf_ckpt_path": hf_ckpt_path, "task_name": task_name,
         }, inferred_task=stage, role="trainer", hf_ckpt_path=hf_ckpt_path,
@@ -116,11 +145,24 @@ class OrdinaryRunOutput(RunOutput):
                                    state_scope="worker" if all_ranks else "attempt")
         self.persist()
 
-    def _record_progress(self):
+    def _record_progress(self) -> int | None:
+        """Track committed updates and return the corresponding checkpoint cursor."""
         engine = getattr(self.trainer, "engine", None)
         step = getattr(engine, "num_completed_steps", None)
-        if not self._loading and type(step) is int and step >= 0:
-            self.state["latest_effective_update"] = step
+        if self._loading or type(step) is not int or step < 0:
+            return None
+        update = step
+        if getattr(engine, "draft_only", False) is True:
+            # Teardown can run mid-update. Inspect only committed host counters.
+            draft = engine.mini_draft.draft
+            if draft.failed or draft.pending is not None or draft.policy_version != 0:
+                return None
+            update = draft.version
+            if type(update) is not int or not 0 <= update <= step:
+                return None
+            self.state["consumed_steps"] = step
+        self.state["latest_effective_update"] = update
+        return step
 
     def _poll_upload(self):
         if self._pending_save is not None:
@@ -135,10 +177,43 @@ class OrdinaryRunOutput(RunOutput):
         self._poll_upload()
         super().persist()
 
+    def record_mix_unit(self, unit: str) -> None:
+        """Record the effective unit after cursor negotiation, including inherited defaults."""
+        self.state["mix_unit"] = unit
+        if self.rank == 0:
+            logging.getLogger(__name__).info("Training stream mix_unit=%s", unit)
+        self.persist()
+
+    def record_stream_exposure(self, phase: Literal["start", "finish"]) -> None:
+        """Save the main training ledger before the next run manifest write."""
+        if self.rank != 0:
+            return
+        from titaninfra.data.stream_exposure import exposure_report, format_exposure_report
+
+        loader = self.trainer.dataloader
+        if self._train.uses_grain:
+            from titaninfra.checkpointing.grain import GrainPhases
+            from titaninfra.data.grain_exposure import grain_exposure
+
+            if isinstance(loader, GrainPhases):
+                loader = loader.main
+            # Resume checks may have prepared a pending update. Reading the
+            # public cursor also avoids a rank-zero-only distributed probe.
+            steps, completed = loader.main_steps, loader.index
+            streams = grain_exposure(loader.planner, snapshot=loader.state_dict()["data_plan"])
+        else:
+            steps = self.trainer.config.training.steps
+            completed = self.trainer.engine.num_completed_steps
+            streams = loader.stream_exposure(completed_steps=completed, steps=steps)
+        report = exposure_report(streams, steps=steps, completed_steps=completed)
+        self.state.setdefault("stream_exposure", {})[phase] = report
+        logging.getLogger(__name__).info("Training stream exposure (%s)\n%s", phase, format_exposure_report(report))
+
     def checkpoint_loaded(self):
         self._loading = False
-        self._record_progress()
-        self.state["last_durable_checkpoint"] = self.state["latest_effective_update"] or None
+        step = self._record_progress()
+        if step is not None:
+            self.state["last_durable_checkpoint"] = step or None
         if self._train.uses_grain:
             # The manager already logged its return before Grain read and validated the shards.
             try:
@@ -228,6 +303,12 @@ class OrdinaryRunOutput(RunOutput):
         record_model_execution(self.state, self._model, None, engine=self.trainer.engine)
         self.persist()
 
+    def _bound_draft_optimizer(self):
+        engine = getattr(self.trainer, "engine", None)
+        if getattr(engine, "draft_only", False) is True:
+            return engine.mini_draft.draft.optimizer_config
+        return None
+
     def _experiment_hparams(self, train, config, resolved_global_batch_size):
         from titaninfra.monitoring.experiment import selected_hparams
 
@@ -239,9 +320,11 @@ class OrdinaryRunOutput(RunOutput):
                 resolved_global_batch_size, remainder = divmod(self.trainer.grain_target, train.seq_len)
                 if remainder:
                     raise ValueError("Grain target must contain a whole number of sequence rows")
+        draft_optimizer = self._bound_draft_optimizer()
         return selected_hparams(
             self._model, train, main_steps=main_steps, resolved_global_batch_size=resolved_global_batch_size,
-            scheduler=config.optim.lr_scheduler if config is not None else None,
+            scheduler=config.optim.lr_scheduler if config is not None and draft_optimizer is None else None,
+            draft_optimizer=draft_optimizer,
             requested_steps=self._train.steps if "steps" in self._train.model_fields_set else None,
             trainer_config=config,
         )
@@ -292,7 +375,10 @@ class OrdinaryRunOutput(RunOutput):
             use_trackio = self.schedule.trackio
             hparams = self._hparams
             if use_trackio and hparams is None:
-                hparams = selected_hparams(self._model, train, trainer_config=getattr(self.trainer, "config", None))
+                hparams = selected_hparams(
+                    self._model, train, trainer_config=getattr(self.trainer, "config", None),
+                    draft_optimizer=self._bound_draft_optimizer(),
+                )
             self._archive_wandb = owners[0] if owners else None
             if owners:
                 processor.loggers.remove(owners[0])

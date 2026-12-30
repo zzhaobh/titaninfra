@@ -4,10 +4,13 @@ from dataclasses import dataclass, fields, replace
 
 import torch
 import torch.distributed as dist
-from torchtitan.models.common.activation import SiTUGLU
 from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+
+from .moe import expert_activation
+
+_SITU = expert_activation().build()
 
 
 def weighted_situ(gate_up, scores):
@@ -21,10 +24,20 @@ def weighted_situ(gate_up, scores):
         or gate_up.device != scores.device
     ):
         raise ValueError("pre-W2 expects expert-major [rows, 2, features] and one live score per row")
-    dtype = torch.float64 if gate_up.dtype == torch.float64 else torch.float32
-    gate, up = gate_up.to(dtype).unbind(1)
-    activated = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(up / 25.0))
-    return (activated * scores.to(dtype).unsqueeze(-1)).to(gate_up.dtype)
+    if gate_up.dtype == torch.float64:
+        # The independent numerical gradcheck needs double precision. The live
+        # expert path accepts only BF16 and FP32 and uses the native operation.
+        gate, up = gate_up.unbind(1)
+        beta, linear_beta = _SITU.beta, _SITU.linear_beta
+        assert linear_beta is not None
+        activated = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (
+            linear_beta * torch.tanh(up / linear_beta)
+        )
+    else:
+        # Use the pointwise body without the fused_binary_activation region:
+        # pre-W2 weights the FP32 result before the single cast to storage dtype.
+        activated = _SITU._activation_fn(*gate_up.float().unbind(1))
+    return (activated * scores.to(activated.dtype).unsqueeze(-1)).to(gate_up.dtype)
 
 
 def _send_scores(dispatcher, sorted_scores, permutation, input_splits, output_splits, group):
@@ -146,8 +159,7 @@ class Inkling2PreW2Experts(RoutedExperts):
                 or type(self.w2) is not GroupedLinear.Config
                 or self.token_dispatcher.num_experts != 128
                 or self.token_dispatcher.top_k != 8
-                or type(self.activation_fn) is not SiTUGLU.Config
-                or (self.activation_fn.beta, self.activation_fn.linear_beta) != (4.0, 25.0)
+                or self.activation_fn != expert_activation()
                 or (self.w13.group_size, self.w13.in_features, self.w13.out_features) != (128, 2304, 1152)
                 or self.output_postprocess is not None
                 or self.sharding_config is None

@@ -11,9 +11,13 @@ from dataclasses import dataclass, field
 import torch
 import torch_remat as remat
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.common.attention import AttentionMetadataMap
+from torchtitan.models.common.attention import (
+    FlexAttentionMetadata,
+    VarlenAttentionMetadata,
+)
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.norm import residual_sum_and_norm
 
 from .state_dict_adapter import Qwen3StateDictAdapter
 
@@ -37,14 +41,16 @@ class Qwen3TransformerBlock(TransformerBlock):
         super().__init__()
 
         self.attention = config.attention.build()
+
         self.feed_forward = config.feed_forward.build()
+
         self.attention_norm = config.attention_norm.build()
         self.ffn_norm = config.ffn_norm.build()
 
     def forward(
         self,
         x: torch.Tensor,
-        attention_metadata: AttentionMetadataMap | None,
+        attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata | None,
         positions: torch.Tensor | None = None,
         *,
         padding_mask: torch.Tensor | None = None,
@@ -53,32 +59,25 @@ class Qwen3TransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        x = x + attn_out
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
 
         if isinstance(self.feed_forward, MoE):
             ffn_out = self.feed_forward(
-                self.ffn_norm(x),
+                ffn_input,
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
             )
         else:
-            del padding_mask, aux_loss_denominator
-            ffn_out = self.feed_forward(self.ffn_norm(x))
-        # Trailing add, always saved: it saves nothing for backward, so replay
-        # skips it and its inputs need no persisting, matching checkpoint
-        # early stop.
+            ffn_out = self.feed_forward(ffn_input)
+        # Trailing add, always saved: it saves nothing for backward, so replay skips
+        # it and its inputs need no persisting, matching checkpoint early stop.
         return remat.region(
             torch.add, self.remat_region_name("ffn_residual"), recompute=False
         )(x, ffn_out)
 
 
 class Qwen3Model(Decoder):
-    """
-    Qwen3Model Module
-
-    Args:
-        config (Qwen3Model.Config): Model configuration.
-    """
+    """Qwen3 decoder with the shared attention, feed-forward and MoE components."""
 
     state_dict_adapter_cls = Qwen3StateDictAdapter
 
@@ -96,9 +95,6 @@ class Qwen3Model(Decoder):
     class Config(Decoder.Config):
         dim: int = 1024
         vocab_size: int = 151936
-        # Declare the shared compile boundaries used by this model. These names
-        # correspond to CosSinRoPE and common activation/loss/linear modules;
-        # keeping the complete list ensures selective remat follows upstream.
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -106,6 +102,8 @@ class Qwen3Model(Decoder):
                     "fused_binary_activation",
                     "rope",
                     "fp32_to_bf16_split",
+                    "score_scale",
+                    "residual_sum_and_norm",
                 ]
             )
         )

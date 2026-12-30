@@ -3,14 +3,13 @@
 import argparse
 from pathlib import Path
 
-from titaninfra import Trainer
 from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 
 def build_config(
     data: str = "/data/sft.jsonl", *, model_dir: str = "/models/Qwen3-8B", output: str = "/outputs/sft-qwen3-8b"
 ) -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
-    """Leave RecordV1 bundle identity to Trainer."""
+    """Leave RecordV1 bundle identity to OfflineTrainer."""
     model = ModelConfig(
         name="qwen3/8B",
         dp_shard=-1,
@@ -27,7 +26,6 @@ def build_config(
         compile=False,
     )
     train = TrainConfig(
-        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=model_dir,
         local_batch_size=1,
@@ -66,13 +64,15 @@ def build_config(
 
 
 def main(**paths: str) -> None:
+    from titaninfra import OfflineTrainer
+
     model, train, streams = build_config(**paths)
-    result = Trainer(
+    result = OfflineTrainer(
         model=model,
         train=train,
         streams=streams,
         hf_ckpt_path=train.tokenizer_path,
-    )
+    ).run()
     print(result)
 
 

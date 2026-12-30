@@ -196,7 +196,7 @@ class TestLoadModelSpecRouting:
 
         called = {}
 
-        def fake_load_model_spec(family, flavor, parallelism=None, attn_backend=None):
+        def fake_load_model_spec(family, flavor, parallelism=None, attn_backend=None, seq_len=None):
             called["family"], called["flavor"] = family, flavor
             return MagicMock(name="titaninfra_spec")
 
@@ -217,37 +217,51 @@ class TestLoadModelSpecRouting:
         monkeypatch.setattr("titaninfra.models.is_supported", lambda f: True)
         monkeypatch.setattr(
             "titaninfra.models.load_model_spec",
-            lambda family, flavor, parallelism=None, attn_backend=None: called.update(flavor=flavor) or MagicMock(),
+            lambda family, flavor, parallelism=None, attn_backend=None, seq_len=None: called.update(flavor=flavor) or MagicMock(),
         )
 
         P._load_model_spec("qwen3", "8B_titaninfra")
         assert called["flavor"] == "8B_titaninfra"
 
-    def test_non_titaninfra_family_falls_through_to_torchtitan(self, monkeypatch):
-        """Verify non titaninfra family falls through to torchtitan."""
-        import titaninfra.engine.pretrain as P
+    def test_missing_local_dependency_cannot_select_another_implementation(self, monkeypatch):
+        import titaninfra.models as models
 
-        monkeypatch.setattr(P, "logger", MagicMock())
-        monkeypatch.setattr("titaninfra.models.is_supported", lambda f: False)
+        missing = ModuleNotFoundError("local kernel")
+        load = MagicMock(side_effect=missing)
+        monkeypatch.setattr(models.importlib, "import_module", load)
+        with pytest.raises(ImportError, match="local kernel") as exc:
+            models.load_model_spec("qwen3", "8B")
+        assert exc.value.__cause__ is missing
+        load.assert_called_once_with("titaninfra.models.qwen3")
 
-        tt_module = MagicMock(spec=["model_registry"])
-        tt_module.model_registry.return_value = MagicMock(name="tt_spec")
-        monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: object())
-        monkeypatch.setattr(P.importlib, "import_module", lambda name: tt_module)
+    def test_discovery_does_not_import_families(self, monkeypatch):
+        import titaninfra.models as models
 
-        P._load_model_spec("llama4", "17B")
-        tt_module.model_registry.assert_called_once_with("17B")
+        load = MagicMock(side_effect=AssertionError("eager family import"))
+        monkeypatch.setattr(models.importlib, "import_module", load)
+        for family in models._FAMILY_MODULES:
+            assert models.is_supported(family)
+        assert len(set(models._FAMILY_MODULES)) == 22
+        load.assert_not_called()
+
+    def test_fixed_backend_rejects_an_unhandled_request(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import titaninfra.models as models
+
+        module = SimpleNamespace(model_registry=lambda flavor: object())
+        monkeypatch.setattr(models, "load_family_module", lambda family: module)
+        with pytest.raises(ValueError, match="attn_backend"):
+            models.load_model_spec("fixed", "test", attn_backend="varlen")
 
     def test_new_build_model_config_registry_receives_training_context(self, monkeypatch):
-        """New upstream registries receive real parallelism, seq_len and backend."""
+        """New local registries receive real parallelism, seq_len and backend."""
         import titaninfra.engine.pretrain as P
 
         monkeypatch.setattr(P, "logger", MagicMock())
-        monkeypatch.setattr("titaninfra.models.is_supported", lambda f: False)
         tt_module = MagicMock(spec=["build_model_config"])
         tt_module.build_model_config.return_value = MagicMock(name="tt_spec")
-        monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: object())
-        monkeypatch.setattr(P.importlib, "import_module", lambda name: tt_module)
+        monkeypatch.setattr("titaninfra.models.load_family_module", lambda family: tt_module)
         parallelism = object()
 
         P._load_model_spec(
@@ -269,8 +283,89 @@ class TestLoadModelSpecRouting:
         import titaninfra.engine.pretrain as P
 
         monkeypatch.setattr(P, "logger", MagicMock())
-        monkeypatch.setattr("titaninfra.models.is_supported", lambda f: False)
-        monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: None)
 
         with pytest.raises(ValueError, match="不支持的模型系列"):
             P._load_model_spec("no_such_family", "8B")
+
+
+def test_conversion_inspects_logical_keys_before_selecting_prediction_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from torch.distributed.checkpoint import HuggingFaceStorageReader
+
+    import titaninfra.models as models
+    from titaninfra import convert
+
+    selection = []
+
+    class Adapter:
+        def __init__(self, config, assets):
+            self.prediction = config.prediction
+
+        def get_hf_storage_reader(self, path, *, from_quantized):
+            selection.append((self.prediction, path, from_quantized))
+            return SimpleNamespace(read_metadata=lambda: SimpleNamespace(state_dict_metadata={"main": 1, "mtp": 1}))
+
+        def to_hf(self, state):
+            return state
+
+    def spec(prediction):
+        keys = ["main", "mtp"] if prediction else ["main"]
+        model = SimpleNamespace(
+            state_dict_adapter_cls=Adapter, state_dict=lambda: {key: torch.ones(1) for key in keys}
+        )
+        return SimpleNamespace(prediction=prediction, _owner=Owner, build=lambda: model)
+
+    class Owner:
+        state_dict_adapter_cls = Adapter
+
+    module = SimpleNamespace(
+        has_mtp_weights=lambda config, keys, *, hf: "mtp" in keys,
+        enable_mtp=lambda config, *, flavor: spec(True),
+        model_registry=lambda flavor: spec(False),
+    )
+    monkeypatch.setattr(models, "load_family_module", lambda name: module)
+    monkeypatch.setattr(convert, "bind_override", lambda *args: None)
+    monkeypatch.setattr(HuggingFaceStorageReader, "read_metadata", lambda self: pytest.fail("physical reader"))
+    _, adapter, state = convert._conversion_model("test", "debug", "shards")
+    assert selection == [(False, "shards", False)]
+    assert adapter.prediction and set(state) == {"main", "mtp"}
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_export_finalizes_only_the_staged_copy(tmp_path, monkeypatch, invalid):
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    from titaninfra import convert
+
+    class Adapter:
+        fqn_to_index_mapping = None
+
+        def to_hf(self, state):
+            return state
+
+        def finalize_hf_export(self, path):
+            assert path != assets and path != output and not output.exists()
+            assert (path / "config.json").read_text() == original
+            (path / "config.json").write_text("{}")
+            if invalid:
+                raise ValueError("wrong storage")
+
+    model = torch.nn.Linear(3, 4, bias=False)
+    checkpoint, assets, output = [tmp_path / name for name in ("checkpoint", "assets", "output")]
+    assets.mkdir()
+    original = '{"quantization_config": {}}'
+    (assets / "config.json").write_text(original)
+    dcp.save(model.state_dict(), checkpoint_id=checkpoint, no_dist=True)
+    monkeypatch.setattr(convert, "_conversion_model", lambda *a, **kw: (model, Adapter(), model.state_dict()))
+    args = (str(checkpoint), str(output), "test/debug", str(assets), "float32")
+    if invalid:
+        with pytest.raises(ValueError, match="wrong storage"):
+            convert.to_hf(*args)
+        assert not output.exists()
+    else:
+        convert.to_hf(*args)
+        assert (output / "config.json").read_text() == "{}"
+    assert (assets / "config.json").read_text() == original

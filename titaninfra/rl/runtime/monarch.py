@@ -31,7 +31,7 @@ adapters.
 
 All actors are spawned with picklable factories (see
 ``titaninfra.rl.runtime.actors``): the multi-rank trainer actor builds its
-``TrainerService`` per rank, the generator factory builds the
+``RLTrainerService`` per rank, the generator factory builds the
 ``(GeneratorService, VLLMServerProcess)`` pair on the generator rank (the
 server process owns locks and is never shipped across the boundary), the
 rollout factory receives the generator actor handle as a spawn keyword, and
@@ -98,8 +98,21 @@ from titaninfra.config import (
     SyncConfig,
     VectorEnvironmentConfig,
     VLLMConfig,
+    VLLMWeightConfig,
 )
+from titaninfra.config._decoder import rl_worker
 from titaninfra.config._pipeline import validate_rl_mesh
+from titaninfra.config._rl_numerics import _MODEL_TEMPLATE_FAMILIES as _MODEL_TEMPLATE_FAMILIES
+from titaninfra.config._rl_numerics import (
+    ResolvedNumerics,
+    resolve_numerics,
+)
+from titaninfra.config._rl_numerics import (
+    resolve_renderer_family as _resolve_renderer_family,
+)
+from titaninfra.config._rl_numerics import (
+    validate_renderer_family as _validate_renderer_family,
+)
 from titaninfra.config.gpu import (
     is_gpu_uuid,
     plan_device_partition,
@@ -131,14 +144,18 @@ from titaninfra.rl.scheduling.controller import (
 from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair, dist_muon_binding
 from titaninfra.rl.types import Sample
+from titaninfra.rl.weights import inkling_base
 
 if TYPE_CHECKING:
+    from titaninfra.config import AdamWConfig, DistMuonConfig
     from titaninfra.planning.shapes import ShapeReport
     from titaninfra.rl.inkling2_draft_publication import DraftBinding
     from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
     from titaninfra.rl.services.group_distribution import PackedGroupDistributor
     from titaninfra.rl.services.group_packing import LocalGroupBatchBuilder
+    from titaninfra.rl.services.trainer import RLTrainerService
     from titaninfra.rl.types import RolloutGroup
+    from titaninfra.speculative.binding import DraftOptimizerBinding
 
 __all__ = [
     "EnvironmentActorFactory",
@@ -407,7 +424,43 @@ def _require_ckpt_path(hf_ckpt_path: str | None) -> str:
     return hf_ckpt_path
 
 
-def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
+def _checkpoint_draft(
+    config: RLConfig, *, planned: AdamWConfig | DistMuonConfig | None = None
+) -> DraftOptimizerBinding:
+    """Pick the exact draft recipe. Normal checkpoint preflight verifies it again before launch."""
+    from io import BytesIO
+
+    from titaninfra.rl.checkpoint_integrity import (
+        SIDECAR_NAME,
+        CheckpointIntegrityError,
+        bound_resume_location,
+        latest_checkpoint_step,
+    )
+    from titaninfra.speculative.binding import bind_draft_optimizer
+    from titaninfra.utils.checkpoint_hash import read_checkpoint_hash
+
+    train = config.train
+    source = Path(train.dump_folder) / train.ckpt_subdir
+    root, step = bound_resume_location(Path(train.resume_from)) if train.resume_from else (source, None)
+    if step is None:
+        step = latest_checkpoint_step(root)
+    if step is None:
+        return bind_draft_optimizer(config.mtp, train.optimizer, planned=planned)
+    sidecar = root / f"step-{step}" / SIDECAR_NAME
+    try:
+        raw = BytesIO()
+        read_checkpoint_hash(sidecar, sink=raw)
+        saved = json.loads(raw.getvalue())["inkling2_mtp"]["recipe_sha256"]
+        if not isinstance(saved, str):
+            raise ValueError("Missing draft recipe")
+        return bind_draft_optimizer(config.mtp, train.optimizer, saved=saved, planned=planned)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise CheckpointIntegrityError(f"Invalid draft recipe at {sidecar}") from exc
+
+
+def _bound_checkpoint_step(
+    config: RLConfig, digest: str | None, *, draft: DraftOptimizerBinding | None = None
+) -> int:
     """Verify the chosen input once on the host, before allocating trainer or serving GPUs."""
     from titaninfra.rl.checkpoint_integrity import (
         CheckpointIntegrityError,
@@ -427,10 +480,8 @@ def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
         "prefetch_depth": getattr(config.resources, "checkpoint_prefetch_depth", 0),
     }
     binding.update(dist_muon_binding(config))
-    if getattr(config, "mtp", None) is not None:
-        from titaninfra.rl.inkling2_draft import draft_recipe_sha256
-
-        binding["draft_recipe_sha256"] = draft_recipe_sha256(config.mtp)
+    if getattr(config, "mtp", None) is not None and config.mtp.detached:
+        binding["draft_recipe_sha256"] = (draft or _checkpoint_draft(config)).recipe_sha256
     save_weights = getattr(getattr(train, "logging", None), "save_weights", True)
     if in_place or not save_weights:
         step = preflight_checkpoint(source, require_checkpoint=bool(train.resume_from), step=explicit_step, **binding)
@@ -541,7 +592,7 @@ class TrainerServiceFactory:
     """Picklable spawn argument of the multi-rank ``TrainerActor``.
 
     Carries only the frozen recipe and the pinned HF snapshot path; every
-    trainer rank unpickles it and builds its own ``TrainerService`` via
+    trainer rank unpickles it and builds its own ``RLTrainerService`` via
     :meth:`build` (nothing initialized crosses the process boundary).
     """
 
@@ -553,15 +604,16 @@ class TrainerServiceFactory:
     draft_binding: Any = None
     trainer_device_ids: tuple[str, ...] | None = None
     planned_shapes: ShapeReport | None = None
+    draft_optimizer: DraftOptimizerBinding | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
 
-    def build(self) -> Any:
-        from titaninfra.rl.services.trainer import TrainerService
+    def build(self) -> RLTrainerService:
+        from titaninfra.rl.services.trainer import RLTrainerService
 
         digest = self.task_binding.verify(self.config, self.hf_ckpt_path) if self.task_binding else None
-        return TrainerService(
+        return RLTrainerService(
             self.config,
             self.hf_ckpt_path,
             generator_configs=_generator_configs(self.config),
@@ -569,6 +621,7 @@ class TrainerServiceFactory:
             **({"planned_shapes": self.planned_shapes} if self.planned_shapes is not None else {}),
             **({"task_pair_digest": digest} if digest else {}),
             **({"checkpoint_step": self.checkpoint_step} if self.checkpoint_step is not None else {}),
+            **({"draft_optimizer": self.draft_optimizer} if self.draft_optimizer is not None else {}),
             **({"draft_binding": self.draft_binding} if self.draft_binding is not None else {}),
         )
 
@@ -588,36 +641,6 @@ def _resolve_trusted_path(path: str, *, what: str) -> Any:
     for attr in attr_path.split("."):
         target = getattr(target, attr)
     return target
-
-
-_MODEL_TEMPLATE_FAMILIES = {
-    "qwen3": "qwen3",
-    "kimi_k2_7": "kimi_vl",
-    "inkling2_loop": "inkling2_loop",
-    "kimi_vl": "kimi_vl",
-}
-
-
-def _validate_renderer_family(model_family: str, selected: str) -> str:
-    expected = _MODEL_TEMPLATE_FAMILIES.get(model_family)
-    if expected is None:
-        raise NotImplementedError(
-            f"no pure-Python template mapping for model family {model_family!r}"
-        )
-    if selected != expected:
-        raise ValueError(
-            f"renderer.family={selected!r} does not match model family "
-            f"{model_family!r}; expected {expected!r}"
-        )
-    return selected
-
-
-def _resolve_renderer_family(config: RLConfig) -> str:
-    _reject_unverified_rl_image_budget(config.renderer)
-    family = _validate_renderer_family(config.model.family, config.renderer.family)
-    if family == "qwen3" and (config.model.name != "qwen3/0.6B" or config.generator.image_inputs):
-        raise ValueError("Qwen3 chat requires text-only qwen3/0.6B")
-    return family
 
 
 def _with_renderer_stop_policy(
@@ -682,7 +705,17 @@ def _build_renderer(
         if renderer_config is not None:
             RendererConfig.model_validate(renderer_config)
         return _qwen3_chat_renderer(hf_ckpt_path)
-    tokenizer = load_tokenizer(hf_ckpt_path, trust_remote_code=True)
+    if selected in ("deepseek_v3", "deepseek_v4", "qwen3_5"):
+        from titaninfra.rl.environments.text_renderer import build_text_renderer
+
+        if renderer_config is not None:
+            RendererConfig.model_validate(renderer_config)
+        return build_text_renderer(hf_ckpt_path, selected)
+    if selected == "inkling2_loop" and inkling_base.environment():
+        inkling_base.verified_assets(hf_ckpt_path)
+        tokenizer = load_tokenizer(hf_ckpt_path, local_files_only=True, trust_remote_code=False)
+    else:
+        tokenizer = load_tokenizer(hf_ckpt_path, trust_remote_code=True)
     if renderer_config is None:
         return renderer_for_family(tokenizer, selected)
     return build_configured_renderer(
@@ -701,12 +734,10 @@ def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:
 
 
 def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
-    from titaninfra.rl.numerics import resolve_numerics, verify_generator_sampling
+    from titaninfra.rl.numerics import verify_worker_numerics
 
     replicas = tuple(_replica_generator_config(config, index) for index in range(config.resources.generator_gpus))
-    settings = resolve_numerics(config)
-    for replica in replicas:
-        verify_generator_sampling(settings, replica)
+    verify_worker_numerics(config, replicas)
     return replicas
 
 
@@ -898,6 +929,23 @@ class RolloutServiceFactory:
                 group_reward_fn=group_reward_fn,
             )
         if isinstance(environment_config, MessageEnvironmentConfig):
+            if (
+                self.config.model.name == "inkling2_loop/Mini"
+                and self.config.generator.image_inputs
+                and inkling_base.environment()
+            ):
+                fixed = inkling_base.verified_fixed_actions(self.hf_ckpt_path)
+                if fixed is not None:
+                    from monarch.actor import current_rank
+
+                    if self.task_binding is None:
+                        raise ValueError("Fixed Mini Base actions require an explicit task-pair identity")
+                    generator = fixed.build(
+                        self.config,
+                        renderer,
+                        receipt_sha256=inkling_base.verified_receipt_sha256(self.hf_ckpt_path),
+                        worker_index=current_rank().rank,
+                    )
             environment_factory = _resolve_trusted_path(
                 environment_config.factory, what="environment.factory"
             )
@@ -1108,6 +1156,43 @@ class _VectorEnvironmentActorFactory:
         return workers
 
 
+_DIGEST_MODULE = "titaninfra.rl.backends.vllm.digest_extension"
+
+
+def _worker_extension(
+    settings: ResolvedNumerics, weights: VLLMWeightConfig, env: tuple[tuple[str, str], ...]
+) -> str | None:
+    """Derive the existing serving adapter for this request without loading the worker."""
+    if settings.mini_base:
+        return inkling_base.WORKER
+    dspark = settings.attention.inkling2_dspark
+    if settings.attention.inkling2_single_decode_split:
+        extension = "SingleSplitDSparkWorker" if dspark is not None else "SingleSplitDigestWorker"
+        return f"titaninfra.rl.backends.vllm.inkling2_split_worker.{extension}"
+    if dspark is not None:
+        return "titaninfra.rl.backends.vllm.inkling2_dspark.DSparkDigestWorker"
+    if (
+        settings.transfer_backend == "nccl"
+        or weights.verification_mode == "sampled"
+        or weights.full_checksum_mode != "stock"
+    ):
+        return f"{_DIGEST_MODULE}.DigestWorker"
+    if env:
+        from titaninfra.rl.weights.inkling_hf import SOURCE_ENV
+
+        if dict(env).get(SOURCE_ENV):
+            return f"{_DIGEST_MODULE}.DigestWorker"
+    return None
+
+
+def _check_launch_option(command: tuple[str, ...], flag: str, expected: str | None) -> None:
+    indices = [i for i, part in enumerate(command) if part.partition("=")[0].replace("_", "-") == flag]
+    if expected is None and not indices:
+        return
+    if expected is None or len(indices) != 1 or command[indices[0] : indices[0] + 2] != (flag, expected):
+        raise ValueError(f"Generator {flag} differs from the managed launch request")
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Qwen3GeneratorRequest:
     """Carry only the resolved client and immutable launch expectations across actor spawn."""
@@ -1163,6 +1248,7 @@ class GeneratorServiceFactory:
     logging_enabled: bool = True
     kernel_binding: GeneratorKernelBinding | None = None
     qwen3_request: _Qwen3GeneratorRequest | None = None
+    numerics: ResolvedNumerics | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -1184,15 +1270,13 @@ class GeneratorServiceFactory:
     def _check_kernel_worker(self) -> None:
         command = self.server_command
         worker_flags = [s for s in command if s.partition("=")[0] in ("--worker-cls", "--worker_cls")]
-        if self.kernel_binding is None and not worker_flags:
+        if self.kernel_binding is None:
+            if worker_flags:
+                raise ValueError("A custom generator kernel worker requires a verifier")
             return
         from titaninfra.rl.backends.vllm.qwen3_swiglu import WORKER_CLS
         from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
 
-        if self.kernel_binding is None:
-            if WORKER_CLS in command or any(s.partition("=")[2] == WORKER_CLS for s in worker_flags):
-                raise ValueError("Qwen3 kernel worker requires a verifier")
-            return
         if (
             type(self.kernel_binding) is not GeneratorKernelBinding
             or self.model_family != "qwen3"
@@ -1201,8 +1285,34 @@ class GeneratorServiceFactory:
         ):
             raise ValueError("Generator kernel verifier requires the managed Qwen3 worker")
 
+    def _check_managed_launch(self) -> None:
+        from titaninfra.rl.numerics import verify_generator_sampling
+
+        settings = self.numerics
+        if settings is None and self.weights is None:
+            return
+        if (
+            settings is None
+            or self.weights is None
+            or self.model_family != settings.model_name.partition("/")[0]
+            or self.expert_replay is None
+            or self.expert_replay.enabled != settings.attention.expert_replay
+            or bool(settings.kernel_overrides) != (self.kernel_binding is not None)
+            or self.weights.backend != settings.transfer_backend
+            or self.weights.transfer_dtype != settings.transfer_dtype
+            or self.weights.match_inkling2_hf_export_dtypes != settings.match_inkling2_hf_export_dtypes
+        ):
+            raise ValueError("Generator worker differs from the RL numerical request")
+        verify_generator_sampling(settings, self.vllm_config)
+        _check_launch_option(self.server_command, "--logprobs-mode", settings.logprobs_mode)
+        extension = _worker_extension(settings, self.weights, self.server_env)
+        _check_launch_option(self.server_command, "--worker-extension-cls", extension)
+        if settings.generator_dtype is not None:
+            _check_launch_option(self.server_command, "--dtype", settings.generator_dtype)
+
     def build(self) -> tuple[Any, Any]:
         self._check_kernel_worker()
+        self._check_managed_launch()
         if self.model_family == "qwen3" or self.qwen3_request is not None:
             from titaninfra.rl.numerics import verify_replica_fields
 
@@ -1279,7 +1389,18 @@ class GeneratorServiceFactory:
             attempt_scope = [identity.run_id, identity.attempt, identity.restart_count, self.replica_index]
             scope = hashlib.sha256(json.dumps(attempt_scope, separators=(",", ":")).encode("utf-8")).hexdigest()
             transport_kwargs["request_namespace"] = f"rl-{scope}"
-        service = GeneratorService(
+        service_type = GeneratorService
+        if self.model_family == "inkling2_loop" and vllm_config.image_inputs:
+            from titaninfra.rl.backends.vllm.inkling_base import MiniBaseGeneratorService
+
+            if (
+                not inkling_base.environment()
+                or any(server_env.get(key) != value for key, value in inkling_base.environment().items())
+                or inkling_base.WORKER not in self.server_command
+            ):
+                raise ValueError("Mini Base generator must use the bound HF export and loader")
+            service_type = MiniBaseGeneratorService
+        service = service_type(
             vllm_config,
             detokenize=renderer.detokenize,
             parse_completion=renderer.parse_completion,
@@ -1336,10 +1457,10 @@ def _default_generator_server_spec(
     would also inherit it. Static disjoint specs keep only
     ``VLLM_SERVER_DEV_MODE=1``.
     """
-    from titaninfra.rl.numerics import verify_qwen3_worker
+    from titaninfra.rl.numerics import verify_worker_numerics
 
     generator_config = _replica_generator_config(config, replica_index)
-    verify_qwen3_worker(config)
+    settings = verify_worker_numerics(config, (generator_config,))
     port = urlsplit(generator_config.base_url).port
     if port is None:  # The replica helper already enforces this contract.
         raise ValueError("generator replica requires an explicit HTTP port")
@@ -1348,6 +1469,7 @@ def _default_generator_server_spec(
     model_args = ()
     trust_args = ("--trust-remote-code",)
     startup_env = ()
+    mini_base = settings.mini_base
     dspark_mode = generator_config.inkling2_dspark
     if dspark_mode is not None and config.model.name != "inkling2_loop/Mini":
         raise ValueError("factory DSpark requires the built-in Inkling-2-Mini server")
@@ -1358,7 +1480,12 @@ def _default_generator_server_spec(
         from titaninfra.rl.weights.inkling_hf import CONFIG_ENV, SOURCE_ENV
 
         override = read_override(hf_ckpt_path, "inkling2_loop")
-        if override:
+        if mini_base:
+            if override:
+                raise ValueError("Mini Base image GRPO cannot use an Action vocabulary override")
+            hf_ckpt_path, model_args, startup_env = inkling_base.launch_spec(config, generator_config, hf_ckpt_path)
+            trust_args = ()
+        elif override:
             if dspark_mode is not None:
                 raise ValueError("factory DSpark does not support Action vocabulary overrides")
             if (
@@ -1457,20 +1584,11 @@ def _default_generator_server_spec(
     autotune = generator_config.enable_flashinfer_autotune
     if autotune is not None:
         command += ("--enable-flashinfer-autotune" if autotune else "--disable-flashinfer-autotune",)
-    module = "titaninfra.rl.backends.vllm.digest_extension"
+    module = _DIGEST_MODULE
     mode = config.weights.full_checksum_mode
-    if generator_config.inkling2_single_decode_split:
-        extension = "SingleSplitDSparkWorker" if dspark_mode is not None else "SingleSplitDigestWorker"
-        command += ("--worker-extension-cls", f"titaninfra.rl.backends.vllm.inkling2_split_worker.{extension}")
-    elif dspark_mode is not None:
-        command += ("--worker-extension-cls", "titaninfra.rl.backends.vllm.inkling2_dspark.DSparkDigestWorker")
-    elif (
-        startup_env
-        or config.weights.backend == "nccl"
-        or config.weights.verification_mode == "sampled"
-        or mode != "stock"
-    ):
-        command += ("--worker-extension-cls", f"{module}.DigestWorker")
+    extension = _worker_extension(settings, config.weights, startup_env)
+    if extension is not None:
+        command += ("--worker-extension-cls", extension)
     env = (("VLLM_SERVER_DEV_MODE", "1"),) + (
         (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.is_colocated else ()
     )
@@ -1491,7 +1609,7 @@ def _default_generator_server_spec(
         )
     if config.model.family == "inkling2_loop":
         env += (
-            ("VLLM_PLUGINS", "inkling2_rl"),
+            ("VLLM_PLUGINS", f"inkling2_rl,{inkling_base.LOADER}" if mini_base else "inkling2_rl"),
             ("TITANINFRA_INKLING2_RL", "1"),
             ("PYTHONPATH", _inkling2_plugin_pythonpath()),
         )
@@ -1526,6 +1644,7 @@ def _inkling2_plugin_pythonpath() -> str:
         "entry_points.txt": (
             "[vllm.general_plugins]\n"
             "inkling2_rl = titaninfra.rl.backends.vllm.inkling2_rl:plugin\n"
+            f"{inkling_base.LOADER} = titaninfra.rl.backends.vllm.inkling_base:register_loader\n"
         ),
     }
     for name, content in files.items():
@@ -1554,6 +1673,13 @@ def _inkling2_plugin_pythonpath() -> str:
 def _default_spawn_rollout_mesh(num_workers: int) -> Any:
     from torchtitan.rl.actors.monarch.provisioning import spawn_cpu_procs
 
+    if env := inkling_base.environment():
+        from monarch.actor import default_bootstrap_cmd, this_host
+
+        return this_host().spawn_procs(
+            per_host={"cpus": num_workers},
+            bootstrap_command=default_bootstrap_cmd().with_env({**env, "CUDA_VISIBLE_DEVICES": ""}),
+        )
     return spawn_cpu_procs(num_workers)
 
 
@@ -1586,6 +1712,7 @@ def _gpu_bootstrap_command(
     # Monarch inherits the spawning host's environment. It may predate the
     # driver's cache selection. Leave unset keys to the host and backend.
     env = {key: os.environ[key] for key in _COMPILER_CACHE_ENV_KEYS if key in os.environ}
+    env.update(inkling_base.environment())
     # Launcher commands are bootstrap-only and must stay out of compiler receipts.
     if env.get("TITANINFRA_COMPILE_CACHE_MODE") == "auto":
         launchers = {key: value for key in _FLASHINFER_LAUNCHERS if (value := os.environ.get(key, "")).strip()}
@@ -1848,9 +1975,13 @@ class _TrainerServiceAdapter:
             )
         from titaninfra.rl.services.trainer import TrainStepResult
 
+        columns = [getattr(result, "lance_columns", None) for result in results]
         return TrainStepResult(
             policy_version=version,
             metrics=combine_rank_metrics(rank_metrics),
+            lance_columns=(
+                tuple(c[0] for c in columns) if all(isinstance(c, tuple) and len(c) == 1 for c in columns) else None
+            ),
         )
 
     async def publish_weights(self, version: int) -> Any:
@@ -1911,13 +2042,21 @@ class _TrainerServiceAdapter:
         return result_mesh.get(0)
 
 
-async def _start_generator_actors(actors: Sequence[Any], version: int, draft_binding: DraftBinding | None) -> None:
+async def _start_generator_actors(
+    actors: Sequence[Any],
+    version: int,
+    draft_binding: DraftBinding | None,
+    *,
+    mini_base: tuple[str, tuple[str, ...]] | None = None,
+) -> None:
     """Verify every warm acknowledgement before releasing the first replica."""
     bootstrap = None
     if version == 0 and draft_binding is not None and draft_binding.warm_manifest_sha256 is not None:
         bootstrap = draft_binding.bootstrap_export()
 
     async def start_replica(actor: Any) -> Any:
+        if mini_base is not None:
+            return await actor.start.call_one()
         if bootstrap is not None:
             return await actor.start.call_one(bootstrap_draft=bootstrap)
         if draft_binding is not None and version > 0:
@@ -1927,6 +2066,10 @@ async def _start_generator_actors(actors: Sequence[Any], version: int, draft_bin
     starts = [asyncio.create_task(start_replica(actor)) for actor in actors]
     try:
         started = await asyncio.gather(*starts)
+        if mini_base is not None:
+            from titaninfra.rl.backends.vllm.inkling_base import verify_replicas
+
+            verify_replicas(mini_base[0], started, mini_base[1])
         if bootstrap is not None:
             draft_binding.validate_bootstrap(bootstrap, started, len(actors))
             path = draft_binding.root.parent / "warm-start-v0.json"
@@ -2070,6 +2213,7 @@ class MonarchRuntime:
         loop: Any | None = None,
         run_identity: RunIdentity | None = None,
         planned_shapes: ShapeReport | None = None,
+        planned_draft: AdamWConfig | DistMuonConfig | None = None,
         global_stream_packing: bool = False,
     ) -> None:
         if not isinstance(config, RLConfig):
@@ -2084,10 +2228,11 @@ class MonarchRuntime:
         # Direct callers can bypass the RLTrainer launch validation.
         config = RLConfig.model_validate(config)
         validate_rl_mesh(config)
-        if config.model.name == "qwen3/0.6B":
-            _resolve_renderer_family(config)
+        _resolve_renderer_family(config)
+        if rl_worker(config.model).qwen3_chat:
             _qwen3_chat_renderer(_require_ckpt_path(hf_ckpt_path))
         self._planned_shapes = planned_shapes
+        self._planned_draft = planned_draft
         self._run_identity = run_identity
         self._config = config
         self._plan = resolve_schedule(config.train, rl=True)
@@ -2426,6 +2571,7 @@ class MonarchRuntime:
         elif environment_ids:
             raise ValueError("resources.environment_gpus requires VectorEnvironmentConfig")
         servers = _generator_configs(config)
+        numerics = resolve_numerics(config)
         kernel_binding = None
         if config.model.kernels.overrides:
             from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
@@ -2438,13 +2584,27 @@ class MonarchRuntime:
             logger.info("RL GPU topology %s", json.dumps(self.gpu_topology, sort_keys=True))
 
         self._phase = "resolving task identity"
+        mini_base = None
+        fixed_actions = None
+        if numerics.mini_base:
+            model_path = _require_ckpt_path(self._hf_ckpt_path)
+            inkling_base.launch_spec(config, servers[0], model_path)
+            fixed_actions = inkling_base.verified_fixed_actions(model_path)
+            mini_base = model_path, tuple(server.base_url for server in servers)
+        elif inkling_base.environment():
+            raise ValueError("A Mini Base serving plan can only launch Mini image GRPO")
         checkpoint_step = None
         task_binding = bind_task_pair(
             config, self._hf_ckpt_path or "", self._run_identity.paths.attempt_root if self._run_identity else None
         )
         bound_checkpoint = uses_bound_checkpoint(config)
+        private = None
+        if config.mtp is not None and config.mtp.detached:
+            private = _checkpoint_draft(config, planned=self._planned_draft)
         if bound_checkpoint:
-            checkpoint_step = _bound_checkpoint_step(config, task_binding.digest if task_binding else None)
+            checkpoint_step = _bound_checkpoint_step(
+                config, task_binding.digest if task_binding else None, draft=private
+            )
         elif config.train.resume_from:
             from titaninfra.utils.resume import prepare_explicit_rl_resume
 
@@ -2455,6 +2615,8 @@ class MonarchRuntime:
                 Path(train.dump_folder) / train.ckpt_subdir,
                 save_weights=self._plan.checkpoint.enabled,
             )
+        if fixed_actions is not None and (not task_binding or not bound_checkpoint or checkpoint_step != 0):
+            raise ValueError("Fixed Mini Base v0 actions cannot resume a checkpoint or run without task identity")
         factory_draft = None
         draft_binding = None
         dspark_kwargs = {}
@@ -2464,17 +2626,19 @@ class MonarchRuntime:
             raw, source = factory_draft
             dspark_kwargs = {"dspark_raw_path": str(raw), "dspark_source": source}
             if config.generator.inkling2_dspark == "online":
-                from titaninfra.rl.inkling2_draft import draft_recipe_sha256
                 from titaninfra.rl.inkling2_draft_export import hash_target_snapshot
                 from titaninfra.rl.inkling2_draft_publication import DraftBinding
 
-                if self._run_identity is None or Path(config.mtp.raw_model_path).resolve(strict=True) != raw:
+                if (
+                    private is None or self._run_identity is None
+                    or Path(config.mtp.raw_model_path).resolve(strict=True) != raw
+                ):
                     raise ValueError("online DSpark requires an attempt identity and a shared factory source")
                 self._phase = "binding online DSpark to the converted target"
                 root = self._run_identity.paths.attempt_root.resolve() / "drafts"
                 model_digest = await asyncio.to_thread(hash_target_snapshot, Path(self._hf_ckpt_path))
                 draft_binding = DraftBinding(
-                    root, model_digest, draft_recipe_sha256(config.mtp),
+                    root, model_digest, private.recipe_sha256,
                     warm_manifest_sha256=config.mtp.warm_start_manifest_sha256,
                     warm_target_pair_sha256=config.generator.inkling2_warm_target_pair_sha256,
                 )
@@ -2543,6 +2707,7 @@ class MonarchRuntime:
             "trainer", TrainerActor, TrainerServiceFactory(
                 config, ckpt_path, trainer_device_ids=tuple(trainer_ids), **identity_kwargs,
                 planned_shapes=self._planned_shapes,
+                draft_optimizer=private,
                 **({"checkpoint_step": checkpoint_step} if checkpoint_step is not None else {}),
                 **({"draft_binding": draft_binding} if draft_binding is not None else {}),
             )
@@ -2553,6 +2718,7 @@ class MonarchRuntime:
             command, port, env = _default_generator_server_spec(config, ckpt_path, index, **server_options)
             factory = GeneratorServiceFactory(
                 vllm_config=servers[index],
+                numerics=numerics,
                 replica_index=index,
                 device_id=generator_ids[index],
                 hf_ckpt_path=ckpt_path,
@@ -2644,6 +2810,8 @@ class MonarchRuntime:
         version = self._initial_state.get("policy_version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
+        if fixed_actions is not None and version != 0:
+            raise ValueError("A restored policy cannot replay fixed Mini Base v0 actions")
 
         if isinstance(resources, ColocatedGPUConfig) and resources.release_trainer_cache_before_generator_start:
             # Initialization includes checkpoint restoration. Only the validated
@@ -2653,7 +2821,7 @@ class MonarchRuntime:
 
         self._phase = "starting generators"
 
-        await _start_generator_actors(self._generator_actors, version, draft_binding)
+        await _start_generator_actors(self._generator_actors, version, draft_binding, mini_base=mini_base)
 
         if version > 0:
             self._phase = "replaying committed weights"
@@ -2736,6 +2904,8 @@ class MonarchRuntime:
             config.algorithm,
             **controller_kwargs,
         )
+        if getattr(self._plan.rl, "rollout_lance", False):
+            self._controller.enable_lance_admission()
         monitor = self._plan.diagnostics.resources
         root = self._run_identity.paths.attempt_root if self._run_identity else None
         if root is not None and monitor.enabled and monitor.vllm_scrape:

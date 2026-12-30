@@ -26,6 +26,26 @@ def test_inkling_vision_grid_validation():
         encoder(torch.zeros(1, 4800), grid_thw=torch.tensor([[1, 1, 1]]))
 
 
+def test_mini_deterministic_vision_keeps_flex_bounds_checks_local(monkeypatch):
+    from titaninfra.models.inkling2_loop.vision_encoder import vision_config
+
+    config = vision_config(text_dim=64, debug=True)
+    options = config.block.attn.inner_attention.kernel_options
+    options["BLOCK_M"] = 128
+    with torch.device("meta"):
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        tower = config.build()
+        for layer in tower.layers.values():
+            assert layer.attn.inner_attention.kernel_options == {"BLOCK_M": 128, "IS_DIVISIBLE": False}
+        assert options == {"BLOCK_M": 128}
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+        assert config.build().layers["0"].attn.inner_attention.kernel_options == {"BLOCK_M": 128}
+        options["IS_DIVISIBLE"] = True
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        with pytest.raises(ValueError, match="IS_DIVISIBLE"):
+            config.build()
+
+
 def test_mini_vision_shapes_and_count():
     from titaninfra.models.inkling2_loop.vision_encoder import vision_config
 

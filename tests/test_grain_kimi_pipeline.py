@@ -145,6 +145,14 @@ def image_tokens(counts):
     return ids, labels
 
 
+def check_rgb(batch, colors):
+    raw = torch.as_tensor(colors, dtype=torch.uint8).repeat_interleave(196, dim=1)
+    actual = batch.model_kwargs["pixel_values"]
+    expected = raw.float().div(255).sub(0.5).div(0.5)
+    assert actual.dtype == torch.float32 and torch.equal(actual, expected)
+    assert torch.equal(actual.add(1).mul(127.5).round().byte(), raw)
+
+
 def test_images(tmp_path):
     row, media = images(tmp_path)
     ids, labels = image_tokens((3, 2, 3))
@@ -156,9 +164,10 @@ def test_images(tmp_path):
         kw = batch.model_kwargs
         assert kw["grid_thw"].tolist() == [[1, 6, 2], [1, 2, 4], [1, 6, 2]]
         assert kw["special_tokens"]["image_id"] == hf().convert_tokens_to_ids("<|media_pad|>")
+        assert kw["special_tokens"]["video_id"] == kw["special_tokens"]["image_id"]
         assert "mrope_positions" not in kw
         colors = torch.tensor([[0, 0, 255]] * 12 + [[255, 0, 0]] * 8 + [[0, 0, 255]] * 12, dtype=torch.uint8)
-        torch.testing.assert_close(kw["pixel_values"], colors.repeat_interleave(196, dim=1))
+        check_rgb(batch, colors)
 
 
 def test_images_overlength_excluded(tmp_path):
@@ -291,7 +300,7 @@ def test_resume(tmp_path, visual):
             assert first_batch.model_kwargs["grid_thw"].tolist() == [[1, 6, 2], [1, 2, 4], [1, 6, 2]]
             assert batch.model_kwargs["grid_thw"].tolist() == [[1, 2, 4], [1, 6, 2], [1, 6, 2]]
             colors = torch.tensor([[255, 0, 0]] * 8 + [[0, 255, 0]] * 12 + [[0, 0, 255]] * 12, dtype=torch.uint8)
-            torch.testing.assert_close(batch.model_kwargs["pixel_values"], colors.repeat_interleave(196, dim=1))
+            check_rgb(batch, colors)
             assert not torch.equal(first_batch.model_kwargs["pixel_values"], batch.model_kwargs["pixel_values"])
         for path in destinations:
             with train(path) as resumed:
@@ -359,9 +368,7 @@ def test_image_chat(tmp_path):
             grids.reverse()
             colors.reverse()
         assert batch.model_kwargs["grid_thw"].tolist() == grids
-        torch.testing.assert_close(
-            batch.model_kwargs["pixel_values"], torch.tensor(colors, dtype=torch.uint8).repeat_interleave(196, dim=1)
-        )
+        check_rgb(batch, colors)
 
     with train(parquet) as ref:
         initial, b = advance(ref, *before, step=1)
@@ -574,7 +581,7 @@ def test_thinking_2506(tmp_path, visual, reason):
             if visual:
                 assert batch.model_kwargs["grid_thw"].tolist() == [[1, 2, 4], [1, 6, 2]]
                 colors = torch.tensor([[255, 0, 0]] * 8 + [[0, 0, 255]] * 12, dtype=torch.uint8)
-                torch.testing.assert_close(batch.model_kwargs["pixel_values"], colors.repeat_interleave(196, dim=1))
+                check_rgb(batch, colors)
             dl.commit(info.step)
 
 
@@ -758,3 +765,90 @@ def test_kimi_protocol_injection(tmp_path, parts):
     ]
     (outcome,) = process_window([RawRow("s", 0, dict(messages=msgs))], cfg, hf(), seq_len=64, epoch=0, start_ordinal=0)
     assert outcome.reason and outcome.document is None
+
+
+@pytest.mark.parametrize(
+    ("unit", "scale_b", "order"),
+    [(None, 0.0, "ababab"), (None, 1.0, "ababab"), ("input_tokens", 0.0, "ababab"), ("loss_tokens", 0.0, "abbbbb")],
+)
+def test_kimi_mixed_thinking_supervision(tmp_path, unit, scale_b, order):
+    from tests.test_grain_plan import _mix_options
+
+    # A positive fractional scale still counts every thinking label once.
+    # Unmasking thinking adds 14 labels without changing either input or the fresh draw.
+    targets = dict(a=18, b=18 if scale_b else 4)
+    streams = []
+    expected = {}
+    reason = "◁think▷推演一。◁/think▷"
+    tail = encode("结论二。<|im_end|>")
+    assert (len(encode(reason)), len(tail)) == (14, 4)
+    for sid, scale in (("a", 0.25), ("b", scale_b)):
+        path = tmp_path / f"{sid}.jsonl"
+        with path.open("w") as out:
+            for i in range(6):
+                prompt = f"测试 {i}。"
+                user = dict(role="user", blocks=[dict(type="text", text=prompt)])
+                reply = [dict(type="thinking", text="推演一。"), dict(type="text", text="结论二。")]
+                messages = [user, dict(role="assistant", blocks=reply)]
+                out.write(json.dumps(dict(id=f"{sid}-{i}", messages=messages)) + "\n")
+                wire = hf().apply_chat_template(
+                    [dict(role="user", content=prompt), dict(role="assistant", content=reason + "结论二。")],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                )
+                assert prompt in wire
+                ids = encode(wire)
+                assert ids[-18:] == encode(reason) + tail
+                labels = [-100] * (len(ids) - 18) + (encode(reason) if scale else [-100] * 14) + tail
+                weights = [0.0] * (len(ids) - 19) + [scale] * 14 + [1.0] * 4
+                expected[sid, i] = (ids, labels, weights)
+        streams.append(
+            StreamConfig(
+                local=str(path),
+                stream_id=sid,
+                family=THINKING,
+                data_type="messages",
+                sft_mask_mode="manual",
+                thinking_scale=scale,
+                pack_strategy="no_pack",
+                proportion=0.5,
+            )
+        )
+    (size,) = {len(ids) - 1 for ids, _, _ in expected.values()}
+    cfg = GrainLoader.Config(
+        streams=streams,
+        processors=[hf, hf],
+        asset_files=[FILES, FILES],
+        label_vocab_size=LOSS_VOCAB,
+        global_batch_size=len(order),
+        steps=1,
+        shuffle=False,
+        weighted=True,
+        pad_id=hf().pad_token_id,
+        **_mix_options(unit),
+    )
+    with closing(
+        cfg.build(
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=native(),
+            vision_processor=None,
+            max_context_length=size,
+            num_tokens_per_microbatch=size,
+        )
+    ) as dl:
+        assert dl.mix_unit == dl.planner.mix_unit == (unit or "input_tokens")
+        info = dl.prepare_step()
+        it = iter(dl)
+        counts = dict(a=0, b=0)
+        for sid, ref in zip(order, dl.planner.refs, strict=True):
+            (span,) = ref.spans
+            assert (ref.row.stream_id, span.occurrence.index) == (sid, counts[sid])
+            ids, labels, weights = expected[sid, counts[sid]]
+            check(next(it), ids, labels, size, weights)
+            counts[sid] += 1
+        assert info.global_input_tokens == len(order) * size
+        assert info.global_loss_tokens == sum(counts[sid] * targets[sid] for sid in counts)
+        for sid, n in counts.items():
+            assert info.per_stream[sid] == (n * size, n * targets[sid], n)
+        dl.commit(info.step)

@@ -234,11 +234,11 @@ def test_logs_only_rejects_requested_final_export_in_either_update_order(flag):
     logs_only = {"save_weights": False}
     export = {"last_save_model_only": True, flag: True}
     with pytest.raises(ValidationError, match="save_weights=False.*final"):
-        make_test_train_config(data_loading="full_preload", logging=logs_only, **export)
-    disabled = make_test_train_config(data_loading="full_preload", logging=logs_only)
+        make_test_train_config(logging=logs_only, **export)
+    disabled = make_test_train_config(logging=logs_only)
     with pytest.raises(ValidationError, match="save_weights=False.*final"):
         disabled.model_copy(update=export)
-    enabled = make_test_train_config(data_loading="full_preload", **export)
+    enabled = make_test_train_config(**export)
     with pytest.raises(ValidationError, match="save_weights=False.*final"):
         enabled.model_copy(update={"logging": logs_only})
     assert enabled.logging.save_weights and not disabled.last_save_model_only

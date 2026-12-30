@@ -1,7 +1,5 @@
 """Check routed token capacity against the pinned MoE layouts without starting workers."""
 
-from types import SimpleNamespace
-
 import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
@@ -38,14 +36,18 @@ def test_routed_experts_always_shard_tokens_across_tp(backend, sp):
     from titaninfra.engine.pretrain import build_model_spec
 
     model = _model(sp, backend)
-    train = make_test_train_config(local_batch_size=2, seq_len=12, data_loading="full_preload")
-    validate_pipeline_batch(model, train)
+    train = make_test_train_config(local_batch_size=2, seq_len=12)
+    # The native dispatcher supports this CP2/TP4 shape. Grain does not yet
+    # admit this loader topology, so keep the previous positive control.
+    validate_pipeline_batch(model, train.model_copy(update={"data_loading": "full_preload"}))
+    with pytest.raises(ValueError, match="streaming.*requires model.tp=1"):
+        validate_pipeline_batch(model, train)
     _check_layout(build_model_spec(model, train), sp=sp)
 
 
 def test_rl_factory_preserves_routed_tp_when_dense_sp_is_disabled(monkeypatch):
-    from titaninfra.config import _regions
-    from titaninfra.rl.services.trainer import _default_engine_factory
+    from titaninfra.config import RLConfig, _regions
+    from titaninfra.rl.services import trainer
 
     # The public RL recipe currently requires TP=1. Isolate its model adapter
     # and stop at the first operation after dispatcher selection.
@@ -58,9 +60,15 @@ def test_rl_factory_preserves_routed_tp_when_dense_sp_is_disabled(monkeypatch):
         raise ModelReady
 
     monkeypatch.setattr(_regions, "apply_model_regions", inspect_spec)
-    train = _make_config().train.model_copy(update={"local_batch_size": 2, "seq_len": 12})
+    # Supply the full sampling and precision contract and an allocated CP2/TP4
+    # mesh. This is an engine-level probe, not a new supported rollout layout.
+    config = _make_config()
+    train = config.train.model_copy(update={"local_batch_size": 2, "seq_len": 12})
+    resources = config.resources.model_copy(update={"trainer_gpus": 8})
+    probe = RLConfig.model_construct(**{**vars(config), "model": _model(False), "train": train, "resources": resources})
+    monkeypatch.setattr(trainer, "worker_world_size", lambda: 8)
     with pytest.raises(ModelReady):
-        _default_engine_factory(SimpleNamespace(model=_model(False), train=train), "")
+        trainer._default_engine_factory(probe, "")
 
 
 @pytest.mark.parametrize("backend", ["standard", "deepep", "hybridep"])
@@ -69,7 +77,7 @@ def test_uneven_routed_shards_fail_before_workers_and_at_dispatcher_construction
     from titaninfra.engine import pretrain
 
     model = _model(sp, backend)
-    train = make_test_train_config(seq_len=18, data_loading="full_preload")
+    train = make_test_train_config(seq_len=18)
     message = r"model.ep>1.*18 tokens.*model.cp \* model.tp.*2 \* 4 = 8"
     monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("worker started"))
     with pytest.raises(ValueError, match=message):
@@ -85,6 +93,7 @@ def test_uneven_routed_shards_fail_before_workers_and_at_dispatcher_construction
 
 def test_dense_layers_without_sp_only_require_cp_divisibility():
     model = make_test_model_config(name="qwen3/debugmodel", cp=2, tp=4, enable_sequence_parallel=False)
+    # CP and TP together are outside the ordinary Grain dense profile.
     train = make_test_train_config(seq_len=18, data_loading="full_preload")
     validate_pipeline_batch(model, train)
     with pytest.raises(ValueError, match="divisible by 8"):
@@ -104,12 +113,16 @@ def test_deepep_rejects_invalid_spec_before_output_and_workers(monkeypatch, name
     from titaninfra.monitoring import ordinary
 
     model = make_test_model_config(name=name, ep=ep, tp=tp, ep_backend="deepep")
+    # These invalid shapes hit Grain admission before the dispatcher can
+    # validate the actual spec. Keep the pre-output launch check as well.
     train = make_test_train_config(seq_len=128, data_loading="full_preload")
     monkeypatch.setattr(pretrain, "worker_world_size", lambda: None)
     monkeypatch.setattr(ordinary, "OrdinaryRunOutput", lambda *a, **kw: pytest.fail("opened output"))
     monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("worker started"))
     with pytest.raises(ValueError, match=message):
         pretrain.run_train(model, train, [])
+    with pytest.raises(ValueError, match=message):
+        pretrain.build_model_spec(model, make_test_train_config(seq_len=128))
 
 
 def test_unsupported_routed_branch_never_falls_back_to_standard():
@@ -147,6 +160,6 @@ def test_deepep_detects_one_dispatcher_falling_back_to_all_to_all(monkeypatch):
 
     monkeypatch.setattr(_tt_compat, "make_token_dispatcher_config", replace_second)
     model = make_test_model_config(name="qwen3/debugmodel_moe", ep=2, ep_backend="deepep")
-    train = make_test_train_config(seq_len=128, data_loading="full_preload")
+    train = make_test_train_config(seq_len=128)
     with pytest.raises(ValueError, match=r"ep_backend='deepep'.*layers\.1\.feed_forward.*AllToAllTokenDispatcher"):
         build_model_spec(model, train)

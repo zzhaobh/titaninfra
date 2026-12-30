@@ -39,7 +39,7 @@ def titan_setup():
 
 @pytest.fixture(scope="module")
 def adapter(titan_setup):
-    from torchtitan.models.kimi_k2_7.state_dict_adapter import KimiK25StateDictAdapter
+    from titaninfra.models.kimi_k2_7.state_dict_adapter import KimiK25StateDictAdapter
 
     model_config, _ = titan_setup
     return KimiK25StateDictAdapter(model_config, str(KIMI_CKPT))

@@ -24,7 +24,9 @@ RUN git init /opt/torchtitan \
 
 WORKDIR /workspace
 COPY requirements.txt ./
-COPY scripts/build_grain_engine.sh /opt/
+COPY scripts/build_grain_engine.sh scripts/_build_grain_models.py scripts/
+COPY titaninfra/models/base/ titaninfra/models/base/
+COPY titaninfra/models/common/ titaninfra/models/common/
 RUN python -m pip install --upgrade 'pip>=25.3' uv \
     && printf 'torch==2.16.0+cu132\ntransformers==5.25.1\n' > /opt/constraints.txt
 ENV PIP_CONSTRAINT=/opt/constraints.txt \
@@ -34,7 +36,7 @@ ENV PIP_CONSTRAINT=/opt/constraints.txt \
     PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cu132 \
     UV_INDEX=https://download.pytorch.org/whl/cu132
 RUN python -m pip install setuptools wheel \
-    && bash /opt/build_grain_engine.sh /opt/torchtitan /opt/wheels
+    && bash scripts/build_grain_engine.sh --local-models /opt/torchtitan /opt/wheels
 
 ENV TORCH_VERSION=2.16.0
 RUN python -m pip install --index-url https://pypi.org/simple \

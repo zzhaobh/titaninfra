@@ -156,7 +156,9 @@ def test_muon_settings_affect_only_the_active_algorithm():
         "muon_nesterov": False,
         "muon_ns_steps": 4,
     }
-    k3 = _train(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    k3 = _train(data_loading="full_preload", optimizer={"name": "DistMuon", "dist_muon_ns_backend": "torchtitan"})
+    with pytest.raises(ValueError, match="requires the model"):
+        _optimization_identity(k3.model_copy(update={"optimizer": {"dist_muon_ns_backend": "titaninfra"}}))
     original = _optimization_identity(k3)
     assert {field for field in original if field.startswith("muon_")} == changes.keys()
     for field, value in changes.items():
@@ -183,10 +185,10 @@ def test_muon_settings_affect_only_the_active_algorithm():
 
 def test_text_mtp_keeps_separate_draft_binding(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_config as mini_config
-    from titaninfra.config import Inkling2MTPConfig
+    from titaninfra.config import MTPConfig
     from titaninfra.rl.task_pair import bind_task_pair
 
-    config = mini_config(tmp_path, saturated=True, mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path / "raw")))
+    config = mini_config(tmp_path, saturated=True, mtp=MTPConfig(raw_model_path=str(tmp_path / "raw")))
     assert config.train.optimizer.name == "MuonAdamW" and config.mtp is not None
     assert bind_task_pair(config, str(tmp_path / "unused"), tmp_path) is None
     assert not (tmp_path / "task_pair.json").exists()

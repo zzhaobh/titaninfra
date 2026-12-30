@@ -15,7 +15,9 @@ from torchtitan.models.common.decoder_sharding import (
     dense_param_placement,
     residual_activation_placement,
 )
-from torchtitan.models.common.moe.sharding import router_sharding_config
+
+from ._sharding import deepseek_v4_router_sharding_config as deepseek_v4_router_sharding_config
+from ._sharding import wo_a_sharding_config as wo_a_sharding_config
 
 
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
@@ -28,11 +30,6 @@ def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
-def wo_a_sharding_config() -> ShardingConfig:
-    """Shard the grouped LoRA-A weight along its output dimension."""
-    return ShardingConfig(state_shardings={"weight": dense_param_placement(tp=spmd.S(0))})
-
-
 def compressor_sharding_config() -> ShardingConfig:
     """Replicate the legacy direct position-bias parameter across TP."""
     return ShardingConfig(
@@ -42,20 +39,12 @@ def compressor_sharding_config() -> ShardingConfig:
 
 def indexer_sharding_config() -> ShardingConfig:
     """Upstream indexer boundary plus the legacy direct position-bias state."""
-    from torchtitan.models.deepseek_v4.sharding import (
+    from titaninfra.models.deepseek_v4._sharding import (
         indexer_sharding_config as upstream_indexer_sharding_config,
     )
 
     config = upstream_indexer_sharding_config()
     config.state_shardings["position_bias"] = dense_param_placement(tp=spmd.R)
-    return config
-
-
-def deepseek_v4_router_sharding_config(*, layer_id: int, n_hash_layers: int) -> ShardingConfig:
-    """Router sharding; hash-routed layers also replicate ``tid2eid``."""
-    config = router_sharding_config()
-    if layer_id < n_hash_layers:
-        config.state_shardings["tid2eid"] = dense_param_placement(tp=spmd.R)
     return config
 
 

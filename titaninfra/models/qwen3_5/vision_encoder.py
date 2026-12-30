@@ -19,6 +19,7 @@ Shape suffixes:
 
 from dataclasses import dataclass, field
 
+import spmd_types as spmd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -26,14 +27,16 @@ from torchtitan.distributed.spmd_types import disable_dense_sp
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common import Linear
+from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
     VisionTransformerBlock,
+    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
 )
 
-from titaninfra.models._vision_mask import create_vision_block_mask as create_block_diagonal_mask
+from titaninfra.models._vision_mask import create_vision_block_mask
 
 
 def _compute_learned_pos_embeds(
@@ -67,7 +70,10 @@ def _compute_learned_pos_embeds(
     # Group images by (h, w) to batch compute position embeddings
     hw_to_indices: dict[tuple[int, int], list[int]] = {}
     for i, (_, h, w) in enumerate(grids):
-        hw_to_indices.setdefault((h, w), []).append(i)
+        key = (h, w)
+        if key not in hw_to_indices:
+            hw_to_indices[key] = []
+        hw_to_indices[key].append(i)
 
     # Reshape pos_embed to 2D grid for F.interpolate:
     # (num_position_embeddings, dim) → (1, dim, grid_side, grid_side)
@@ -102,9 +108,19 @@ def _compute_learned_pos_embeds(
         # temporal position encoding is handled by MRoPE in the LLM
         for i in indices:
             t = grids[i][0]
-            pos_embeds[i] = pos_hw_block.repeat(t, 1) if t > 1 else pos_hw_block
+            if t > 1:
+                pos_embeds[i] = pos_hw_block.repeat(t, 1)
+            else:
+                pos_embeds[i] = pos_hw_block
 
-    return torch.cat([pos_embeds[i] for i in range(len(grids))], dim=0)
+    packed_pos_embeds = torch.cat([pos_embeds[i] for i in range(len(grids))], dim=0)
+    if spmd.is_type_checking():
+        packed_pos_embeds = spmd.mutate_type(
+            packed_pos_embeds,
+            src={"dp": spmd.R, "tp": spmd.I},
+            dst={"dp": spmd.V, "tp": spmd.I},
+        )
+    return packed_pos_embeds
 
 
 def _compute_2d_positions(
@@ -124,16 +140,17 @@ def _compute_2d_positions(
         ``(total_num_patches, 2)`` row/column coordinates.
     """
     positions: dict[int, torch.Tensor] = {}
+    # Group images by (h, w) to batch compute RoPE positions
     hw_to_indices: dict[tuple[int, int], list[int]] = {}
     for i, (_, h, w) in enumerate(grids):
         hw_to_indices.setdefault((h, w), []).append(i)
 
     merge_size = spatial_merge_size
     for (h, w), indices in hw_to_indices.items():
-        # Compute RoPE position ids in block order (once per unique h, w).
+        # Compute RoPE position ids in block order (once per unique h, w)
         # A "block" is a merge_size x merge_size group of patches that will
         # be merged into one LLM visual token. RoPE indices must follow
-        # block order to match the patch layout from image_to_patches.
+        # block order to match the patch layout from image_to_patches
         merged_h, merged_w = h // merge_size, w // merge_size
         # starting row of each block
         row_base_H = torch.arange(merged_h, device=device) * merge_size
@@ -156,6 +173,11 @@ def _compute_2d_positions(
             .expand(merged_h, merged_w, merge_size, merge_size)
             .reshape(-1)
         )
+        if spmd.is_type_checking():
+            row_T = spmd.mutate_type(row_T, "tp", src=spmd.R, dst=spmd.I)
+            row_T = spmd.mutate_type(row_T, "cp", src=spmd.R, dst=spmd.I)
+            col_T = spmd.mutate_type(col_T, "tp", src=spmd.R, dst=spmd.I)
+            col_T = spmd.mutate_type(col_T, "cp", src=spmd.R, dst=spmd.I)
         spatial_TC = torch.stack((row_T, col_T), dim=-1)
         # Apply to all visual items with this (h, w).
         # For videos (t > 1), repeat spatial positions per frame;
@@ -163,14 +185,17 @@ def _compute_2d_positions(
         for i in indices:
             positions[i] = spatial_TC.repeat(grids[i][0], 1)
 
-    return torch.cat([positions[i] for i in range(len(grids))], dim=0)
+    positions_TC = torch.cat([positions[i] for i in range(len(grids))], dim=0)
+    if spmd.is_type_checking():
+        positions_TC = spmd.mutate_type(positions_TC, "dp", src=spmd.R, dst=spmd.V)
+    return positions_TC
 
 
 class PatchMerger(Module):
     """Merge spatial patches to reduce sequence length.
 
     Applies LayerNorm before spatial reshape, then projects through a
-    two-layer MLP (fc1 -> GELU -> fc2).
+    two-layer MLP (fc1 → GELU → fc2).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -200,6 +225,9 @@ class PatchMerger(Module):
         Args:
             x_TD: Packed patch features. Each visual item's segment length is
                 divisible by ``spatial_merge_size**2``.
+
+        Returns:
+            Packed merged patch features.
         """
         x_TD = self.norm(x_TD)
         x_MK = x_TD.view(-1, self.merged_hidden_size)
@@ -207,11 +235,12 @@ class PatchMerger(Module):
 
 
 class Qwen35VisionEncoder(Module):
-    """Qwen3.5 Vision Encoder with FlexInnerAttention.
+    """Qwen3.5 Vision Encoder with varlen attention.
 
-    Processes visual items as one packed patch sequence (no batch/padding
-    dimension), reusing the shared ``VisionTransformerBlock`` (attention +
-    MLP) from ``torchtitan.models.common.vision_encoder``.
+    Processes visual items as one packed patch sequence. Varlen attention runs
+    each frame as its own sequence (offsets from ``cu_seqlens``), so an item's
+    features do not depend on the items packed before it, as batch-invariant
+    mode requires.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -238,12 +267,6 @@ class Qwen35VisionEncoder(Module):
             self,
             encoder: "Qwen35VisionEncoder",
         ) -> FlopsEstimator:
-            """Return the vision-tower FLOPs estimator required by Trainer.
-
-            Match upstream multimodal's per-encoder callback contract for this
-            same ViT configuration. Model initialization calls this method for
-            every VLM Pretrain run, so it is mandatory.
-            """
             input_patch_flops = sum(
                 active_parameter_flops_per_token(module)
                 for module in (
@@ -287,8 +310,7 @@ class Qwen35VisionEncoder(Module):
         self.spatial_merge_size = config.spatial_merge_size
         self.spatial_merge_unit = config.spatial_merge_size**2
 
-        # Patches are pre-extracted by the collator, so Linear replaces Conv3d
-        # (equivalent at full-patch kernel size).
+        # Patches are pre-extracted by the collator, so Linear replaces Conv3d (equivalent at full-patch kernel size).
         self.patch_embed = config.patch_embed_proj.build()
 
         # nn.Parameter (not nn.Embedding) because we interpolate the weight directly
@@ -298,6 +320,7 @@ class Qwen35VisionEncoder(Module):
         )
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
 
+        self._use_flex_mask = isinstance(config.block.attn.inner_attention, FlexInnerAttention.Config)
         self.layers = ModuleDict(
             {str(idx): config.block.build() for idx in range(config.num_layers)}
         )
@@ -354,9 +377,13 @@ class Qwen35VisionEncoder(Module):
             merged_hidden_states: Packed merged patch features with shape
                 ``(total_merged_num_patches, out_hidden_size)``.
         """
-        grids = grid_thw.tolist()
+        # One host sync for the whole forward: read the (N, 3) grid to CPU ints
+        # so every per-item loop below builds shapes without a device sync.
+        grids = grid_thw.tolist()  # [[t, h, w], ...]
         segment_lengths = torch.repeat_interleave(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
+            grid_thw[:, 1] * grid_thw[:, 2],
+            grid_thw[:, 0],
+            output_size=sum(t for t, _, _ in grids),
         )
         total_tokens = pixel_values.shape[0]
         expected_tokens = sum(t * h * w for t, h, w in grids)
@@ -370,9 +397,14 @@ class Qwen35VisionEncoder(Module):
         learned_pos_TD, positions_TC = self.compute_position_embeddings(grids)
         x = x + learned_pos_TD
 
-        attention_mask = create_block_diagonal_mask(
-            segment_lengths, total_tokens, x.device
-        )
+        # Attention metadata creation is blackboxed from typechecking.
+        with spmd.no_typecheck():
+            if self._use_flex_mask:
+                attention_mask = create_vision_block_mask(segment_lengths, total_tokens, x.device)
+            else:
+                attention_mask = create_block_diagonal_varlen_metadata(
+                    segment_lengths, max_segment_length=max(h * w for _, h, w in grids)
+                )
 
         for layer in self.layers.values():
             x = layer(

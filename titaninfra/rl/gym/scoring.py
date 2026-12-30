@@ -29,9 +29,10 @@ from typing import Any
 
 from titaninfra.config.gym import IF_GYM_VERSION, RL_GYM_VERSION
 from titaninfra.rl.gym.instructions import check_instruction
+from titaninfra.rl.rubrics._text import rollout_text
 from titaninfra.rl.rubrics.composed import is_scoreable
 from titaninfra.rl.rubrics.math import extract_boxed_or_last_number, math_reward
-from titaninfra.rl.rubrics.qa import _rollout_text, qa_reward
+from titaninfra.rl.rubrics.qa import qa_reward
 from titaninfra.rl.types import Rollout, RubricOutput
 
 RL_GYM_VERIFIER_VERSION = f"rl_gym/{RL_GYM_VERSION}"
@@ -54,7 +55,7 @@ def decimal_arithmetic_reward(sample: object, completion: object) -> RubricOutpu
     tolerance = _decimal(metadata.get("tolerance"), "decimal tolerance")
     if tolerance < 0:
         raise ValueError("decimal tolerance must be nonnegative")
-    extracted = extract_boxed_or_last_number(_rollout_text(completion))
+    extracted = extract_boxed_or_last_number(rollout_text(completion))
     reward = 0.0
     if extracted is not None:
         try:
@@ -81,7 +82,7 @@ def decimal_exact_reward(sample: object, completion: object) -> RubricOutput:
     """Exact decimal equality after boxed/last-number extraction; no tolerance band."""
     metadata = getattr(sample, "metadata", {}) or {}
     expected = _decimal(metadata.get("answer"), "expected answer")
-    extracted = extract_boxed_or_last_number(_rollout_text(completion))
+    extracted = extract_boxed_or_last_number(rollout_text(completion))
     reward = 0.0
     if extracted is not None:
         try:
@@ -123,7 +124,7 @@ def word_sorting_reward(sample: object, completion: object) -> RubricOutput:
     expected = metadata.get("sorted_words")
     if not isinstance(expected, (list, tuple)) or not all(isinstance(word, str) for word in expected):
         raise ValueError("word sorting metadata.sorted_words must be a string sequence")
-    reward = word_sorting_score(_rollout_text(completion), expected)
+    reward = word_sorting_score(rollout_text(completion), expected)
     return RubricOutput(
         reward=reward,
         breakdown={"sorted_words": list(expected)},
@@ -150,7 +151,7 @@ def word_sorting_rank_reward(sample: object, rollouts: Sequence[Rollout]) -> tup
     base_rewards: list[float | None] = []
     for rollout in rollouts:
         if is_scoreable(rollout):
-            base_rewards.append(word_sorting_score(_rollout_text(rollout), expected))
+            base_rewards.append(word_sorting_score(rollout_text(rollout), expected))
         else:
             base_rewards.append(None)
     scores = [score for score in base_rewards if score is not None]

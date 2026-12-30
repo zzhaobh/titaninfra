@@ -64,10 +64,10 @@ def test_reject_unsupported_training_routes_before_launch():
     with pytest.raises(ValidationError, match="RL.*model.kernel_impls"):
         _make_config(model=model)
     with pytest.raises(ValueError, match="model.kernel_impls.*NPU"):
-        run_train(model, make_test_train_config(data_loading="full_preload", use_torchtitan_npu=True), [])
+        run_train(model, make_test_train_config(use_torchtitan_npu=True), [])
     model.kernel_impls.append("hc_pre")
     with pytest.raises(ValueError, match="model.kernel_impls.*once"):
-        run_train(model, make_test_train_config(data_loading="full_preload"), [])
+        run_train(model, make_test_train_config(), [])
 
 
 @pytest.mark.parametrize("loading", ["streaming", "full_preload"])
@@ -165,6 +165,56 @@ def test_moonvit_only_requires_targets_on_first_pipeline_stage(monkeypatch):
     wiring.wire_custom_kernels([layer], model, pp_has_first_stage=True)
     assert layer._rope_impl is max
 
+    from titaninfra.config import _decoder
+
+    seams = _decoder.custom_kernel_targets(model)
+    monkeypatch.setattr(_decoder, "custom_kernel_targets", lambda _: seams)
+    alias = model.model_copy(update={"name": "fixture/renamed"})
+    layer._rope_impl = abs
+    wiring.wire_custom_kernels([layer], alias, pp_has_first_stage=True)
+    assert layer._rope_impl is max
+
+
+def test_merge_only_worker_does_not_require_rope_or_hyper_connections(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from titaninfra.config import _decoder
+    from titaninfra.kernels import registry, wiring
+
+    key = "moonvit_patch_merge"
+    monkeypatch.setattr(_decoder, "custom_kernel_targets", lambda _: (key,))
+    model = make_test_model_config(name="fixture/merge-only", pp=2, num_pp_microbatches=2, kernel_impls=[key])
+    monkeypatch.setitem(
+        sys.modules, "titaninfra.models.kimi_vl.vision_encoder", SimpleNamespace(PatchMerger=torch.nn.Identity)
+    )
+    monkeypatch.setitem(sys.modules, "titaninfra.models.deepseek_v4.model", None)
+    monkeypatch.setitem(registry._REGISTRY, key, registry.KernelSpec(key, abs, max))
+    monkeypatch.setattr(registry, "_has_cuda_capability", lambda *args: True)
+    merger = torch.nn.Identity()
+    # A non-owner does not even need the callable. The owner must expose it.
+    wiring.wire_custom_kernels([merger], model, pp_has_first_stage=False)
+    with pytest.raises(ValueError, match="moonvit_patch_merge.*callable"):
+        wiring.wire_custom_kernels([merger], model)
+    merger._merge_impl = abs
+    wiring.wire_custom_kernels([merger], model)
+    assert merger._merge_impl is max
+    model.kernel_impls.append("moonvit_rope")
+    with pytest.raises(ValueError, match="cannot install 'moonvit_rope'"):
+        wiring.wire_custom_kernels([merger], model)
+    assert merger._merge_impl is max
+
+
+@pytest.mark.parametrize("other", ["hc_head", "unbound_component"])
+def test_new_adapter_declaration_cannot_skip_worker_binding(monkeypatch, other):
+    pytest.importorskip("torch")
+    from titaninfra.config import _decoder
+    from titaninfra.kernels import wiring
+
+    names = ("moonvit_patch_merge", other)
+    monkeypatch.setattr(_decoder, "custom_kernel_targets", lambda _: names)
+    model = make_test_model_config(name="fixture/unknown", pp=2, num_pp_microbatches=2, kernel_impls=list(names))
+    with pytest.raises(ValueError, match="No verified custom kernel binding"):
+        wiring.wire_custom_kernels([], model, pp_has_first_stage=False)
+
 
 def _fused():
     from titaninfra.config import FusedSwiGLU, KernelConfig
@@ -172,11 +222,90 @@ def _fused():
     return KernelConfig(overrides=(FusedSwiGLU(),))
 
 
+def test_renamed_dense_adapter_checks_actual_fused_projection(monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("torchtitan")
+    pytest.importorskip("triton")
+    from torchtitan.models.common.activation import SwiGLU
+    from torchtitan_recipes.overrides.fused_swiglu import FusedSwiGLU as FusedActivation
+
+    from titaninfra.config import _decoder
+    from titaninfra.config._kernels import fused_swiglu_targets
+    from titaninfra.kernels.overrides import apply_kernel_overrides
+    from titaninfra.models.qwen3 import model_registry
+
+    model = make_test_model_config(name="qwen3/debugmodel", kernels=_fused())
+    layout = _decoder.fused_swiglu_layout(model)
+    expected = fused_swiglu_targets(model)
+    # Dimensions by themselves do not authorize the override.
+    monkeypatch.setattr(_decoder, "decoder_shape", lambda _: layout)
+    with pytest.raises(ValidationError, match="FusedSwiGLU"):
+        model.model_copy(update={"name": "fixture/renamed"})
+    monkeypatch.setattr(_decoder, "fused_swiglu_layout", lambda _: layout)
+    alias = model.model_copy(update={"name": "fixture/renamed"})
+    assert fused_swiglu_targets(alias) == expected
+    spec = model_registry("debugmodel")
+    candidate = apply_kernel_overrides(alias, spec)
+    assert tuple(path for path, *_ in candidate.traverse(FusedActivation.Config)) == expected
+    assert tuple(path for path, *_ in spec.traverse(SwiGLU.Config)) == expected
+
+    # These two projections agree with each other, but cannot load this checkpoint.
+    ff = spec.layers[-1].feed_forward
+    ff.w13.out_features = ff.w2.in_features = 4096
+    with pytest.raises(ValueError, match=r"gate/up projection layout at layers\.7"):
+        apply_kernel_overrides(alias, spec)
+    assert tuple(path for path, *_ in spec.traverse(SwiGLU.Config)) == expected
+
+
+def test_renamed_vision_adapter_preserves_frozen_tower_and_text_attention(monkeypatch):
+    from titaninfra.config import KernelConfig, MoonViTSDPA, _decoder
+    from titaninfra.config._kernels import moonvit_sdpa_targets, validate_kernel_selection
+
+    model = make_test_model_config(
+        name="kimi_k2_7/Kimi-VL-A3B", kernels=KernelConfig(overrides=(MoonViTSDPA(),))
+    )
+    train = make_test_train_config(freeze_params=["vision_encoder"])
+    depth = _decoder.moonvit_sdpa_depth(model)
+    monkeypatch.setattr(_decoder, "moonvit_sdpa_depth", lambda _: depth)
+    alias = model.model_copy(update={"name": "fixture/renamed"})
+    assert _decoder.rl_weight_export(alias) is None
+    assert moonvit_sdpa_targets(alias) == moonvit_sdpa_targets(model)
+    validate_kernel_selection(alias, train)
+    with pytest.raises(ValueError, match="freeze_params"):
+        validate_kernel_selection(alias, train.model_copy(update={"freeze_params": None}))
+    with pytest.raises(ValidationError, match="attn_backend"):
+        alias.attn_backend = "varlen"
+    train.optimizer.layer_lr_overrides = {r"\.26\.attn\.wk\.bias$": 0.5}
+    with pytest.raises(ValueError, match="overlaps frozen"):
+        validate_kernel_selection(alias, train)
+
+
+def test_vision_only_override_rejects_text_attention_without_qk_clip():
+    pytest.importorskip("torch")
+    pytest.importorskip("torchtitan")
+    pytest.importorskip("triton")
+    from torchtitan.models.common.attention import FlexInnerAttention
+
+    from titaninfra.config import KernelConfig, MoonViTSDPA
+    from titaninfra.engine.pretrain import build_model_spec
+    from titaninfra.kernels.overrides import apply_kernel_overrides
+
+    model = make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", attn_mask_type="block_causal")
+    train = make_test_train_config(freeze_params=["vision_encoder"])
+    spec = build_model_spec(model, train)
+    tower = spec.vision_encoder
+    spec.layers[-1].attention.inner_attention.inner_attention = FlexInnerAttention.Config()
+    model.kernels = KernelConfig(overrides=(MoonViTSDPA(),))
+    with pytest.raises(ValueError, match="MLA and QK-Clip"):
+        apply_kernel_overrides(model, spec)
+    assert spec.vision_encoder is tower
+
+
 def test_kernel_override_omission_preserves_manifest_and_preflight_identity():
     from titaninfra.config import ClusterConfig, KernelConfig, preflight
 
     model = make_test_model_config(name="qwen3/debugmodel")
-    train = make_test_train_config(data_loading="full_preload", steps=200)
+    train = make_test_train_config(steps=200)
     cluster = ClusterConfig(gpus_per_node=1)
     empty = model.model_copy(update={"kernels": KernelConfig(overrides=())})
     assert model.kernels.overrides == ()
@@ -263,16 +392,15 @@ def test_kernel_override_requires_known_dense_qwen3(name):
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"data_loading": "streaming"}, "full_preload"),
         ({"use_torchtitan_npu": True}, "NPU"),
-        ({"torchtitan_overrides": ["pkg.replace"]}, "torchtitan_overrides"),
+        ({"data_loading": "full_preload", "torchtitan_overrides": ["pkg.replace"]}, "torchtitan_overrides"),
     ],
 )
 def test_kernel_override_rejects_unsupported_training_routes(options, reason):
     from titaninfra.config import ClusterConfig, preflight
 
     model = make_test_model_config(name="qwen3/debugmodel", kernels=_fused())
-    train = make_test_train_config(**{"data_loading": "full_preload", "steps": 200, **options})
+    train = make_test_train_config(steps=200, **options)
     plan = preflight(cluster=ClusterConfig(gpus_per_node=1), model=model, train=train)
     with pytest.raises(ValueError, match=reason):
         plan.require_valid()
@@ -315,7 +443,7 @@ from tests.conftest import make_test_model_config, make_test_train_config
 from titaninfra.config import ClusterConfig, FusedSwiGLU, KernelConfig, preflight
 
 model = make_test_model_config(name="qwen3/debugmodel", kernels=KernelConfig(overrides=(FusedSwiGLU(),)))
-train = make_test_train_config(data_loading="full_preload")
+train = make_test_train_config()
 preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=1)).require_valid()
 """
     subprocess.run(

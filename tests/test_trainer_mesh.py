@@ -21,6 +21,7 @@ def test_ep_borrows_dense_ranks_without_consuming_replicas_or_stages(shard):
         name="qwen3/30B-A3B", dp_replicate=2, dp_shard=shard, tp=2, cp=2, pp=2, num_pp_microbatches=2, ep=8
     )
     assert resolve_dp_degree(model, 32) == 4
+    # Keep the legacy batch check here. Grain rejects combined MoE PP/TP before checking DP.
     train = make_test_train_config(data_loading="full_preload", global_batch_size=8)
     validate_pipeline_batch(model, train, world_size=32)
     with pytest.raises(ValueError, match=r"model.ep=16.*model.dp_shard \* model.cp \* model.tp \(8\)"):
@@ -34,30 +35,37 @@ def test_unallocated_config_and_grain_token_budget_remain_independent(monkeypatc
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     assert worker_world_size() is None
     model = make_test_model_config(name="qwen3/30B-A3B", dp_shard=8, cp=2, ep=8)
-    train = make_test_train_config(data_loading="streaming", global_batch_size=3)
+    train = make_test_train_config(global_batch_size=3)
+    assert train.uses_grain
     validate_pipeline_batch(model, train)
     validate_pipeline_batch(model, train, world_size=16)
     assert resolve_dp_degree(model, 16) == 8
+    with pytest.raises(ValueError, match="WORLD_SIZE=16.*DP degree 8"):
+        validate_pipeline_batch(model, train, world_size=16, dp_degree=4)
 
 
 @pytest.mark.parametrize(
-    ("loading", "options", "world", "error"),
+    ("train_options", "options", "world", "error"),
     [
-        ("full_preload", {"cp": 2}, "3", "WORLD_SIZE=3.*model.cp=2"),
-        ("streaming", {"dp_shard": 2}, "4", "WORLD_SIZE=4.*model.dp_shard=2"),
-        ("streaming", {"dp_replicate": 2, "ep": 8}, "8", "model.ep=8.*divide"),
-        ("streaming", {"tp": 2}, "2", "streaming.*model.tp=1"),
-        ("full_preload", {"pp": 2, "num_pp_microbatches": 2}, "8", "train.global_batch_size=4.*DP"),
-        ("full_preload", {}, "invalid", "WORLD_SIZE.*positive integer"),
-        ("full_preload", {}, "0", "WORLD_SIZE.*positive integer"),
+        ({}, {"cp": 2}, "3", "WORLD_SIZE=3.*model.cp=2"),
+        ({}, {"dp_shard": 2}, "4", "WORLD_SIZE=4.*model.dp_shard=2"),
+        ({}, {"dp_replicate": 2, "ep": 8}, "8", "model.ep=8.*divide"),
+        ({}, {"tp": 2}, "2", "streaming.*model.tp=1"),
+        ({}, {"pp": 2, "num_pp_microbatches": 2}, "8", "streaming.*model.pp=1"),
+        pytest.param(
+            {"data_loading": "full_preload"}, {"pp": 2, "num_pp_microbatches": 2}, "8",
+            "train.global_batch_size=4.*DP", id="legacy-pp-row-divisibility",
+        ),
+        ({}, {}, "invalid", "WORLD_SIZE.*positive integer"),
+        ({}, {}, "0", "WORLD_SIZE.*positive integer"),
     ],
 )
-def test_ordinary_preflight_rejects_bad_allocation_before_runtime(monkeypatch, loading, options, world, error):
+def test_ordinary_preflight_rejects_bad_allocation_before_runtime(monkeypatch, train_options, options, world, error):
     monkeypatch.setenv("WORLD_SIZE", world)
     monkeypatch.setattr(pretrain, "check_grain_runtime", lambda: pytest.fail("initialized Grain"))
     monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("started worker"))
     model = make_test_model_config(name="qwen3/30B-A3B", **options)
-    train = make_test_train_config(data_loading=loading, global_batch_size=4)
+    train = make_test_train_config(global_batch_size=4, **train_options)
     with pytest.raises(ValueError, match=error):
         pretrain.run_train(model, train, [])
 
@@ -70,7 +78,7 @@ def test_initialized_group_takes_precedence_over_launcher_env(monkeypatch):
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
     model = make_test_model_config(name="qwen3/8B", dp_shard=2)
     with pytest.raises(ValueError, match="WORLD_SIZE=4.*model.dp_shard=2"):
-        pretrain.run_train(model, make_test_train_config(data_loading="full_preload"), [])
+        pretrain.run_train(model, make_test_train_config(), [])
 
 
 @pytest.mark.parametrize(("trainers", "layout"), [(9, {"cp": 2}), (4, {"dp_shard": 2}), (4, {"dp_replicate": 3})])
@@ -115,7 +123,7 @@ def test_rl_driver_ignores_its_own_world_and_rechecks_edited_resources(monkeypat
 
 
 def test_trainer_worker_checks_allocation_before_factory_and_after_engine_init(monkeypatch, tmp_path):
-    from titaninfra.rl.services.trainer import TrainerService, _default_engine_factory
+    from titaninfra.rl.services.trainer import RLTrainerService, _default_engine_factory
 
     monkeypatch.setenv("WORLD_SIZE", "2")
     engine = SimpleNamespace(initialize=Mock(), parallelism_context=SimpleNamespace(world_size=2))
@@ -125,11 +133,11 @@ def test_trainer_worker_checks_allocation_before_factory_and_after_engine_init(m
     with pytest.raises(ValueError, match=error):
         _default_engine_factory(config, str(tmp_path))
     with pytest.raises(ValueError, match=error):
-        asyncio.run(TrainerService(config, str(tmp_path), engine_factory=factory).initialize())
+        asyncio.run(RLTrainerService(config, str(tmp_path), engine_factory=factory).initialize())
     factory.assert_not_called()
     monkeypatch.setenv("WORLD_SIZE", "4")
     with pytest.raises(ValueError, match=error):
-        asyncio.run(TrainerService(config, str(tmp_path), engine_factory=factory).initialize())
+        asyncio.run(RLTrainerService(config, str(tmp_path), engine_factory=factory).initialize())
     engine.initialize.assert_called_once()
 
 
@@ -175,12 +183,12 @@ def test_default_launch_checks_visible_allocation_before_creating_output(monkeyp
 
 
 def test_worker_rejects_different_physical_order_before_initializing(monkeypatch, tmp_path):
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
 
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
     factory = Mock()
-    service = TrainerService(_rl(trainers=2), str(tmp_path), trainer_device_ids=("5", "2"), engine_factory=factory)
+    service = RLTrainerService(_rl(trainers=2), str(tmp_path), trainer_device_ids=("5", "2"), engine_factory=factory)
     with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES.*trainer_device_ids"):
         asyncio.run(service.initialize())
     factory.assert_not_called()

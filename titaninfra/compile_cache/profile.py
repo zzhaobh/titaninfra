@@ -5,8 +5,8 @@ import json
 from importlib import metadata
 from pathlib import Path
 
-from titaninfra.config import ColocatedGPUConfig, ModelConfig, RLConfig, TrainConfig
-from titaninfra.config._decoder import decoder_shape
+from titaninfra.config import ColocatedGPUConfig, ModelConfig, MTPConfig, RLConfig, TrainConfig
+from titaninfra.config._decoder import decoder_shape, rl_worker
 from titaninfra.config._execution import resolve_execution
 from titaninfra.config._regions import planned_compile_regions
 from titaninfra.config.gpu import resolve_generator_slots
@@ -52,16 +52,12 @@ _RL_OVERRIDE_FILES = frozenset(
         "rl/services/kernel_binding.py",
     }
 )
-_MTP_SOURCE = (
-    "rl/draft_supervision.py",
-    "rl/inkling2_draft_step.py",
-    "rl/inkling2_dspark.py",
-    "rl/inkling2_markov.py",
-)
+_MTP_SOURCE = ("speculative/targets.py", "speculative/objective.py")
+_DRAFT_SOURCE = ("speculative/anchors.py", "speculative/draft.py", "speculative/dspark.py")
 
 
 def _revision(
-    *, reinforcement: bool, mtp: bool = False, generator_override: bool = False, qwen3_chat: bool = False
+    *, reinforcement: bool, mtp: MTPConfig | None = None, generator_override: bool = False, qwen3_chat: bool = False
 ) -> str:
     """Fingerprint shipped graph builders and kernels under relocatable package paths.
 
@@ -72,8 +68,10 @@ def _revision(
     sources = _TRAINER_SOURCE
     if reinforcement:
         sources += _RL_SOURCE
-        if mtp:
-            sources += _MTP_SOURCE
+    if mtp is not None:
+        sources += _MTP_SOURCE
+        if mtp.detached:
+            sources += _DRAFT_SOURCE
     for name in sources:
         source = _PACKAGE / name
         files = sorted(source.rglob("*.py")) if source.is_dir() else [source]
@@ -109,7 +107,7 @@ _OPTIMIZER_SCALARS = {
 }
 
 
-def _operators(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> str:
+def _operators(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> dict[str, object]:
     excluded = _TOPOLOGY | _POLICY | {"kernels"}
     if rl is not None:
         # RL records the resolved precision policy below, including quantized compute modes.
@@ -121,16 +119,20 @@ def _operators(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> s
         "neftune": train.neftune_noise_alpha is not None,
         "chunked_loss": train.chunked_loss,
     }
+    mtp = rl.mtp if rl is not None else train.mtp
+    if mtp is not None and not mtp.detached:
+        operators["mtp"] = {"mtp_scale": mtp.mtp_scale}
+    bindings = ()
     if model.kernels.overrides:
         from titaninfra.planning.kernel_overrides import resolve_kernel_overrides
 
+        bindings = resolve_kernel_overrides(model)
         try:
             operators["torchtitan"] = metadata.version("torchtitan")
         except metadata.PackageNotFoundError:
             operators["torchtitan"] = "unavailable"
         operators["kernel_overrides"] = [
-            {"role": item.role, "implementation": item.resolved, "paths": item.paths}
-            for item in resolve_kernel_overrides(model)
+            {"role": item.role, "implementation": item.resolved, "paths": item.paths} for item in bindings
         ]
     vision = train.vision_training
     if vision is not None:
@@ -143,10 +145,20 @@ def _operators(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> s
 
         # Bind graph choices, not per-request sampling inputs or later worker observations.
         resolved = resolve_numerics(rl)
-        if model.family == "qwen3" and resolved.kernel_overrides == ("fused_swiglu",):
+        if model.kernels.overrides or resolved.kernel_overrides:
             # The private pair's provider is a cache input, never proof of worker admission.
+            from titaninfra.config._kernels import FUSED_SWIGLU_IMPLEMENTATION
             from titaninfra.rl.backends.vllm.qwen3_swiglu import IMPLEMENTATION, WORKER_CLS
+            from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
 
+            generator = GeneratorKernelBinding.from_config(rl)
+            if (
+                len(bindings) != 1
+                or bindings[0].resolved != FUSED_SWIGLU_IMPLEMENTATION
+                or resolved.kernel_overrides != (bindings[0].requested,)
+                or len(bindings[0].paths) != generator.depth
+            ):
+                raise ValueError("RL compiler cache requires matching trainer and generator kernels")
             operators["generator_kernel"] = {"worker": WORKER_CLS, "implementation": IMPLEMENTATION}
         operators.update(
             numerics={
@@ -176,7 +188,7 @@ def _operators(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> s
                 "match_inkling2_hf_export_dtypes": resolved.match_inkling2_hf_export_dtypes,
             },
         )
-    return _encode(operators)
+    return operators
 
 
 def _shapes(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> str:
@@ -189,6 +201,11 @@ def _shapes(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> str:
         "trim_alignment": rl.packed_trim_alignment if rl else train.grain_trim_alignment,
         "loss_chunks": rl.algorithm.num_loss_chunks if rl else train.loss_num_chunks,
     }
+    mtp = rl.mtp if rl is not None else train.mtp
+    if mtp is not None and mtp.detached:
+        shapes["mtp"] = mtp.model_dump(include={"anchors_per_microbatch", "anchors_per_document", "anchor_chunk_size"})
+    elif rl is not None:
+        shapes["mtp"] = None
     if rl is not None:
         shapes.update(
             max_num_documents=rl.max_num_documents,
@@ -204,9 +221,6 @@ def _shapes(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> str:
             },
             image_budget=rl.renderer.image_budget.model_dump() if rl.renderer.image_budget else None,
             stream_training=rl.stream_training.model_dump() if rl.stream_training else None,
-            mtp=rl.mtp.model_dump(include={"anchors_per_microbatch", "anchors_per_document", "anchor_chunk_size"})
-            if rl.mtp
-            else None,
         )
     return _encode(shapes)
 
@@ -237,7 +251,7 @@ def _compiler(model: ModelConfig, train: TrainConfig, rl: RLConfig | None) -> st
         **model.model_dump(mode="json", include=_POLICY),
         "planned_regions": planned_compile_regions(model),
         "accelerator_graph": train.accelerator_graph,
-        "planned_graph": execution.mode,
+        "planned_graph": "pending" if execution.pending else execution.mode,
         "lazy_preprocessing": execution.preprocess_microbatch_groups_lazily,
         "deterministic_training": train.deterministic_training,
         "use_torchtitan_npu": train.use_torchtitan_npu,
@@ -290,14 +304,16 @@ def recipe_profile(
     if rl is not None and (model != rl.model or train != rl.train):
         raise ValueError("model and train must match the bound RLConfig")
 
+    mtp = rl.mtp if rl is not None else train.mtp
+    operators = _operators(model, train, rl)
     return {
         "revision": _revision(
             reinforcement=rl is not None,
-            mtp=rl is not None and rl.mtp is not None,
-            generator_override=rl is not None and bool(model.kernels.overrides),
-            qwen3_chat=rl is not None and model.name == "qwen3/0.6B",
+            mtp=mtp,
+            generator_override="generator_kernel" in operators,
+            qwen3_chat=rl is not None and rl_worker(model).qwen3_chat,
         ),
-        "operators": _operators(model, train, rl),
+        "operators": _encode(operators),
         "shapes": _shapes(model, train, rl),
         "parallelism": _parallelism(model, rl, world_size, role),
         "compiler": _compiler(model, train, rl),

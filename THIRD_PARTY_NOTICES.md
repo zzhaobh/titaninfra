@@ -10,11 +10,15 @@ source files and must be kept when redistributing.
 Copyright (c) Meta Platforms, Inc. and affiliates.
 https://github.com/pytorch/torchtitan
 
-TitanInfra depends on TorchTitan at runtime, and the per-family model code under
-`titaninfra/models/<family>/` (`model.py`, `parallelize.py`, `sharding.py`,
-`state_dict_adapter.py`, `config_registry.py`, and related files) is derived
-from TorchTitan. Those files carry the Meta copyright header and remain under
-the BSD 3-Clause License:
+TitanInfra uses TorchTitan at runtime. The shared modules under
+`titaninfra/models/base/` and `titaninfra/models/common/` and the derived
+model families include code from TorchTitan revision
+`429b33b9fac14323c097771dfaa0ab11d246e1b7`. The original copyright notices
+and the BSD 3-Clause License in [LICENSE.torchtitan](LICENSE.torchtitan)
+apply to these sources, including the shared modules packaged under
+`torchtitan.models` in the isolated engine build. The
+[source inventory](titaninfra/models/torchtitan_sources.json) records the
+upstream paths, original digests, materialized links and local owners.
 
 ```
 Redistribution and use in source and binary forms, with or without

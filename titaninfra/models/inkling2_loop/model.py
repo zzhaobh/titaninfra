@@ -22,6 +22,7 @@ from torchtitan.models.common.attention import (
     AttentionMetadataMap,
     FlexAttentionMetadata,
 )
+from torchtitan.models.common.attn_gym import causal_conv1d, require_attn_gym
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.linear import Linear
@@ -37,10 +38,12 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from titaninfra.config._inkling2 import Inkling2Loop as Inkling2Loop
-from titaninfra.models.vision_training import VisionParameterLayout
+from titaninfra.models._packed_attention import short_conv_offsets
+from titaninfra.models.vision_training import INKLING2_VISION_LAYOUT
 
 from .attention import Inkling2Attention, short_convolution
 from .draft_taps import DraftTapFrame, begin_draft_tap_frame
+from .moe import expert_activation
 from .sharding import validate_parallelism
 from .state_dict_adapter import Inkling2StateDictAdapter
 from .vision_encoder import InklingVisionEncoder
@@ -165,6 +168,8 @@ class Inkling2Block(TransformerBlock):
         def __post_init__(self) -> None:
             if self.block_size < 1 or self.conv_kernel_size < 1:
                 raise ValueError("block_size and conv_kernel_size must be positive")
+            if self.feed_forward.routed_experts.activation_fn != expert_activation():
+                raise ValueError("Inkling 2 experts require SiTU-GLU with the checkpoint's gate and up soft-caps")
 
     def __init__(self, config: Config):
         super().__init__()
@@ -198,6 +203,7 @@ class Inkling2Block(TransformerBlock):
         *blocks: torch.Tensor,
         positions_T: torch.Tensor,
         attention_metadata: AttentionMetadataMap,
+        conv_cu_seqlens: torch.Tensor | None,
         messages_TQD: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
@@ -238,8 +244,12 @@ class Inkling2Block(TransformerBlock):
             k_TD = v_TD = q_TD
         attention_mask = attention_metadata[type(self.attention.inner_attention)]
         assert isinstance(attention_mask, FlexAttentionMetadata)
-        attn_TD = self.attention(q_TD, k_TD, v_TD, positions_T, attention_mask)
-        partial_TD = short_convolution(attn_TD, self.attention_conv, positions_T).float()
+        attn_TD = self.attention(
+            q_TD, k_TD, v_TD, positions_T, attention_mask, conv_cu_seqlens=conv_cu_seqlens
+        )
+        partial_TD = short_convolution(
+            attn_TD, self.attention_conv, positions_T, cu_seqlens=conv_cu_seqlens
+        ).float()
         observe_mix = None
         if self.is_boundary:
             # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
@@ -271,14 +281,14 @@ class Inkling2Block(TransformerBlock):
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
-        mlp_TD = short_convolution(mlp_TD, self.ffn_conv, positions_T)
+        mlp_TD = short_convolution(mlp_TD, self.ffn_conv, positions_T, cu_seqlens=conv_cu_seqlens)
         return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
 
 
 class Inkling2Mini(MultimodalModel):
     state_dict_adapter_cls = Inkling2StateDictAdapter
     multimodal_encoder_fqns = ("vision_encoder",)
-    vision_parameter_layout = VisionParameterLayout("vision_encoder", "vision_encoder.merger")
+    vision_parameter_layout = INKLING2_VISION_LAYOUT
 
     def parallelize(
         self, *, parallelism_context: ParallelismContext, parallelism: ParallelismConfig, **kwargs: Any
@@ -310,7 +320,17 @@ class Inkling2Mini(MultimodalModel):
             loop = self.loop
             if not 0 < loop.start < loop.end <= len(self.layers) or loop.passes != 3:
                 raise ValueError("Inkling 2 Mini needs a nonempty recurrent core and three passes")
+            if (
+                not isinstance(self.norm, Inkling2RMSNorm.Config)
+                or not isinstance(self.embed_norm, Inkling2RMSNorm.Config)
+                or self.embed_norm.eps != self.norm.eps
+            ):
+                raise ValueError("Inkling 2 requires matching FP32 RMS normalization at input and output")
             for i, layer in enumerate(self.layers):
+                norms = (layer.attention_norm, layer.ffn_norm)
+                matching = all(isinstance(norm, Inkling2RMSNorm.Config) and norm.eps == self.norm.eps for norm in norms)
+                if not matching or (layer.message_gate is not None and layer.message_gate.eps != self.norm.eps):
+                    raise ValueError(f"Inkling 2 layers.{i} requires the same FP32 RMS normalization and epsilon")
                 top_k = layer.feed_forward.router.top_k
                 if top_k != layer.feed_forward.routed_experts.token_dispatcher.top_k or (
                     self.reference_revision and top_k != 8
@@ -359,10 +379,15 @@ class Inkling2Mini(MultimodalModel):
             ):
                 if raw.get(raw_key, text_config.get(key)) != expected or text_config.get(key, expected) != expected:
                     raise ValueError(f"Expected loop_config.{raw_key} / {key} = {expected}")
+            activation = expert_activation()
             for key, expected in (
                 ("num_hidden_layers", len(self.layers)),
                 ("n_layers_per_attn_res_block", layer.block_size),
                 ("num_experts_per_tok", layer.feed_forward.router.top_k),
+                ("rms_norm_eps", self.norm.eps),
+                ("mlp_gate_softcap", activation.beta),
+                ("mlp_up_softcap", activation.linear_beta),
+                ("final_logit_softcapping", self.lm_head.softcap),
             ):
                 if text_config.get(key, expected) != expected:
                     raise ValueError(f"Expected {key} = {expected}")
@@ -407,6 +432,8 @@ class Inkling2Mini(MultimodalModel):
             return estimate
 
     def __init__(self, config: Config):
+        if torch.cuda.is_available():
+            require_attn_gym(causal_conv1d)
         super().__init__(config)
         self.vision_encoder = config.vision_encoder.build()
         self.embed_norm = config.embed_norm.build()
@@ -429,6 +456,10 @@ class Inkling2Mini(MultimodalModel):
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         loop = self.loop
         kwargs = {
+            # Compute once before entering the recurrent core, including draft training.
+            "conv_cu_seqlens": (
+                short_conv_offsets(positions_T, padding_mask, self.config.max_context_length) if h_TD.is_cuda else None
+            ),
             "padding_mask": padding_mask,
             "aux_loss_denominator": denominator,
             "attention_metadata": attention_metadata,

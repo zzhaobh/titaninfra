@@ -102,6 +102,14 @@ class _ScheduleConfig(ConfigModel):
 class MetricsConfig(_ScheduleConfig):
     enabled: bool = Field(default=True, description="Report training scalars independently of periodic probes.")
     interval: int = Field(default=10, ge=1, description="Optimizer updates between scalar reports.")
+    stream_loss: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Report main cross-entropy by stream in ordinary training and validation. "
+            "None selects verified multi-stream paths automatically. False skips collection."
+        ),
+    )
     flush_interval_seconds: float = Field(default=5.0, gt=0, description="Writer flush interval in seconds.")
 
 

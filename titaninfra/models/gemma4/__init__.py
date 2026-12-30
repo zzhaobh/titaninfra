@@ -44,6 +44,7 @@ from titaninfra.models._tt_compat import make_token_dispatcher_config
 from .model import (
     Gemma4Attention,
     Gemma4FeedForward,
+    Gemma4LMHead,
     Gemma4Model,
     Gemma4QKVLinear,
     Gemma4TransformerBlock,
@@ -510,13 +511,14 @@ def _make_gemma4_model(
     import math
 
     embed_scale = math.sqrt(dim)
+    softcap = 30.0
 
     return Gemma4Model.Config(
         max_context_length=max_seq_len,
         vocab_size=vocab_size,
         dim=dim,
         embed_scale=embed_scale,
-        final_logit_softcapping=30.0,
+        final_logit_softcapping=softcap,
         sliding_window_size=sliding_window_size,
         full_head_dim=full_head_dim,
         full_rope_dim=full_rope_dim,
@@ -536,7 +538,8 @@ def _make_gemma4_model(
             # enable_sp=False: see _gemma4_norm's comment.
             sharding_config=token_embedding_sharding_config(enable_sp=False),
         ),
-        lm_head=Linear.Config(
+        lm_head=Gemma4LMHead.Config(
+            softcap=softcap,
             in_features=dim,
             out_features=vocab_size,
             param_init=_output_linear_init(dim),

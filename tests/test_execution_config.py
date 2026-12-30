@@ -18,13 +18,17 @@ from tests.rl.public_config_fixtures import (
     _rl,
     _train,
 )
-from titaninfra.config import RLConfig
+from titaninfra.config import RLConfig, StreamConfig
 from titaninfra.config._execution import resolve_execution
 from titaninfra.rl import RLTrainer
 
 
 def _decision(config):
     return resolve_execution(config.train, config.model, rl=config, graphs_supported=True)
+
+
+def _text_stream():
+    return StreamConfig(local="train", tokenizer_name="qwen3", pack_strategy="hard_truncate")
 
 
 @pytest.mark.parametrize(
@@ -36,9 +40,9 @@ def _decision(config):
         ("per_group", "per_group", False, True),
     ],
 )
-def test_full_preload_training_flags(requested, mode, disabled, per_group):
-    train = make_test_train_config(data_loading="full_preload", accelerator_graph=requested)
-    result = resolve_execution(train, _dense(), graphs_supported=True)
+def test_grain_training_flags(requested, mode, disabled, per_group):
+    train = make_test_train_config(steps=4, grain_end_policy="infinite", accelerator_graph=requested)
+    result = resolve_execution(train, _dense(), streams=[_text_stream()], graphs_supported=True)
     assert result.mode == mode
     assert result.disable_accelerator_graphs is disabled
     assert result.accelerator_graph_per_microbatch_group is per_group
@@ -46,25 +50,83 @@ def test_full_preload_training_flags(requested, mode, disabled, per_group):
     assert result.reason
 
 
+@pytest.mark.parametrize("proportion", [None, 0.5])
+def test_graph_needs_complete_rows_on_every_infinite_text_stream(proportion):
+    streams = [_text_stream().model_copy(update={"stream_id": sid, "proportion": proportion}) for sid in ("a", "b")]
+    train = make_test_train_config(steps=4, grain_end_policy="infinite", grain_budget_policy="exact")
+    assert resolve_execution(train, _dense(), streams=streams, graphs_supported=True).mode == "all_groups"
+
+    streams[1] = streams[1].model_copy(update={"pack_strategy": "full_sample"})
+    result = resolve_execution(train, _dense(), streams=streams, graphs_supported=True)
+    assert result.disable_accelerator_graphs and "hard_truncate" in result.reason
+    explicit = train.model_copy(update={"accelerator_graph": "all_groups"})
+    with pytest.raises(ValueError, match="hard_truncate"):
+        resolve_execution(explicit, _dense(), streams=streams, graphs_supported=True)
+
+
 @pytest.mark.parametrize("mode", ["per_group", "all_groups"])
-def test_grain_and_lazy_preprocessing_require_eager_execution(mode):
+def test_dynamic_grain_and_lazy_preprocessing_require_eager_execution(mode):
     grain = make_test_train_config(steps=2)
     assert grain.accelerator_graph == "auto"
     assert "train.data_loading" in resolve_execution(grain).reason
     with pytest.raises(ValidationError, match="train.accelerator_graph.*train.data_loading.*'off'"):
         grain.accelerator_graph = mode
     assert grain.accelerator_graph == "auto"
-    for train in (grain, make_test_train_config(data_loading="full_preload")):
+    loop = make_test_train_config(steps=2, grain_end_policy="infinite")
+    explicit = loop.model_copy(update={"accelerator_graph": mode})
+    for train in (grain, loop):
         train.preprocess_microbatch_groups_lazily = True
         result = resolve_execution(train, _dense(), graphs_supported=True)
         assert result.disable_accelerator_graphs and result.preprocess_microbatch_groups_lazily
         assert "train.preprocess_microbatch_groups_lazily" in result.reason
         with pytest.raises(ValidationError, match="train.accelerator_graph.*train.preprocess_microbatch_groups_lazily"):
             train.model_copy(update={"accelerator_graph": mode})
-    explicit = make_test_train_config(data_loading="full_preload", accelerator_graph=mode)
     with pytest.raises(ValidationError, match="train.accelerator_graph.*train.preprocess_microbatch_groups_lazily"):
         explicit.preprocess_microbatch_groups_lazily = True
     assert explicit.preprocess_microbatch_groups_lazily is False
+
+
+@pytest.mark.parametrize("mode", ["per_group", "all_groups"])
+def test_grain_loop_capture_without_streams_requires_an_explicit_supported_pair(mode):
+    train = make_test_train_config(steps=4, grain_end_policy="infinite")
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
+    assert resolve_execution(train, model, graphs_supported=True).mode == "off"
+    train = train.model_copy(update={"accelerator_graph": mode})
+    assert resolve_execution(train, model, graphs_supported=True).mode == mode
+    with pytest.raises(ValueError, match="device"):
+        resolve_execution(train, model, graphs_supported=False)
+    deferred = model.model_copy(update={"fsdp_defer_gradient_reduction": True})
+    if mode == "per_group":
+        with pytest.raises(ValueError, match="fsdp_defer_gradient_reduction"):
+            resolve_execution(train, deferred)
+    else:
+        assert resolve_execution(train, deferred).mode == mode
+    for update, cause in (
+        ({"attn_mask_type": "causal"}, "block_causal"),
+        ({"attn_backend": "varlen"}, "flex"),
+        ({"name": "qwen3/30B-A3B"}, "dense"),
+        ({"tp": 2}, "TP"),
+        ({"cpu_offload": True}, "offload"),
+    ):
+        with pytest.raises(ValueError, match=cause):
+            resolve_execution(train, model.model_copy(update=update))
+
+
+@pytest.mark.parametrize(
+    ("options", "cause"),
+    [
+        ({"optimizer": {"name": "MuonAdamW"}}, "AdamW"),
+        ({"val_streams": [{"local": "eval", "tokenizer_name": "qwen3"}]}, "val_streams"),
+        ({"logging": {"diagnostics": {"moe_health": {"enabled": True}}}}, "probes"),
+        ({"logging": {"diagnostics": {"block_metrics": {"enabled": True}}}}, "probes"),
+        ({"preprocess_microbatch_groups_lazily": True}, "lazily"),
+        ({"grain_trim_alignment": 128}, "trim_alignment"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["all_groups", "per_group"])
+def test_grain_capture_rejects_incompatible_training_before_device_setup(options, cause, mode):
+    with pytest.raises(ValidationError, match=f"accelerator_graph.*{cause}"):
+        make_test_train_config(steps=4, grain_end_policy="infinite", accelerator_graph=mode, **options)
 
 
 @pytest.mark.parametrize("invalid", [1, "true", None])
@@ -89,12 +151,18 @@ def test_execution_fields_reject_coercions(invalid):
     ],
 )
 def test_runtime_constraints_disable_auto_and_reject_forced_capture(model_updates, probe, cause):
-    model = make_test_model_config(name="deepseek_v3/16B", **model_updates)
-    result = resolve_execution(make_test_train_config(data_loading="full_preload"), model, **probe)
+    if "ep" in model_updates:
+        # Grain rejects MoE before the generic EP dispatch guard.
+        model = make_test_model_config(name="deepseek_v3/16B", **model_updates)
+        train = make_test_train_config(data_loading="full_preload")
+    else:
+        model = _dense()
+        train = make_test_train_config(steps=4, grain_end_policy="infinite")
+    result = resolve_execution(train, model, **probe)
     assert result.mode == "off" and cause in result.reason
     for mode in ("all_groups", "per_group"):
         with pytest.raises(ValueError, match=f"train.accelerator_graph.*{cause}.*'off'"):
-            resolve_execution(make_test_train_config(data_loading="full_preload", accelerator_graph=mode), model, **probe)
+            resolve_execution(train.model_copy(update={"accelerator_graph": mode}), model, **probe)
 
 
 @pytest.mark.parametrize("mode", ["all_groups", "per_group"])
@@ -234,9 +302,11 @@ def test_uncertain_dp_degree_cannot_prove_a_constant_packed_group_count(trainers
 @pytest.mark.parametrize("mode", ["per_group", "all_groups"])
 def test_varlen_capture_needs_fixed_document_metadata(mode):
     model = _dense(attn_backend="varlen")
-    assert resolve_execution(make_test_train_config(data_loading="full_preload"), model).mode == "off"
+    # Grain currently requires Flex for all capture, even with a document bound.
+    train = make_test_train_config(data_loading="full_preload")
+    assert resolve_execution(train, model).mode == "off"
     with pytest.raises(ValueError, match="train.accelerator_graph.*model.attn_backend.*max_num_documents"):
-        resolve_execution(make_test_train_config(data_loading="full_preload", accelerator_graph=mode), model)
+        resolve_execution(train.model_copy(update={"accelerator_graph": mode}), model)
     config = _rl().model_copy(update={"model": model})
     assert "max_num_documents" in _decision(config).reason
     bounded = config.model_copy(update={"train": {"accelerator_graph": mode}, "max_num_documents": 1})
@@ -289,8 +359,9 @@ def test_ordinary_forced_capture_checks_device_before_output(monkeypatch, mode):
     monkeypatch.setattr(accelerator_graph, "accelerator_graphs_supported", support)
     monkeypatch.setattr(ordinary, "OrdinaryRunOutput", lambda *a, **kw: pytest.fail("opened training output"))
     monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("started a worker"))
+    train = make_test_train_config(steps=4, grain_end_policy="infinite", accelerator_graph=mode)
     with pytest.raises(ValueError, match=rf"train.accelerator_graph='{mode}'.*device.*'off'"):
-        pretrain.run_train(_dense(), make_test_train_config(data_loading="full_preload", accelerator_graph=mode), [])
+        pretrain.run_train(_dense(), train, [_text_stream()])
     support.assert_called_once_with()
 
 

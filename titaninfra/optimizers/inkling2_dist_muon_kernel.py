@@ -6,6 +6,7 @@ import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torchtitan.distributed.flex_shard import ComputeLayout, Owned
 
+from titaninfra.optimizers.dist_muon_core import quintic_direction_
 from titaninfra.optimizers.inkling2_dist_muon_preflight import (
     _DENSE_PLAN,
     _EXPERT_PLAN,
@@ -13,13 +14,6 @@ from titaninfra.optimizers.inkling2_dist_muon_preflight import (
     _NATIVE_DENSE,
     _NATIVE_EXPERT,
     _language_inventory,
-)
-from titaninfra.optimizers.muon import (
-    _batched_newton_schulz_compiled,
-    _batched_newton_schulz_impl,
-    _compile_ns_with_determinism,
-    _newton_schulz_compiled,
-    _newton_schulz_impl,
 )
 
 
@@ -133,24 +127,10 @@ def inkling2_dist_muon_direction_(
         mesh_degrees=mesh_degrees,
         owned=owned,
     )
-    if compute.numel() == 0:
-        return
-
-    matrices = compute.flatten(0, 1) if compute.ndim == 4 else compute
-    # Match legacy Muon's tall orientation before NS. Orientation can change BF16 rounding.
-    transpose = matrices.shape[-2] < matrices.shape[-1]
-    ns_input = (matrices.mT if transpose else matrices).to(ns_dtype)
-    if matrices.ndim == 2:
-        eager, compiled = _newton_schulz_impl, _newton_schulz_compiled
-    else:
-        eager, compiled = _batched_newton_schulz_impl, _batched_newton_schulz_compiled
-    kernel = compiled if compile_ns else eager
-    if ns_inductor_deterministic is not None:
-        kernel = _compile_ns_with_determinism(eager, ns_inductor_deterministic)
-    direction = kernel(ns_input, steps)
-    if transpose:
-        direction = direction.mT
-    compute.copy_(direction.reshape(compute.shape))
+    quintic_direction_(
+        compute, steps=steps, ns_dtype=ns_dtype, compile_ns=compile_ns,
+        ns_inductor_deterministic=ns_inductor_deterministic,
+    )
 
 
 @torch.no_grad()

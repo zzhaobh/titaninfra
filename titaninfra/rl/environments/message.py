@@ -95,9 +95,12 @@ class EnvStep:
     status: RolloutStatus | str | None = None
     user_query: bool | None = None
     infra_error: str | None = dataclasses.field(default=None, kw_only=True)
+    tool_event: str | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "messages", tuple(self.messages))
+        if self.tool_event not in (None, "success", "failure", "parse", "schema"):
+            raise ValueError("invalid tool event")
         status = self.status
         if isinstance(status, str):
             status = RolloutStatus(status)
@@ -432,6 +435,7 @@ async def run_message_rollout(
     from titaninfra.rl.environments.actor import VectorActorMessageEnv
 
     vector_session = isinstance(environment, VectorActorMessageEnv)
+    base_images = getattr(renderer, "uses_base_images", False) is True
     ledger = None
     boundary = None
     previous = ()
@@ -462,9 +466,10 @@ async def run_message_rollout(
             return cached
 
     user_start = 0
+    tool_events: tuple[str, ...] = ()
 
     async def interact() -> Rollout:
-        nonlocal user_start
+        nonlocal user_start, tool_events
         if not isinstance(request_id_prefix, str) or not request_id_prefix:
             raise ValueError("request_id_prefix must be a nonempty string")
         if ledger and not boundary:
@@ -487,7 +492,19 @@ async def run_message_rollout(
                 raise TypeError("environment.init must return EnvInit")
             messages = initialized.messages
             prompt_images = images
-            if (
+            if base_images:
+                rendered = renderer.render(messages, history_policy=config.history_policy)
+                prompt_ids = rendered.token_ids
+                prompt_images = rendered.multimodal
+                if (
+                    not prompt_images
+                    or len(prompt_images) != 1
+                    or prompt_images[0].family != "inkling2_loop"
+                    or (prompt_token_ids is not None and tuple(prompt_token_ids) != prompt_ids)
+                    or (images and tuple(images) != prompt_images)
+                ):
+                    raise ValueError("Mini Base image or prompt differs from the group input")
+            elif (
                 (images or _has_image_blocks(messages))
                 and getattr(renderer, 'family', None) == 'kimi_vl'
                 and hasattr(renderer, 'render')
@@ -618,6 +635,13 @@ async def run_message_rollout(
                 "role": "assistant",
                 "content": parsed.content,
             }
+            # The rubric consumes the stored completion, while the environment consumes the parsed answer.
+            if base_images and (
+                parsed.stop_token_id is None
+                or completion.stop_reason not in (None, parsed.stop_token_id)
+                or completion.message != assistant_message
+            ):
+                raise ValueError("Mini Base generation and final-answer evidence disagree")
             blocks = getattr(getattr(parsed, 'message', None), 'blocks', ())
             if any(isinstance(b, (ActionBlock, ToolUseBlock)) for b in blocks):
                 assistant_message['blocks'] = list(blocks)
@@ -632,6 +656,8 @@ async def run_message_rollout(
                 )
             if not isinstance(step, EnvStep):
                 raise TypeError("environment.step must return EnvStep")
+            if step.tool_event is not None:
+                tool_events += (step.tool_event,)
             if budget is not None:
                 starts.append(len(messages))
             observations, new_query = _step_messages(step)
@@ -737,10 +763,15 @@ async def run_message_rollout(
     async def execute() -> Rollout:
         try:
             result = await interact()
+            if tool_events:
+                result = dataclasses.replace(result, tool_events=tool_events)
             if result.status is RolloutStatus.REPETITION:
                 assert config.repetition_detection is not None
                 return dataclasses.replace(result, reward=_repetition_reward(config.repetition_detection))
             if not result.status.is_trainable:
+                return result
+            if not vector_session and config.require_session_score and result.is_truncated:
+                # The final sampled turn may never have reached the private verifier.
                 return result
             if vector_session and result.status not in (RolloutStatus.COMPLETED, RolloutStatus.TRUNCATED_MAX_TURNS):
                 # An unexecuted action (including a length finish) cannot
@@ -820,6 +851,7 @@ async def run_message_rollout(
         rollout = MessageRollout(
             rollout.sample_id, policy_version, rollout.status, rollout.turns, rollout.reward,
             environment_score=rollout.environment_score,
+            tool_events=rollout.tool_events,
             infra_error=rollout.infra_error,
             partial_rollout=config.partial_rollout,
         )
@@ -832,15 +864,20 @@ async def run_message_rollout(
                 raise ValueError("missing trajectory segments")
     if (
         reward_fn is not None
+        and not config.require_session_score
         and rollout.status is not RolloutStatus.REPETITION
+        and not (base_images and rollout.is_truncated)
         and rollout.environment_score is None
         and rollout.turns
         and rollout.status.is_trainable
     ):
         with phase("reward"):
             value = reward_fn(sample, rollout.turns[-1].completion)
-            reward = _coerce_reward(await value if inspect.isawaitable(value) else value)
-        rollout = dataclasses.replace(rollout, reward=reward)
+            if inspect.isawaitable(value):
+                value = await value
+            # Preserve raw scores for audit. A final-answer rubric may abstain on a cutoff.
+            if value is not None or not rollout.is_truncated:
+                rollout = dataclasses.replace(rollout, reward=_coerce_reward(value))
     from titaninfra.rl.message_mask import apply_message_mask
 
     rollout = apply_message_mask(rollout, renderer, config.message_mask)

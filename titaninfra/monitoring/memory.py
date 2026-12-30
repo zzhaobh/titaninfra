@@ -13,6 +13,8 @@ def optimizer_memory(engine):
 
     container = getattr(getattr(engine, 'optim', None), 'optimizers', None)
     optimizers = getattr(container, 'optimizers', None)
+    if getattr(engine, 'draft_only', False) is True:
+        optimizers = container
     if optimizers is None:
         return {'available': False, 'reason': 'optimizer container unavailable'}
     parameter_storages, gradient_storages, state_storages = {}, {}, {}
@@ -145,6 +147,10 @@ def install_training_memory_observer(engine, journal, *, grain=False):
             event = {'event': 'training_memory', 'phase': name, 'boundary': boundary,
                      'policy_version': engine.num_completed_steps, 'unsynchronized': True,
                      'allocator': allocator}
+            if getattr(engine, 'draft_only', False) is True:
+                # Empty batches consume data without committing either model.
+                event.update(policy_version=0, draft_version=engine.mini_draft.draft.version,
+                             consumed_steps=engine.num_completed_steps)
             if name == 'trainer.model_forward':
                 event['forward_index'] = forward_index
             if optimizer:

@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from titaninfra.config import Inkling2MTPConfig
+from titaninfra.config import MTPConfig
 from titaninfra.monitoring.mtp_loss import draft_loss_scalar
 from titaninfra.rl.diagnostics.draft_loss import DraftLossReference
 from titaninfra.rl.inkling2_draft_step import DraftRows, train_draft_step
@@ -78,7 +78,7 @@ def _worker(rank, rendezvous, probe_pair=False):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        config = Inkling2MTPConfig(
+        config = MTPConfig(
             raw_model_path="/models/Mini-raw", anchors_per_microbatch=7, anchor_chunk_size=2, max_grad_norm=0.015
         )
         decoder, reference = _Decoder(), _Decoder()
@@ -199,8 +199,86 @@ def _worker(rank, rendezvous, probe_pair=False):
         dist.destroy_process_group()
 
 
-def _run_gloo(tmp_path, *, probe_pair):
-    ctx = torch.multiprocessing.spawn(_worker, args=((tmp_path / "gloo").as_uri(), probe_pair), nprocs=2, join=False)
+def _matrix_worker(rank, rendezvous):
+    from tests.rl.test_inkling2_mtp_checkpoint import _assert_equal_state
+    from tests.test_mtp_matrix import _config, _decoder
+    from titaninfra.optimizers._matrix_update import build_draft_optimizer
+    from titaninfra.optimizers.dist_muon_core import LocalMatrixDistMuon
+
+    torch.set_num_threads(1)
+    config = _config()
+    mtp = MTPConfig(
+        raw_model_path="/models/Mini-raw",
+        lr=config.lr,
+        beta1=config.beta1,
+        beta2=config.beta2,
+        eps=config.eps,
+        weight_decay=config.weight_decay,
+        anchors_per_microbatch=4,
+        anchor_chunk_size=2,
+    )
+    rng = torch.Generator().manual_seed(81)
+    shared = {
+        "embed_weight": nn.Parameter(torch.randn(96, 64, generator=rng)),
+        "embed_norm_weight": nn.Parameter(torch.ones(64)),
+        "lm_head_weight": nn.Parameter(torch.randn(96, 64, generator=rng)),
+    }
+    rows = [
+        DraftRows(
+            labels=torch.arange(10),
+            action_mask=torch.ones(10, dtype=torch.bool),
+            document_ids=torch.zeros(10, dtype=torch.long),
+            turn_ids=torch.zeros(10, dtype=torch.long),
+            positions=torch.arange(10),
+            taps=torch.randn(10, 4, 64, generator=rng),
+        )
+    ]
+    # Compute a true world-size-one reference before initializing Gloo.
+    reference = _decoder()
+    central = build_draft_optimizer(reference, config, shared_weights=shared.values())
+    expected = train_draft_step(reference, central, rows, config=mtp, **shared)
+    assert expected["mtp/updated"] == 1
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        decoder = _decoder()
+        optimizer = build_draft_optimizer(decoder, config, group=dist.group.WORLD, shared_weights=shared.values())
+        assert type(optimizer.optimizers[0]) is LocalMatrixDistMuon
+        # Count the actual gradient objects. Scalar failure flags, target
+        # counts and detached loss totals are separate reductions.
+        reduced = []
+        all_reduce = dist.all_reduce
+
+        def observe(tensor, *args, **kwargs):
+            reduced.append(tensor)
+            return all_reduce(tensor, *args, **kwargs)
+
+        at_step = []
+        optimizer.register_step_pre_hook(lambda *_: at_step.append(len(reduced)))
+        with patch.object(dist, "all_reduce", observe):
+            result = train_draft_step(
+                decoder, optimizer, rows if rank else [], config=mtp, group=dist.group.WORLD, **shared
+            )
+        assert at_step == [len(reduced)]
+        assert result["mtp/updated"] == 1 and result["mtp/loss"] == expected["mtp/loss"]
+        for p, ref in zip(decoder.parameters(), reference.parameters(), strict=True):
+            assert sum(t is p.grad for t in reduced) == 1
+            torch.testing.assert_close(p.grad, ref.grad, rtol=0, atol=0)
+        _assert_equal_state(decoder.state_dict(), reference.state_dict())
+        _assert_equal_state(optimizer.state_dict(), central.state_dict())
+        assert all(p.grad is None for p in shared.values())
+
+        # A globally empty update must not decay any parameter or momentum.
+        empty = train_draft_step(decoder, optimizer, [], config=mtp, group=dist.group.WORLD, **shared)
+        assert empty["mtp/updated"] == 0 and len(at_step) == 1
+        _assert_equal_state(decoder.state_dict(), reference.state_dict())
+        _assert_equal_state(optimizer.state_dict(), central.state_dict())
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_gloo(tmp_path, worker, *args):
+    ctx = torch.multiprocessing.spawn(worker, args=((tmp_path / "gloo").as_uri(), *args), nprocs=2, join=False)
     deadline = time.monotonic() + 60
     try:
         while not ctx.join(timeout=1):
@@ -215,9 +293,14 @@ def _run_gloo(tmp_path, *, probe_pair):
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires distributed Gloo")
 def test_two_rank_draft_update_matches_centralized_torchtitan(tmp_path):
-    _run_gloo(tmp_path, probe_pair=False)
+    _run_gloo(tmp_path, _worker, False)
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires distributed Gloo")
 def test_two_rank_fp64_probe_preserves_warm_draft_state_with_empty_ranks(tmp_path):
-    _run_gloo(tmp_path, probe_pair=True)
+    _run_gloo(tmp_path, _worker, True)
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires distributed Gloo")
+def test_replicated_matrix_update_synchronizes_once_with_an_empty_rank(tmp_path):
+    _run_gloo(tmp_path, _matrix_worker)

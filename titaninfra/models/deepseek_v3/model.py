@@ -9,15 +9,17 @@ from dataclasses import dataclass, field
 import torch
 import torch_remat as remat
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.base.module import ModuleList
 from torchtitan.models.common.attention import (
     FlexAttentionMetadata,
     VarlenAttentionMetadata,
 )
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.norm import residual_sum_and_norm
 
 from .attention import DeepSeekMLAAttention
-from .mtp import MTPDecoder
+from .mtp import DeepSeekV3MTPBlock, MTPDecoder
 from .state_dict_adapter import DeepSeekV3StateDictAdapter
 
 # Re-exported for backward compatibility: callers that imported `Attention`
@@ -56,15 +58,15 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        x = x + attn_out
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
             ffn_out = self.feed_forward(
-                self.ffn_norm(x),
+                ffn_input,
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
             )
         else:
-            ffn_out = self.feed_forward(self.ffn_norm(x))
+            ffn_out = self.feed_forward(ffn_input)
         # Trailing add, always saved: it saves nothing for backward, so replay skips
         # it and its inputs need no persisting, matching checkpoint early stop.
         return remat.region(
@@ -73,11 +75,10 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
 
 
 class DeepSeekV3Model(MTPDecoder):
-    state_dict_adapter_cls = DeepSeekV3StateDictAdapter
+    """The shared MTP decoder seeds V3 prediction blocks before final norm."""
 
-    """
-    DeepSeek-V3 Transformer model with attention and feed-forward layers.
-    """
+    state_dict_adapter_cls = DeepSeekV3StateDictAdapter
+    mtp_layers: ModuleList[DeepSeekV3MTPBlock] | None
 
     @dataclass(kw_only=True, slots=True)
     class Config(MTPDecoder.Config):
@@ -85,6 +86,7 @@ class DeepSeekV3Model(MTPDecoder):
         vocab_size: int = 102400
         # pyrefly: ignore [bad-override]
         layers: list[DeepSeekV3TransformerBlock.Config]
+        mtp_layers: list[DeepSeekV3MTPBlock.Config] = field(default_factory=list)
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -94,6 +96,9 @@ class DeepSeekV3Model(MTPDecoder):
                     "moe_aux_loss",
                     "rope",
                     "mla_qk",
+                    "score_scale",
+                    "mla_kv",
+                    "residual_sum_and_norm",
                 ]
             )
         )

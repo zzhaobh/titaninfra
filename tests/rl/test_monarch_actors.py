@@ -3,7 +3,7 @@
 Executable specification for the thin Monarch actor layer. The actor surfaces
 mirror the landed standalone services and the controller seams exactly:
 
-* ``TrainerActor`` follows ``titaninfra.rl.services.trainer.TrainerService``:
+* ``TrainerActor`` follows ``titaninfra.rl.services.trainer.RLTrainerService``:
   ``initialize`` / ``train(groups, expected_version) -> int`` /
   ``train_with_metrics(groups, expected_version) -> TrainStepResult`` (the
   committed step plus its JSON-safe metrics manifest, returned verbatim — the
@@ -150,7 +150,7 @@ def _call(actor, endpoint_name, /, *args, **kwargs):
 
 
 class _FakeTrainerService:
-    """Mirrors ``titaninfra.rl.services.trainer.TrainerService``'s surface."""
+    """Mirrors ``titaninfra.rl.services.trainer.RLTrainerService``'s surface."""
 
     def __init__(
         self,

@@ -18,7 +18,7 @@ from titaninfra.engine.pretrain import build_model_spec
 def test_mini_recipe_switches_only_the_dispatcher(stage, world, local, monkeypatch, tmp_path):
     from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.config import ModelConfig
     from titaninfra.engine import pretrain
     from titaninfra.models._deepep_group_uniform import GroupUniformDeepEPTokenDispatcher
@@ -26,12 +26,13 @@ def test_mini_recipe_switches_only_the_dispatcher(stage, world, local, monkeypat
 
     monkeypatch.setenv("WORLD_SIZE", str(world))
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local))
-    path = Path(__file__).resolve().parents[1] / "recipes" / "inkling2_mini" / f"{stage}.py"
+    path = Path(__file__).resolve().parents[1] / "recipes" / "inkling2_mini" / f"{stage}_adamw.py"
     monkeypatch.setattr(sys, "argv", [str(path)])
-    with patch("titaninfra.Trainer") as launch:
+    with patch("titaninfra.OfflineTrainer") as launch:
         recipe = runpy.run_path(str(path), run_name="__main__")
     model, train, streams = recipe["model"], recipe["train"], recipe["streams"]
     launch.assert_called_once_with(model=model, train=train, streams=streams)
+    launch.return_value.run.assert_called_once_with()
     assert (model.dp_replicate, model.dp_shard, model.ep) == (world // local, local, local)
     assert model.ep_backend == "standard"
     selected = model.model_copy(update={"ep_backend": "deepep"})
@@ -58,8 +59,8 @@ def test_mini_recipe_switches_only_the_dispatcher(stage, world, local, monkeypat
         return model_spec
 
     monkeypatch.setattr(pretrain, "_run_train", inspect)
-    regular = Trainer(model, train, streams)
-    deep = Trainer(selected, train, streams)
+    regular = OfflineTrainer(model, train, streams).run()
+    deep = OfflineTrainer(selected, train, streams).run()
     assert prepare.call_count == native.call_count == 2
     assert len(deep.layers) == len(regular.layers) == 24
     for standard_layer, deep_layer in zip(regular.layers, deep.layers, strict=True):
@@ -96,7 +97,6 @@ def eight_rank_profile(tmp_path, monkeypatch):
             "global_batch_size": 8,
             "grain_budget_policy": "cumulative",
             "grain_end_policy": "infinite",
-            "num_workers": 0,
             "shuffle": False,
             "deterministic_training": True,
             "steps": 2,
@@ -145,16 +145,22 @@ def test_full_shard_long_sft_keeps_eight_data_ranks(mode, tmp_path, monkeypatch)
     native.assert_called_once()
 
 
-def test_eight_rank_mini_context_is_restricted_to_ordinary_sft(eight_rank_profile, monkeypatch):
-    streams, train, model, _, path = eight_rank_profile
+@pytest.mark.parametrize("optimizer", ["AdamW", "DistMuon"])
+def test_eight_rank_mini_sft_requires_the_bound_context(eight_rank_profile, monkeypatch, optimizer):
+    streams, train, model, short_spec, path = eight_rank_profile
     native = Mock(return_value=(object(), None))
     monkeypatch.setattr(grain, "data_loaders", native)
     train = train.model_copy(update={"seq_len": 32768})
+    if optimizer == "DistMuon":
+        train = train.model_copy(update=_mini_dist_settings(train))
     spec = build_model_spec(model, train)
+    assert train.optimizer.name == optimizer
+    assert short_spec.max_context_length == 512
+    assert spec.max_context_length == train.seq_len == 32768
+    with pytest.raises(ValueError, match="unsupported Inkling-2-Mini Grain profile"):
+        grain.loaders(streams, train, model, short_spec, path)
+    native.assert_not_called()
     assert grain.loaders(streams, train, model, spec, path) == native.return_value
-    trial = train.model_copy(update=_mini_dist_settings(train))
-    with pytest.raises(ValueError, match="Grain SFT"):
-        grain.loaders(streams, trial, model, spec, path)
     native.assert_called_once()
 
 
@@ -413,15 +419,14 @@ def _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, *, replicas, 
     for invalid in ({"muon_ns_dtype": "fp32"}, {"dist_muon_compile_ns": True}, {"dist_muon_ns_backend": "shard"}):
         with pytest.raises(ValueError):
             reference.model_copy(update={"optimizer": invalid})
-    with pytest.raises(ValueError, match="Grain SFT"):
+    with pytest.raises(ValueError, match="DistMuon requires a single Grain stream or rollout GRPO with frozen vision"):
         _build_optimizer_config(trial, [], model, spec, streams=streams, stage="rl")
     with pytest.raises(ValueError, match="Grain SFT"):
         invalid = model.model_copy(update={"dp_replicate": 1, "dp_shard": 8, "ep": 4})
         _build_optimizer_config(trial, [], invalid, spec, streams=streams)
+    wrong_resolution = streams[0].model_copy(update={"resolution_policy": {"min_pixels": 1, "max_pixels": 2048**2}})
     with pytest.raises(ValueError, match="Grain SFT"):
-        _build_optimizer_config(
-            trial, [], model, spec, streams=[Mock(data_type="messages", resolution_policy=object())]
-        )
+        _build_optimizer_config(trial, [], model, spec, streams=[wrong_resolution])
 
 
 @pytest.mark.parametrize("settings", [{"muon_ns_dtype": "fp32"}, {"dist_muon_compile_ns": True}])
@@ -450,7 +455,6 @@ def test_ep8_dist_muon_requires_eager_bf16_in_loader_and_builder(eight_rank_prof
         {"optimizer": {"muon_gather_mode": False}},
         {"optimizer": {"muon_include_router": True}},
         {"optimizer": {"muon_min_ndim_size": 1}},
-        {"freeze_params": None},
         {"optimizer": {"muon_lr": 0.0}},
         {"optimizer": {"muon_lr": float("inf")}},
         {"optimizer": {"name": "AdamW", "muon_lr": 5e-6}},
@@ -471,10 +475,27 @@ def test_mini_dist_muon_rejects_invalid_copy(override):
     )
 
 
+def test_mini_dist_muon_requires_frozen_vision_when_paired_with_model():
+    from tests.grain_train_support import recipe
+    from titaninfra.config._dist_muon import validate_muon_layout
+
+    model = make_test_model_config(name="inkling2_loop/Mini", dp_replicate=2, dp_shard=4, ep=4)
+    train = recipe(**_mini_dist_settings())
+    # A generic Grain recipe can also be used with text-only decoders. The
+    # Mini matrix adapter must reject an unfrozen tower before any allocation.
+    unfrozen = train.model_copy(update={"freeze_params": None})
+    assert unfrozen.freeze_params is None
+    with pytest.raises(ValueError, match=r"Mini DistMuon requires freeze_params=\['vision_encoder'\]"):
+        validate_muon_layout(unfrozen, model)
+    assert validate_muon_layout(train, model).layout == "loop"
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_mini_dist_muon_rejects_ordinary_full_preload_and_non_mini_rl(tmp_path, compiled):
     from examples.rl.kimi_math import make_kimi_math_config
     from tests.grain_train_support import recipe
+    from tests.rl.test_mtp_renderer_config import _policy
+    from tests.rl.test_qwen3_chat_renderer import _chat_config
     from titaninfra.config import RLConfig
     from titaninfra.config._dist_muon import validate_muon_layout
 
@@ -485,12 +506,26 @@ def test_mini_dist_muon_rejects_ordinary_full_preload_and_non_mini_rl(tmp_path, 
         RLConfig.model_validate(config.model_dump() | {"train": fields})
     with pytest.raises(ValidationError, match="Omit train.data_loading"):
         config.model_copy(update={"train": trial})
-    # Direct rollout input still cannot turn the Kimi recipe into Mini.
+    # Kimi-VL now has its own DistMuon adapter, but this two-trainer mesh cannot use it.
     del fields["data_loading"]
-    with pytest.raises(ValidationError, match="dist_muon_compile_ns"):
+    with pytest.raises(ValidationError, match="Kimi-VL DistMuon needs HSDP 2x2 EP2"):
         RLConfig.model_validate(config.model_dump() | {"train": fields})
+
+    # Qwen3 lacks the frozen vision encoder and fails the earlier train-level check.
+    text_only = _chat_config().model_dump()
+    text_only["train"]["optimizer"] = fields["optimizer"]
+    with pytest.raises(ValidationError, match=r"requires freeze_params=\['vision_encoder'\] and no vision_training"):
+        RLConfig.model_validate(text_only)
+
+    # Qwen3.5 already freezes its vision encoder but has no DistMuon matrix adapter.
+    unsupported = _policy("qwen3_5/debugmodel", mtp=None).model_dump()
+    assert unsupported["train"]["freeze_params"] == ["vision_encoder"]
+    unsupported["train"]["optimizer"] = fields["optimizer"]
+    with pytest.raises(ValidationError, match="DistMuon requires a registered .*complete-matrix layout.*qwen3_5"):
+        RLConfig.model_validate(unsupported)
     inline = trial.model_copy(update={"data_loading": "full_preload"})
-    assert not inline.uses_grain and not inline.receives_rollouts and inline.num_workers == 0
+    assert not inline.uses_grain and not inline.receives_rollouts
+    assert "num_workers" not in inline.model_dump()
     with pytest.raises(ValueError, match="Mini DistMuon requires streaming for ordinary text SFT"):
         validate_muon_layout(inline, make_test_model_config(name="inkling2_loop/Mini"))
     assert trial.data_loading == "streaming" and trial.optimizer.dist_muon_compile_ns is compiled

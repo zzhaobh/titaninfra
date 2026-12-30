@@ -15,7 +15,12 @@ SCRIPT = r"""
 import sys
 from pathlib import Path
 
-blocked = {"streaming"} | {"titaninfra.data." + name for name in (
+blocked = {
+    "streaming",
+    "titaninfra.engine._preload_tail",
+    "titaninfra.engine._preload_stream_loss",
+} | {"titaninfra.data." + name for name in (
+    "token_dataloader", "preload_quota", "preload_exposure",
     "streaming_dataset", "token_estimator", "converter", "recompute_stats", "inspect_mds",
     "multimodal.lance_to_mds",
 )}
@@ -28,7 +33,13 @@ class Guard:
 sys.meta_path.insert(0, Guard())
 from contextlib import closing
 from tests.test_grain_loader import build, config
+from titaninfra import OfflineTrainer
+from titaninfra.checkpointing.manager import TitanInfraCheckpointManager
 from titaninfra.config import StreamConfig
+from titaninfra.engine import grain, pretrain
+
+assert callable(OfflineTrainer.run) and callable(pretrain.run_train)
+assert callable(TitanInfraCheckpointManager.load) and callable(grain.loaders)
 
 path = Path(sys.argv[1]) / "rows.jsonl"
 if not path.exists():
@@ -56,6 +67,9 @@ for weighted in (False, True):
         state = step(ref, weighted)[2]
         restored.load_state_dict(state)
         assert step(restored, weighted) == step(ref, weighted)
+    with closing(build(config(stream, validation=True, steps=None, weighted=weighted))) as validation:
+        assert [int(batch.loss_token_counts) for batch in validation] == [3, 2] * 4
+        assert validation.committed_input_tokens == 0
 assert blocked.isdisjoint(sys.modules)
 """
 

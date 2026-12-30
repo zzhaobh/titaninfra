@@ -1,14 +1,14 @@
-"""Exercise the pinned engine's actual accumulation loop without a device or process group."""
+"""Exercise TorchTitan's accumulation loop through TitanInfra's engine on CPU."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
-from torchtitan.training_engine import TrainingEngine
 
 from tests.conftest import make_test_model_config, make_test_train_config
 from titaninfra.config._execution import resolve_execution
+from titaninfra.engine.train_step import TrainingEngine
 
 
 class _Part(torch.nn.Module):
@@ -115,9 +115,7 @@ def test_reduction_at_accumulation_group_boundaries(pp, replica, groups, defer, 
         dp_replicate=2 if replica else 1,
         fsdp_defer_gradient_reduction=defer,
     )
-    train = make_test_train_config(
-        data_loading="full_preload", accelerator_graph="off", preprocess_microbatch_groups_lazily=lazy
-    )
+    train = make_test_train_config(accelerator_graph="off", preprocess_microbatch_groups_lazily=lazy)
     events = []
     parallelism = model.to_torchtitan_parallelism_config()
     engine = _engine(parallelism, resolve_execution(train, model), events)

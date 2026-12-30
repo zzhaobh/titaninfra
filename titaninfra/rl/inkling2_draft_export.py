@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,48 +15,31 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from titaninfra.rl.inkling2_draft import MINI_CONFIG_SHA256, MINI_DRAFT_SHA256, _unique_keys, inspect_inkling2_draft
+from titaninfra.speculative.checkpoint import (
+    MINI_CONFIG_SHA256,
+    MINI_DRAFT_SHA256,
+    _canonical_json,
+    _file_receipt,
+    _fsync,
+    _sha256,
+    _stamp,
+    inspect_inkling2_draft,
+)
+from titaninfra.speculative.checkpoint import (
+    hash_target_snapshot as hash_target_snapshot,
+)
+from titaninfra.speculative.checkpoint import (
+    target_model_sha256 as target_model_sha256,
+)
+from titaninfra.utils.checkpoint_hash import tensor_digest
 
 _CONFIG = "config.json"
 _WEIGHTS = "mtp.safetensors"
-_HF_INDEX = "model.safetensors.index.json"
-_HF_ASSETS = (_CONFIG, "tokenizer.json", "tokenizer_config.json", _HF_INDEX)
-_HF_SHARD = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors")
 _MANIFEST = "manifest.json"
 _FILES = (_CONFIG, _WEIGHTS, _MANIFEST)
 _VERSION_NAME = re.compile(r"policy-(0|[1-9][0-9]*)-draft-(0|[1-9][0-9]*)")
 _WITNESSES = ("fuse_weight", *(f"layers.{i}.input_layernorm.weight" for i in range(3)))
 _MARKOV_FUSE = "markov_head.fuse_weight"
-
-
-def _canonical_json(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-
-
-def _sha256(value: object) -> str:
-    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-        raise ValueError("expected a lowercase SHA-256 digest")
-    return value
-
-
-def target_model_sha256(verified_target_files: Mapping[str, str]) -> str:
-    """Bind the base target snapshot's verified files independently of mount and policy version.
-
-    The caller supplies full byte digests from a trusted target HF inventory,
-    including config.json, tokenizer.json and every target weight shard. Include
-    other tokenizer/model assets and the weight index when present in the snapshot.
-    """
-    files = dict(verified_target_files)
-    if (
-        any(not isinstance(name, str) or not name or Path(name).name != name for name in files)
-        or {_CONFIG, "tokenizer.json"} - files.keys()
-        or _WEIGHTS in files
-        or not any(name.endswith(".safetensors") for name in files)
-    ):
-        raise ValueError("target identity requires config, tokenizer and verified target weight files")
-    return hashlib.sha256(
-        _canonical_json({"schema_version": 1, "target_files": {name: _sha256(value) for name, value in files.items()}})
-    ).hexdigest()
 
 
 def _versions(receipt: Mapping) -> tuple[int, int]:
@@ -73,78 +55,9 @@ def _versions(receipt: Mapping) -> tuple[int, int]:
     return policy, draft
 
 
-def _identity(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def _stamp(path: Path) -> tuple[int, ...]:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
-        raise ValueError(f"not a nonempty regular file: {path}")
-    return _identity(info)
-
-
-def _file_receipt(path: Path, *, expected_stamp: tuple[int, ...] | None = None) -> dict:
-    if expected_stamp is None:
-        expected_stamp = _stamp(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if _identity(os.fstat(stream.fileno())) != expected_stamp:
-            raise ValueError(f"file changed before hashing: {path}")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if _identity(os.fstat(stream.fileno())) != expected_stamp or _stamp(path) != expected_stamp:
-            raise ValueError(f"file changed while hashing: {path}")
-    return {"bytes": expected_stamp[2], "sha256": digest}
-
-
-def hash_target_snapshot(converted: Path) -> str:
-    """Hash the immutable converted HF base on the controller, once before fanout.
-
-    The caller distributes the resulting identity to trainer ranks and servers.
-    Every indexed shard and tokenizer/config asset is hashed exactly once here.
-    """
-    converted = converted.resolve(strict=True)
-    root = converted.lstat()
-    if not stat.S_ISDIR(root.st_mode):
-        raise ValueError("converted target snapshot must be a directory")
-    fixed = {name: _stamp(converted / name) for name in _HF_ASSETS}
-    index_path = converted / _HF_INDEX
-    fd = os.open(index_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if _identity(os.fstat(stream.fileno())) != fixed[_HF_INDEX]:
-            raise ValueError("target shard index changed before reading")
-        index_bytes = stream.read()
-        if _identity(os.fstat(stream.fileno())) != fixed[_HF_INDEX]:
-            raise ValueError("target shard index changed while reading")
-    index = json.loads(index_bytes, object_pairs_hook=_unique_keys)
-    weight_map = index.get("weight_map") if isinstance(index, dict) else None
-    if (
-        not isinstance(weight_map, dict)
-        or not weight_map
-        or any(
-            not name or not isinstance(shard, str) or not _HF_SHARD.fullmatch(shard) or shard == _WEIGHTS
-            for name, shard in weight_map.items()
-        )
-    ):
-        raise ValueError("target index must name local HF weight shard basenames")
-    stamps = fixed | {name: _stamp(converted / name) for name in set(weight_map.values())}
-    digests = {
-        name: _file_receipt(converted / name, expected_stamp=stamp)["sha256"]
-        for name, stamp in sorted(stamps.items())
-        if name != _HF_INDEX
-    }
-    digests[_HF_INDEX] = hashlib.sha256(index_bytes).hexdigest()
-    if _identity(converted.lstat()) != _identity(root) or stamps != {name: _stamp(converted / name) for name in stamps}:
-        raise ValueError("target snapshot changed during hashing")
-    return target_model_sha256(digests)
-
-
 def _witnesses(path: Path) -> dict[str, str]:
     with safe_open(path, framework="pt", device="cpu") as reader:
-        return {
-            name: hashlib.sha256(reader.get_tensor(name).contiguous().view(torch.uint8).numpy()).hexdigest()
-            for name in _WITNESSES
-        }
+        return {name: tensor_digest(reader.get_tensor(name)) for name in _WITNESSES}
 
 
 def _schema(tensors: Mapping) -> dict:
@@ -238,14 +151,6 @@ def _bf16_weights(state: Mapping[str, torch.Tensor], layout: Mapping) -> dict[st
             converted.append(value)
         result[name] = torch.cat((converted[0], converted[1][None]), dim=0) if name == "fuse_weight" else converted[0]
     return result
-
-
-def _fsync(path: Path, *, directory: bool = False) -> None:
-    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _latest_export(root: Path, receipt: Mapping, model_sha256: str):

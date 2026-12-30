@@ -257,6 +257,59 @@ def _ordinary_moe(mode, dims=None):
     return plugin, layer.moe
 
 
+@pytest.mark.parametrize("local_due", [False, True])
+def test_failed_global_reduction_preserves_both_partial_windows(monkeypatch, local_due):
+    plugin, moe = _ordinary_moe("window")
+    plugin._loss_pg = object()
+    mask = torch.tensor([False, True, False])
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
+
+    def failed_reduce(counts, **kwargs):
+        assert counts.tolist() == [[2, 2, 2, 2]]
+        counts.fill_(42)  # A failed in-place collective can leave its argument unusable.
+        raise RuntimeError("reduction failed")
+
+    try:
+        plugin.begin_update(1, moe_health=False, ep_reduce=False)
+        moe.router(ids, padding_mask_T=mask)
+        assert plugin.finish_update(True) == {}
+        plugin.begin_update(2, moe_health=local_due, ep_reduce=True)
+        moe.router(ids, padding_mask_T=mask)
+        monkeypatch.setattr(torch.distributed, "reduce", failed_reduce)
+        with pytest.raises(RuntimeError, match="reduction failed"):
+            plugin.finish_update(True)
+        assert not plugin._load_history[0]
+        for prefix in ("moe", "moe_global"):
+            window = plugin._windows[prefix]
+            assert window.first == window.updates == 1
+            assert window.counts.tolist() == [[1, 1, 1, 1]]
+    finally:
+        plugin.remove_hooks()
+
+
+def test_failed_loop_summary_preserves_earlier_visits():
+    from titaninfra.monitoring.moe_health import MoEHealthPlugin
+
+    model = _Loop()
+    monitor = MoEHealthPlugin([model], mode="window")
+    mask = torch.tensor([False, False, True])
+    try:
+        monitor.begin_update(3, moe_health=False, ep_reduce=False)
+        model(padding_mask=mask)
+        assert monitor.finish_update(True) == {}
+        previous = monitor._windows["moe_local"].counts.clone()
+        monitor.begin_update(4, moe_health=True, ep_reduce=False)
+        model.change_mask = True
+        model(padding_mask=mask)
+        with pytest.raises(ValueError, match="same native padding mask"):
+            monitor.finish_update(True)
+        window = monitor._windows["moe_local"]
+        assert (window.first, window.updates) == (3, 1)
+        assert torch.equal(window.counts, previous)
+    finally:
+        monitor.remove_hooks()
+
+
 @pytest.mark.parametrize("mode", ["sample", "window"])
 def test_independent_router_intervals(mode, monkeypatch):
     from unittest.mock import Mock
@@ -432,7 +485,8 @@ def test_moe_loss_subgroups_publish_only_on_each_group_owner(tmp_path):
     torch.multiprocessing.spawn(_gloo_loss_subgroups, args=((tmp_path / "loss").as_uri(),), nprocs=4)
 
 
-def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
+@pytest.mark.parametrize("window", [False, True])
+def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch, window):
     from unittest.mock import Mock
 
     from titaninfra.config import Schedule
@@ -440,7 +494,9 @@ def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
 
     schedule = Schedule(
         metrics={"interval": 3},
-        diagnostics={"moe_health": {"enabled": True, "interval": 7, "ep_reduce_interval": 11}},
+        diagnostics={"moe_health": {
+            "enabled": True, "interval": 7, "ep_reduce_interval": 11, **({"mode": "window"} if window else {}),
+        }},
         checkpoint={"interval": 13, "save_last": False},
     )
     plugin, moe = _ordinary_moe(schedule.diagnostics.moe_health.mode)
@@ -456,14 +512,28 @@ def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
             due = dispatch.begin_update(step)
             assert due.metrics == (step % 3 == 0)
             moe.router(torch.tensor([[0, 1], [2, 3]]), padding_mask_T=torch.tensor([True, False]))
+            if window and step == 26:
+                dispatch.finish_update(False)
+                assert len(events) == 5 and reduce.call_count == 2
+                dispatch.begin_update(step)
+                moe.router(torch.tensor([[0, 1], [2, 3]]), padding_mask_T=torch.tensor([True, False]))
             dispatch.finish_update(True)
         dispatch.close(26)
-        assert count.call_count == 5
-        assert reduce.call_count == 2
+        assert count.call_count == (27 if window else 5)
+        assert reduce.call_count == (3 if window else 2)
+        if window:
+            partial = events.pop()
+            assert partial.step == 26
+            counts = dict(partial.values)
+            assert counts["moe/sampled_updates"] == 5
+            assert counts["moe/valid_assignments"] == 10
+            assert counts["moe_global/sampled_updates"] == 4
+            assert counts["moe_global/valid_assignments"] == 8
         assert [event.step for event in events] == [7, 11, 14, 21, 22]
         for event in events:
             prefix = "moe" if event.step % 7 == 0 else "moe_global"
             assert event.attempt == 2
-            assert dict(event.values)[f"{prefix}/valid_assignments"] == 2
+            period = 7 if prefix == "moe" else 11
+            assert dict(event.values)[f"{prefix}/valid_assignments"] == 2 * (period if window else 1)
     finally:
         plugin.remove_hooks()

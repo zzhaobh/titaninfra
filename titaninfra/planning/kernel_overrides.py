@@ -34,6 +34,7 @@ class KernelOverrideResolution:
     paths: tuple[str, ...]
     observed: tuple[KernelBinding, ...] | None
     pipeline_degree: int = 1
+    vision_freeze: Literal["requires_grad_false", "zero_lr"] | None = None
 
     @property
     def status(self) -> Literal["pending", "verified"]:
@@ -84,9 +85,16 @@ def _bindings(
 def resolve_kernel_overrides(
     model: ModelConfig, *, rank: int | None = None, receipt: Mapping[str, object] | None = None
 ) -> tuple[KernelOverrideResolution, ...]:
-    from titaninfra.config._kernels import FUSED_SWIGLU_IMPLEMENTATION, fused_swiglu_targets
+    from titaninfra.config._kernels import (
+        FUSED_SWIGLU_IMPLEMENTATION,
+        MOONVIT_SDPA_IMPLEMENTATION,
+        fused_swiglu_targets,
+        moonvit_sdpa_targets,
+    )
 
-    paths = fused_swiglu_targets(model)
+    vision = moonvit_sdpa_targets(model)
+    paths = vision or fused_swiglu_targets(model)
+    implementation = MOONVIT_SDPA_IMPLEMENTATION if vision else FUSED_SWIGLU_IMPLEMENTATION
     if not paths:
         if receipt is not None:
             raise ValueError("Unexpected kernel_overrides receipt without an explicit request.")
@@ -94,13 +102,18 @@ def resolve_kernel_overrides(
 
     (request,) = model.kernels.overrides
     observed = None
+    freeze = None
     if receipt is not None:
         if rank is None:
             raise ValueError("kernel_overrides requires the observed trainer rank.")
-        observed = _bindings(receipt, rank, paths, FUSED_SWIGLU_IMPLEMENTATION, pipeline=model.pp > 1)
+        observed = _bindings(receipt, rank, paths, implementation, pipeline=model.pp > 1)
+        if vision:
+            freeze = receipt.get("vision_freeze")
+            if freeze not in ("requires_grad_false", "zero_lr"):
+                raise ValueError("kernel_overrides requires the observed vision_freeze for MoonViTSDPA")
     return (
         KernelOverrideResolution(
-            "trainer", request.name, FUSED_SWIGLU_IMPLEMENTATION, paths, observed, pipeline_degree=model.pp
+            "trainer", request.name, implementation, paths, observed, pipeline_degree=model.pp, vision_freeze=freeze
         ),
     )
 

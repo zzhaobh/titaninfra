@@ -55,6 +55,39 @@ def build(cfg, m=1):
     )
 
 
+def test_pinned_reopen_verifies_the_live_processor_without_building_a_duplicate(stream, tmp_path):
+    from titaninfra.data.grain_workers import streams
+
+    calls = []
+    asset = tmp_path / "tokenizer"
+    asset.write_text("v1")
+
+    def make():
+        calls.append(1)
+        return Text()
+
+    cfg = config(stream, processors=[make], asset_files=[(str(asset),)])
+    original = streams(cfg)["x"].identity
+    assert len(calls) == 2
+    pinned = replace(cfg, pinned=(original,))
+    assert streams(pinned)["x"].identity == original
+    assert len(calls) == 3
+
+    def changed():
+        processor = Text()
+        processor.revision = 2
+        return processor
+
+    with pytest.raises(ValueError, match="identity drift"):
+        streams(replace(pinned, processors=[changed]))
+    factories = iter((make, changed))
+    with pytest.raises(ValueError, match="unstable processor"):
+        streams(replace(cfg, processors=[lambda: next(factories)()]))
+    asset.write_text("v2")
+    with pytest.raises(ValueError, match="identity drift"):
+        streams(pinned)
+
+
 def test_budgeted_grain_windows(stream, monkeypatch):
     import grain
 
@@ -98,7 +131,30 @@ def test_budgeted_grain_windows(stream, monkeypatch):
         dl.close()
 
 
-def test_commit_restore(stream):
+def test_single_rank_transition_checks_seals_without_serializing_for_peers(stream, monkeypatch):
+    from contextlib import closing
+
+    from titaninfra.data import grain_loader
+
+    with closing(build(config(stream))) as loader:
+        start = loader.state_dict()
+        loader.prepare_step()
+        stale = iter(loader)
+        loader.load_state_dict(start)
+        pending = loader.prepare_step()
+        monkeypatch.setattr(grain_loader, "_update_fields", lambda *_: pytest.fail("serialized local agreement"))
+        assert loader.prepare_step() is pending
+        with pytest.raises(ValueError, match="stale iterator"):
+            next(stale)
+        loader.batches[0].labels[0] += 1
+        with pytest.raises(ValueError, match="prepared batch drift"):
+            next(iter(loader))
+        assert loader.state_dict() == start and loader.drawn == 0
+
+
+def test_commit_restore(stream, monkeypatch):
+    # The restored run must spawn a real worker even on memory-constrained CI.
+    monkeypatch.setattr("titaninfra.data.grain_workers._available_host_bytes", lambda: 128 << 30)
     cfg = config(stream)
     dl = build(cfg)
     start = dl.state_dict()
@@ -157,6 +213,41 @@ def test_validation(stream):
     assert [int(b.loss_token_counts) for b in dl] == [3, 2, 2, 3] * 2 + [3, 2]
     assert dl.closed
     assert len(list(build(replace(cfg, repeat=False, steps=None)))) == 8
+
+
+@pytest.mark.parametrize(
+    "sources, expected",
+    [
+        pytest.param({"z": ["A12", "B1234"]}, [("z", "A", 2), ("z", "B", 4), ("z", "A", 2)], id="short-pool"),
+        pytest.param(
+            {"z": ["A12", "B1234"], "a": ["C1", "D123"]},
+            [("z", "A", 2), ("z", "B", 4), ("a", "C", 1), ("a", "D", 3), ("z", "A", 2)],
+            id="two-streams",
+        ),
+    ],
+)
+def test_validation_reads_streams_in_order_then_repeats_to_step_limit(stream, tmp_path, sources, expected):
+    # The first token identifies the source record even when the evaluation pass wraps.
+    streams = []
+    for sid, rows in sources.items():
+        path = tmp_path / f"{sid}.parquet"
+        pq.write_table(pa.table({"text": rows}), path)
+        streams.append(stream.model_copy(update={"local": str(path), "stream_id": sid}))
+    cfg = config(
+        stream,
+        streams=streams,
+        processors=[Text] * len(streams),
+        asset_files=[(__file__,)] * len(streams),
+        num_workers=0,
+    ).for_validation(len(expected))
+    loader = build(cfg)
+    observed = []
+    for batch in loader:
+        (row,) = loader.pending.rows
+        count = int(batch.labels.ne(-100).sum())
+        assert int(batch.loss_token_counts) == count == loader.info.global_loss_tokens
+        observed.append((row.stream_id, chr(int(batch.input[0])), count))
+    assert observed == expected
 
 
 @pytest.mark.parametrize("fail_log", [False, True])
@@ -324,6 +415,101 @@ def test_terminal(stream, count, tail):
     dl.close()
 
 
+def _no_pack_tail_peers(rank, rendezvous, cfg, saved, expected, final):
+    from datetime import timedelta
+    from functools import partial
+
+    import torch
+    import torch.distributed as dist
+
+    from tests.test_grain_record_loader import _reader
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
+    try:
+        with _reader(cfg, dp=2, rank=rank, local=2, size=5) as loader:
+            collate = loader.collate
+
+            def damage_empty_rank(rows, field, value):
+                assert len(rows) == (1 if rank == 0 else 0)
+                batch = collate(rows)
+                if rank == 1:
+                    getattr(batch, field)[-1] = value
+                return batch
+
+            # Corrupt only a collator-created slot. Both peers must reject
+            # it against the independently sealed rows before either draws.
+            for field, value in (("positions", -1), ("input", 0), ("labels", 1), ("padding_mask", False)):
+                loader.load_state_dict(saved)
+                loader.collate = partial(damage_empty_rank, field=field, value=value)
+                with pytest.raises(ValueError, match="rank 1: .*batch tensor drift"):
+                    loader.prepare_step()
+                assert loader.state_dict() == saved and loader.info is None and loader.drawn == 0
+
+            loader.collate = collate
+            loader.load_state_dict(saved)
+            update = loader.prepare_step()
+            assert update.gas == 1 and update.physical_slots == 20 and update.dummy_slots == 15
+            assert update.global_input_tokens == update.global_loss_tokens == 5
+            assert update.rank_inputs == update.rank_losses == (5, 0)
+            assert update.row_hashes == expected.row_hashes and update.plan_digest == expected.plan_digest
+            batch = next(iter(loader))
+            n = update.rank_inputs[rank]
+            assert batch.input.tolist() == list(map(ord, "UVWXY"[:n])) + [cfg.pad_id] * (10 - n)
+            assert batch.labels.tolist() == list(map(ord, "VWXYZ"[:n])) + [-100] * (10 - n)
+            assert batch.positions.tolist() == list(range(5)) * 2
+            assert batch.padding_mask.tolist() == [False] * n + [True] * (10 - n)
+            assert int(batch.loss_token_counts) == n and batch.routing_token_counts.tolist() == [n]
+            assert batch.model_kwargs["loss_kwargs"]["stream_ids"].tolist() == [0] * n + [-1] * (10 - n)
+            assert loader.state_dict() == saved
+            loader.commit(update.step)
+            assert loader.state_dict() == final and loader.prepare_step() is None
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.fixture
+def no_pack_text_tail(tmp_path):
+    from tests.test_grain_plan import stream as make_stream
+
+    rows = ["ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "UVWXYZ"]
+    source = make_stream(tmp_path, rows, name="x", pack_strategy="no_pack", choose=5)
+    return config(
+        source.config, steps=None, global_batch_size=4, budget_policy="cumulative", pad_id=7, stream_loss_ids=("x",)
+    )
+
+
+def test_no_pack_text_tail_rejects_explicit_weights(no_pack_text_tail):
+    from contextlib import closing
+
+    with pytest.raises(ValueError, match="unweighted"), closing(build(replace(no_pack_text_tail, weighted=True), m=2)):
+        pytest.fail("an empty text rank has no weights to collate")
+
+
+def test_no_pack_text_tail_with_empty_gloo_rank(tmp_path, no_pack_text_tail):
+    from contextlib import closing
+
+    import torch
+
+    from tests.test_grain_loader_cumulative import consume
+
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("requires CPU Gloo")
+    cfg = no_pack_text_tail
+    with closing(build(cfg, m=2)) as loader:
+        first = consume(loader)
+        assert first.global_loss_tokens == 20 and first.dummy_slots == 0
+        loader.commit(first.step)
+        saved = loader.state_dict()
+        expected = consume(loader)
+        assert expected.global_loss_tokens == 5 and expected.dummy_slots == 5
+        loader.commit(expected.step)
+        final = loader.state_dict()
+    torch.multiprocessing.spawn(
+        _no_pack_tail_peers, args=((tmp_path / "store").as_uri(), cfg, saved, expected, final), nprocs=2,
+    )
+
+
 class Future(Text):
     def encode(self, text, **kw):
         return super().encode(text.replace("w", "v"), **kw)
@@ -406,6 +592,32 @@ def test_weighted_eval(tmp_path):
     assert dl.closed
 
 
+def test_packed_pixels_check_each_segment_without_another_concat(monkeypatch):
+    import torch
+
+    from titaninfra.data.grain_packing import _matches_pixels
+
+    packed = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    parts = [packed[:2].clone(), packed[2:].clone()]
+
+    def unexpected_cat(*args, **kwargs):
+        pytest.fail("Pixel verification allocated a second packed row")
+
+    monkeypatch.setattr(torch, "cat", unexpected_cat)
+    assert _matches_pixels(None, [])
+    assert _matches_pixels(packed, parts)
+    assert _matches_pixels(packed, [packed.clone()])
+    assert not _matches_pixels(None, parts)
+    assert not _matches_pixels(packed, [])
+    assert not _matches_pixels(packed, parts[::-1])
+    assert not _matches_pixels(packed[:-1], parts)
+    assert not _matches_pixels(packed, parts[:1])
+    assert not _matches_pixels(packed.reshape(6, 2, 2), parts)
+    assert not _matches_pixels(packed.double(), parts)
+    parts[-1][-1, -1] += 1
+    assert not _matches_pixels(packed, parts)
+
+
 def test_vision_loader(tmp_path, monkeypatch):
     import io
 
@@ -465,7 +677,19 @@ def test_vision_loader(tmp_path, monkeypatch):
             vision_processor=None,
         )
 
-    (b,) = list(make())
+    from titaninfra.data.multimodal.mm_collate import MMCollator
+
+    native = MMCollator.__call__
+    calls = []
+
+    def observe(self, rows):
+        calls.append(len(rows))
+        return native(self, rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MMCollator, "__call__", observe)
+        (b,) = list(make())
+    assert calls == [1]
     assert b.model_kwargs["mrope_positions"].shape == (512, 3) and len(b.model_kwargs["grid_thw"]) == 2
     print("vision", b.model_kwargs["grid_thw"], b.model_kwargs["pixel_values"].shape)
     for field in ("pixel_values", "grid_thw", "mrope_positions"):
@@ -482,9 +706,14 @@ def test_vision_loader(tmp_path, monkeypatch):
             next(iter(dl))
         assert dl.closed
 
-    from titaninfra.data.multimodal.mm_collate import MMCollator
+    def mutate_source(self, rows):
+        rows[0][0]["pixel_values"].numpy().flat[0] += 1
+        return native(self, rows)
 
-    native = MMCollator.__call__
+    with monkeypatch.context() as patch:
+        patch.setattr(MMCollator, "__call__", mutate_source)
+        with pytest.raises(ValueError, match="batch tensor drift"):
+            list(make())
 
     def shared(self, rows):
         b = native(self, rows)

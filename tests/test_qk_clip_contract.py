@@ -88,6 +88,7 @@ def test_v4_shared_kv_projection_does_not_match_an_mla_pair():
     names = dict(block.named_parameters())
     assert {"attention.wq_b.weight", "attention.wkv.weight"} <= names.keys()
     _assert_rejected_before_registration(block, match=f"{_KEY}: no supported trainable Q/K pairs")
+    _assert_rejected_before_registration(_block(wq=128, wk=128), block, match="shared KV projection")
 
 
 @pytest.mark.parametrize(
@@ -116,6 +117,63 @@ def test_supported_pair_is_clipped_by_the_optimizer_step():
     assert optimizer._qk_clip_state == {"step": 1, "n_clipped": 1}
     for weight in model.parameters():
         assert torch.all((weight > 0) & (weight < 1))
+
+
+def _proxy_container(*, mixed):
+    from torchtitan.components.optim import AdamW, OptimizersContainer
+
+    from titaninfra.optimizers.mixed_optimizer import MixedOptimizersContainer
+
+    attention = nn.ModuleDict({name: nn.Linear(1, 4, bias=False) for name in ("wq", "wk")})
+    attention.head_dim = 4
+    model = nn.ModuleDict({"layers": nn.ModuleList([nn.ModuleDict({"attention": attention})])})
+    for p in model.parameters():
+        nn.init.constant_(p, 2.0)
+    # Tiny projections go to the Adam leaf even in the mixed container.
+    adam = AdamW.Config(pattern=".*", lr=1.0, weight_decay=0.0, fused=False, foreach=False)
+    container = MixedOptimizersContainer if mixed else OptimizersContainer
+    return model, container.Config(optimizers=[adam]).build(model_parts=[model])
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_outer_hook_only_runs_for_completed_updates(mixed):
+    from titaninfra.utils.optim_load_compat import install_preserve_state_dtype_on_load_compat
+
+    model, optimizer = _proxy_container(mixed=mixed)
+    q, k = model.parameters()
+    register_qk_clip_hook(optimizer, [model], 1.0, 128)
+    if not mixed:
+        # TorchTitan initializes optimizer state with a zero-LR leaf step.
+        install_preserve_state_dtype_on_load_compat()
+        optimizer.load_state_dict(optimizer.state_dict())
+    assert optimizer._qk_clip_state == {"step": 0, "n_clipped": 0}
+    assert torch.all(q == 2) and torch.all(k == 2)
+
+    scaler = torch.amp.GradScaler("cpu")
+    for skip in (True, False):
+        optimizer.zero_grad()
+        scaler.scale(-q.sum()).backward()
+        if skip:
+            q.grad.fill_(float("inf"))
+        scaler.step(optimizer)
+        scaler.update()
+        if skip:
+            assert optimizer._qk_clip_state == {"step": 0, "n_clipped": 0}
+            assert torch.all(q == 2) and torch.all(k == 2)
+    # The real update raises Q to 3. The post-update proxy is (6 * 4) / sqrt(4).
+    assert optimizer._qk_clip_state == {"step": 1, "n_clipped": 1}
+    torch.testing.assert_close(q, torch.full_like(q, 3 / 12**0.5))
+    torch.testing.assert_close(k, torch.full_like(k, 2 / 12**0.5))
+
+
+@pytest.mark.parametrize("leaf_first", [True, False])
+def test_outer_and_leaf_cannot_both_register_the_proxy(leaf_first):
+    model, optimizer = _proxy_container(mixed=True)
+    (leaf,) = optimizer.optimizers
+    first, second = (leaf, optimizer) if leaf_first else (optimizer, leaf)
+    register_qk_clip_hook(first, [model], 1.0, 128, collect_metrics=False)
+    with pytest.raises(ValueError, match="already registered"):
+        register_qk_clip_hook(second, [model], 1.0, 128)
 
 
 def _training_hook(logging):

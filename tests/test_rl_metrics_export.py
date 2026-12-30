@@ -1378,7 +1378,7 @@ def test_system_batch_invalid_scalar_never_emits_or_logs():
     ],
 )
 def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatch, lineage_present, explicit):
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
 
     first = _make_config(tmp_path, train=_train(tmp_path, steps=1, enable_wandb=True))
     assert first.train.logging.run_id is None
@@ -1417,12 +1417,12 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
         (checkpoint / ".metadata").touch()
         return True
 
-    service = TrainerService(captured[0].model_copy(deep=True), str(tmp_path / "base-model"))
+    service = RLTrainerService(captured[0].model_copy(deep=True), str(tmp_path / "base-model"))
     service._config.train.ckpt_subdir = str(checkpoint.parent)
     service._version = 1
     service._engine = SimpleNamespace(num_completed_steps=1, save_checkpoint=save_first_step)
     with (
-        patch.object(TrainerService, "_ensure_initialized"),
+        patch.object(RLTrainerService, "_ensure_initialized"),
         patch("titaninfra.rl.services.trainer._trainer_rank", return_value=0),
     ):
         assert asyncio.run(service.save_checkpoint(state, optimizer_updated=True, force=True))

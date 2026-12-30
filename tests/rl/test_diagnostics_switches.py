@@ -140,7 +140,7 @@ def test_block_annotation_uses_effective_switch(monkeypatch, tmp_path, enabled, 
     monkeypatch.setattr(monarch, "_resolve_rubric_callables", lambda *a, **kw: (lambda: None, None))
     worker = monarch.RolloutServiceFactory(config, "/model").build(generator=object())
     assert worker._block_metrics is expected
-    service = trainer.TrainerService(config, str(tmp_path))
+    service = trainer.RLTrainerService(config, str(tmp_path))
     documents = Mock(wraps=training.rollout_to_training_documents)
     monkeypatch.setattr(training, "rollout_to_training_documents", documents)
     service._default_group_bridge(trainer._trainable_group("g"), config.algorithm)

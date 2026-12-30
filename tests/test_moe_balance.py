@@ -40,7 +40,7 @@ def test_no_expert_bias_keeps_lr_calibration_but_rejects_bias_controls(field, va
     from titaninfra.config._moe_balance import validate_bias_schedule
 
     model = make_test_model_config(name="qwen3/debugmodel_moe")
-    train = make_test_train_config(data_loading="full_preload", moe_bias_schedule={"calibration_steps": 2})
+    train = make_test_train_config(moe_bias_schedule={"calibration_steps": 2})
     validate_bias_schedule(model, train)
     updated = train.model_copy(update={"moe_bias_schedule": {field: value}})
     with pytest.raises(ValueError, match=f"train.moe_bias_schedule.{field}"):
@@ -55,7 +55,7 @@ def test_frozen_bias_rejects_ineffective_schedule_before_launch(field, value):
     from titaninfra.engine.pretrain import run_train
 
     model = make_test_model_config(name="deepseek_v3/debugmodel", freeze_expert_bias=True)
-    train = make_test_train_config(data_loading="full_preload", moe_bias_schedule={"calibration_steps": 2})
+    train = make_test_train_config(moe_bias_schedule={"calibration_steps": 2})
     validate_bias_schedule(model, train)
     changed = train.model_copy(update={"moe_bias_schedule": {field: value}})
     with pytest.raises(ValueError, match=rf"model.freeze_expert_bias=True.*train.moe_bias_schedule.{field}"):

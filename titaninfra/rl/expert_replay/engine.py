@@ -34,7 +34,7 @@ device move. Other microbatches compare native routes on the router device.
 raw arrays never leave the engine.
 
 ``ExpertReplayTrainingEngine`` composes the mixin with
-``titaninfra.engine.train_step.TitanInfraTrainingEngine`` and exists only
+``titaninfra.engine.train_step.TrainingEngine`` and exists only
 where torchtitan is installed; the RL trainer service selects it (via
 ``_select_engine_base``) only when ``algorithm.expert_replay.enabled``, with
 the expected-layer tuple produced by
@@ -229,7 +229,7 @@ def replay_microbatch(
 class ExpertReplayEngineMixin:
     """Non-PP microbatch replay delegation and bounded observability (R3).
 
-    Composed with ``TitanInfraTrainingEngine`` (or a fake superclass in
+    Composed with ``TrainingEngine`` (or a fake superclass in
     tests). Construction requires the non-pipeline, non-context-parallel
     eager configuration (pp=cp=1), an MTP-free model config, and tuple/MTP
     non-PP microbatch inputs are rejected loudly in the override — native
@@ -333,21 +333,17 @@ class ExpertReplayEngineMixin:
 
 
 try:
-    from titaninfra.engine import train_step as _train_step
-except ImportError:  # pragma: no cover - titaninfra.engine unavailable
-    _train_step = None
+    from titaninfra.engine.train_step import TrainingEngine
+except ImportError:  # pragma: no cover - TorchTitan unavailable
+    TrainingEngine = None
 
-_BaseTitanInfraEngine = (
-    getattr(_train_step, "TitanInfraTrainingEngine", None) if _train_step is not None else None
-)
+if TrainingEngine is not None:
 
-if _BaseTitanInfraEngine is not None:
-
-    class ExpertReplayTrainingEngine(ExpertReplayEngineMixin, _BaseTitanInfraEngine):
-        """TitanInfraTrainingEngine replaying recorded MoE routes per microbatch.
+    class ExpertReplayTrainingEngine(ExpertReplayEngineMixin, TrainingEngine):
+        """TrainingEngine replaying recorded MoE routes per microbatch.
 
         Selected by the RL trainer service only when expert replay is enabled;
-        the disabled run keeps the plain TitanInfraTrainingEngine with the
+        the disabled run keeps the plain TrainingEngine with the
         exact legacy behavior. Eager non-PP microbatches only (pp=cp=1):
         tuple/MTP inputs, MTP model configs and PP/CP parallelism fail loudly
         at construction or in the override instead of degrading to native

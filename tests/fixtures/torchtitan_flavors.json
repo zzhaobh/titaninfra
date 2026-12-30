@@ -1,0 +1,150 @@
+{
+  "revision": "429b33b9fac14323c097771dfaa0ab11d246e1b7",
+  "families": {
+    "deepseek_v3": [
+      "debugmodel",
+      "16B",
+      "236B",
+      "671B"
+    ],
+    "deepseek_v4": [
+      "debugmodel",
+      "deepseek_v4_flash",
+      "deepseek_v4_pro"
+    ],
+    "flux": [
+      "flux-dev",
+      "flux-schnell",
+      "flux-debug"
+    ],
+    "gpt_oss": [
+      "debugmodel",
+      "20b",
+      "120b"
+    ],
+    "inkling2": [
+      "2-small",
+      "2-mini",
+      "debug-small",
+      "debug-mini"
+    ],
+    "kimi_k2_7": [
+      "debugmodel",
+      "moonlight-16B-A3B",
+      "Kimi-VL-A3B",
+      "Kimi-K2.5"
+    ],
+    "kimi_k3": [
+      "debugmodel",
+      "debugmodel_mm",
+      "Kimi-K3",
+      "Kimi-K3_mm"
+    ],
+    "kimi_k3_1": [
+      "debugmodel",
+      "debugmodel_mm",
+      "Kimi-K3.1-Pro",
+      "Kimi-K3.1-Pro_mm"
+    ],
+    "llama3": [
+      "debugmodel",
+      "debugmodel_mxfp8",
+      "1B",
+      "3B",
+      "8B",
+      "70B",
+      "405B"
+    ],
+    "muse_glimmer": [
+      "debugmodel",
+      "30B",
+      "debugmodel_mm",
+      "30B_mm"
+    ],
+    "muse_glimmer1_5": [
+      "debugmodel",
+      "30B",
+      "debugmodel_mm",
+      "30B_mm"
+    ],
+    "muse_spark": [
+      "816B-A42B",
+      "816B-A42B_mm",
+      "debugmodel",
+      "debugmodel_mm"
+    ],
+    "qwen3": [
+      "debugmodel",
+      "0.6B",
+      "1.7B",
+      "4B",
+      "8B",
+      "14B",
+      "32B",
+      "debugmodel_moe",
+      "30B-A3B",
+      "235B-A22B"
+    ],
+    "qwen3_5": [
+      "debugmodel",
+      "debugmodel_mm",
+      "debugmodel_moe",
+      "debugmodel_moe_mm",
+      "0.8B",
+      "0.8B_mm",
+      "2B",
+      "2B_mm",
+      "4B",
+      "4B_mm",
+      "9B",
+      "9B_mm",
+      "27B",
+      "27B_mm",
+      "35B-A3B",
+      "35B-A3B_mm",
+      "122B-A10B",
+      "122B-A10B_mm",
+      "397B-A17B",
+      "397B-A17B_mm"
+    ],
+    "qwen3_6": [
+      "debugmodel",
+      "debugmodel_moe",
+      "27B",
+      "35B-A3B"
+    ],
+    "qwen3_8": [
+      "debugmodel",
+      "debugmodel_moe",
+      "27B",
+      "2.4T-A95B"
+    ],
+    "qwen3_8_flash_next": [
+      "debugmodel",
+      "debugmodel_mm",
+      "125B-A6B",
+      "125B-A6B-text"
+    ],
+    "qwen4": [
+      "35B-A3B",
+      "35B-A3B_mm"
+    ]
+  },
+  "registry_overrides": {
+    "qwen3_5": {
+      "debugmodel": "debugmodel-text",
+      "debugmodel_moe": "debugmodel_moe-text",
+      "0.8B": "0.8B-text",
+      "2B": "2B-text",
+      "4B": "4B-text",
+      "9B": "9B-text",
+      "27B": "27B-text",
+      "35B-A3B": "35B-A3B-text",
+      "122B-A10B": "122B-A10B-text",
+      "397B-A17B": "397B-A17B-text"
+    },
+    "deepseek_v4": {
+      "debugmodel": "torchtitan_debugmodel"
+    }
+  }
+}

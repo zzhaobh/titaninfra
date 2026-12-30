@@ -337,15 +337,15 @@ def test_expert_transfer_boundary(size, expected):
 def test_direct_gathered_experts(producer):
     import torch
 
-    from titaninfra.rl.weights.hf_source import _materialize_full
     from titaninfra.rl.weights.nccl_fanout import fits_pack_buffer
+    from titaninfra.utils.distributed import materialize_full
 
     original = torch.arange(128, dtype=torch.float32).reshape(4, 2, 4, 4).bfloat16()
     shards = original.chunk(4)
     distributed = SimpleNamespace(full_tensor=Mock(side_effect=lambda: torch.cat(shards)))
     meta = SimpleNamespace(name='model.llm.layers.0.mlp.experts.w13_weight', shape=(4, 8, 4), dtype=original.dtype)
     source = SimpleNamespace(
-        metadata=[meta], iter_full=lambda: iter([(meta.name, _materialize_full(distributed).flatten(1, 2))])
+        metadata=[meta], iter_full=lambda: iter([(meta.name, materialize_full(distributed).flatten(1, 2))])
     )
     engines = [_engine(source, packed=fits_pack_buffer(source.metadata, 2)) for _ in range(4)]
     send_weights_fanout(engines, source)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from titaninfra.config import Inkling2MTPConfig
+from titaninfra.config import MTPConfig
 from titaninfra.models.inkling2_loop.draft_taps import DraftTaps
 from titaninfra.rl.inkling2_draft_step import _select_anchors, train_draft_step
 from titaninfra.rl.inkling2_sft_draft import sft_draft_rows
@@ -90,7 +90,7 @@ def test_shared_single_turn_draft_rows_select_and_update_identically():
     )
     assert (rl.action_mask != unfiltered.action_mask).nonzero().flatten().tolist() == [5]
 
-    config = Inkling2MTPConfig(raw_model_path="/models/Mini", anchors_per_microbatch=12, anchor_chunk_size=2)
+    config = MTPConfig(raw_model_path="/models/Mini", anchors_per_microbatch=12, anchor_chunk_size=2)
     shared = {key: nn.Parameter(torch.ones(2)) for key in ("embed_weight", "embed_norm_weight", "lm_head_weight")}
     heads = [_PrivateHead(), _PrivateHead()]
     optimizers = [

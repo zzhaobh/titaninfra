@@ -83,9 +83,10 @@ def test_k3_preserves_implicit_matrix_policy_and_explicit_rates():
     k3 = DistMuonConfig(**_ADAM)
     assert k3.implementation == "fused"
     assert k3.muon_include_router and k3.muon_scale_factor == 0.2 and k3.muon_ns_dtype == "bf16"
-    assert k3.dist_muon_compile_ns is k3.dist_muon_ns_backend is k3.max_nccl_ctas_for_comms is None
+    assert k3.dist_muon_compile_ns is k3.max_nccl_ctas_for_comms is None
+    assert k3.dist_muon_ns_backend == "titaninfra"
     assert k3.model_fields_set == set(_ADAM)
-    assert k3.model_dump(exclude_unset=True) == {"name": "DistMuon", **_ADAM}
+    assert k3.model_dump(exclude_unset=True) == {"name": "DistMuon", **_ADAM, "dist_muon_ns_backend": "titaninfra"}
     fixed = k3.model_copy(update={"muon_scale_factor": 0.2, "muon_include_router": True})
     assert fixed.model_fields_set == {*_ADAM, "muon_scale_factor", "muon_include_router"}
     assert fixed.model_dump(exclude_unset=True)["muon_include_router"] is True
@@ -106,7 +107,7 @@ def test_k3_rejects_inactive_controls_including_legacy_defaults():
         "muon_include_router": False,
         "muon_scale_factor": 1.0,
         "muon_ns_dtype": "fp32",
-        "dist_muon_ns_backend": "titaninfra",
+        "dist_muon_ns_backend": "unregistered",
         "muon_ns_inductor_deterministic": False,
     }.items():
         with pytest.raises(ValidationError, match=key):
@@ -117,14 +118,22 @@ def test_k3_rejects_inactive_controls_including_legacy_defaults():
     for invalid in (1, 0, "false", []):
         with pytest.raises(ValidationError, match="dist_muon_compile_ns"):
             DistMuonConfig(**_ADAM, dist_muon_compile_ns=invalid)
-    with pytest.raises(ValidationError, match="explicit Muon settings"):
-        k3.dist_muon_compile_ns = False
-    assert k3.dist_muon_compile_ns is None and k3.model_fields_set == set(_ADAM)
+    k3.dist_muon_compile_ns = False
+    assert k3.dist_muon_compile_ns is False and k3.model_fields_set == {*_ADAM, "dist_muon_compile_ns"}
+    for backend in ("titaninfra", "torchtitan"):
+        edited = k3.model_copy(update={"dist_muon_ns_backend": backend})
+        assert edited.dist_muon_ns_backend == backend and edited.muon_include_router
+        assert not {"muon_min_ndim_size", "muon_gather_mode"}.intersection(edited.model_dump())
 
 
-def test_all_ten_muon_choices_must_be_supplied_even_when_equal_to_defaults():
+def test_required_muon_inputs_must_be_supplied_even_when_equal_to_defaults():
     for cls, options in ((MuonAdamWConfig, {**_ADAM, **_MUON}), (DistMuonConfig, _MINI)):
         for key in _MUON:
+            if cls is DistMuonConfig and key in ("muon_gather_mode", "muon_include_router"):
+                inferred = cls.model_validate({field: value for field, value in options.items() if field != key})
+                assert getattr(inferred, key) is _MUON[key]
+                assert key not in inferred.model_fields_set
+                continue
             with pytest.raises(ValidationError, match=key):
                 cls.model_validate({field: value for field, value in options.items() if field != key})
         optimizer = cls.model_validate(options)
@@ -134,15 +143,19 @@ def test_all_ten_muon_choices_must_be_supplied_even_when_equal_to_defaults():
 
 def test_mini_full_matrices_and_eager_reference_restrictions():
     mini = DistMuonConfig(**_MINI)
-    assert mini.dist_muon_ns_backend is None and "dist_muon_ns_backend" not in mini.model_dump()
+    assert mini.dist_muon_ns_backend == "titaninfra" and "dist_muon_ns_backend" not in mini.model_fields_set
     for key, value in {
         "muon_gather_mode": False,
         "muon_include_router": True,
-        "muon_min_ndim_size": 1,
+        "muon_min_ndim_size": 2,
         "muon_scale_factor": 1.0,
     }.items():
         with pytest.raises(ValidationError, match="full matrices"):
             mini.model_copy(update={key: value})
+    # A threshold of one selects the hybrid matrix contract, whose router
+    # ownership conflicts with the explicit Mini AdamW router setting.
+    with pytest.raises(ValidationError, match="V4 hybrid DistMuon requires muon_include_router=True"):
+        mini.model_copy(update={"muon_min_ndim_size": 1})
     with pytest.raises(ValidationError, match="compiled Mini DistMuon"):
         mini.model_copy(update={"muon_ns_inductor_deterministic": False})
     compiled = mini.model_copy(update={"dist_muon_compile_ns": True, "muon_ns_inductor_deterministic": False})

@@ -1,9 +1,21 @@
-"""Expert-replay model adapters for TitanInfra MoE models (R3).
+"""Load the R3 adapter only when its RL export is requested."""
 
-Only the config-owned router substitution lives here; replay state and the
-config transformation live under ``titaninfra.rl.expert_replay``.
-"""
+from typing import TYPE_CHECKING
 
-from titaninfra.models.expert_replay.router import ExpertReplayRouter
+if TYPE_CHECKING:
+    from titaninfra.models.expert_replay.router import ExpertReplayRouter
 
 __all__ = ["ExpertReplayRouter"]
+
+
+def __getattr__(name: str):
+    if name != "ExpertReplayRouter":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from titaninfra.models.expert_replay.router import ExpertReplayRouter
+
+    globals()[name] = ExpertReplayRouter
+    return ExpertReplayRouter
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

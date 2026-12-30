@@ -11,7 +11,7 @@ import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
 from tests.rl.public_config_fixtures import _make_config
-from titaninfra.config import ClusterConfig, ColocatedGPUConfig, DisjointGPUConfig, preflight
+from titaninfra.config import ClusterConfig, ColocatedGPUConfig, DisjointGPUConfig, StreamConfig, preflight
 from titaninfra.planning.admission import admit, bind_grain_target, bind_launch
 
 
@@ -74,9 +74,21 @@ def test_cluster_counts_are_strict(value):
         ClusterConfig(gpus_per_node=value)
 
 
-def test_mesh_valid_but_batch_rejected_and_no_valid_sizes(tmp_path):
-    train = make_test_train_config(data_loading="full_preload", global_batch_size=4)
-    plan = preflight(**_sweep(train=train))
+@pytest.mark.parametrize("legacy", [False, True], ids=["grain-records", "legacy-rows"])
+def test_mesh_valid_but_batch_rejected_and_no_valid_sizes(tmp_path, legacy):
+    if legacy:
+        train = make_test_train_config(data_loading="full_preload", global_batch_size=4)
+        plan = preflight(**_sweep(train=train))
+    else:
+        # Fixed record batches must fill whole waves. Packed token targets need not.
+        stream = StreamConfig(
+            stream_id="chat", local="chat.jsonl", data_type="messages", pack_strategy="no_pack", choose=128,
+        )
+        train = make_test_train_config(global_batch_size=4, grain_budget_policy="cumulative")
+        recipe = _sweep(model=make_test_model_config(name="qwen3/8B"), train=train, streams=[stream])
+        plan = preflight(**recipe)
+        valid = train.model_copy(update={"global_batch_size": 32})
+        assert preflight(**(recipe | {"train": valid})).valid_node_counts == (1, 2, 4)
     assert not plan.valid_node_counts
     assert plan.candidates[1].mesh.dp == 16
     with pytest.raises(ValueError, match="global_batch_size"):
@@ -88,20 +100,28 @@ def test_mesh_valid_but_batch_rejected_and_no_valid_sizes(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name,options,reason",
+    "decoder,options,reason",
     [
-        ("qwen3_5/0.8B", {}, "model.name"),
-        ("qwen3/0.6B", {"optimizer": {"layer_lr_overrides": {"layers.0": 0.5}}}, "layer_lr_overrides"),
         (
-            "qwen3/0.6B",
+            {"name": "qwen3_5/0.8B", "attn_mask_type": "block_causal"},
+            {},
+            "hybrid vision requires routed block-causal Flex",
+        ),
+        (
+            {"name": "qwen3/0.6B", "tp": 2},
+            {"optimizer": {"layer_lr_overrides": {"layers.0": 0.5}}},
+            "layer_lr_overrides",
+        ),
+        (
+            {"name": "qwen3/0.6B"},
             {"grain_trim_alignment": 256, "chunked_loss": True, "loss_num_chunks": 8},
             "grain_trim_alignment",
         ),
     ],
 )
-def test_grain_decoder_rejections_keep_mesh_evidence_and_block_admission(tmp_path, name, options, reason):
-    model = make_test_model_config(name=name)
-    cluster = ClusterConfig(gpus_per_node=2)
+def test_grain_decoder_rejections_keep_mesh_evidence_and_block_admission(tmp_path, decoder, options, reason):
+    model = make_test_model_config(**decoder)
+    cluster = ClusterConfig(gpus_per_node=2 * model.tp)
     train = make_test_train_config(data_loading="streaming", **options)
     plan = preflight(model=model, train=train, cluster=cluster, node_counts=(1, 2))
     assert plan.valid_node_counts == () and plan.invalid_node_counts == (1, 2)
@@ -111,8 +131,9 @@ def test_grain_decoder_rejections_keep_mesh_evidence_and_block_admission(tmp_pat
     path = tmp_path / "plan.json"
     path.write_text(plan.to_json())
     with pytest.raises(ValueError, match="empty"):
-        admit(path, nodes="1:2", gpus_per_node=2)
-    ordinary = make_test_train_config(data_loading="full_preload")
+        admit(path, nodes="1:2", gpus_per_node=cluster.gpus_per_node)
+    # A dense hybrid vision decoder has no routed Grain path even without overrides.
+    ordinary = make_test_train_config() if options else make_test_train_config(data_loading="full_preload")
     assert preflight(model=model, train=ordinary, cluster=cluster).require_valid().mesh.dp == 2
 
 
@@ -121,11 +142,14 @@ def test_grain_attention_fails_before_runtime_setup(monkeypatch):
 
     model = make_test_model_config(name="qwen3/0.6B", attn_backend="varlen")
     train = make_test_train_config(data_loading="streaming")
-    plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=1))
+    cluster = ClusterConfig(gpus_per_node=1)
+    packed = model.model_copy(update={"attn_mask_type": "block_causal"})
+    assert preflight(model=packed, train=train, cluster=cluster).require_valid().inputs.kind == "grain"
+    plan = preflight(model=model, train=train, cluster=cluster)
     monkeypatch.setattr(pretrain, "check_grain_runtime", lambda: pytest.fail("ran runtime setup"))
-    with pytest.raises(ValueError, match="model.attn_backend='flex'"):
+    with pytest.raises(ValueError, match="block_causal"):
         plan.require_valid()
-    with pytest.raises(ValueError, match="model.attn_backend='flex'"):
+    with pytest.raises(ValueError, match="block_causal"):
         pretrain.run_train(model, train, [])
 
 
@@ -199,13 +223,14 @@ def test_scheduler_rejects_uncovered_middle_wrong_mode_and_stale_recipe(tmp_path
 def test_scheduler_rejects_reordered_first_match_learning_rates(tmp_path, monkeypatch):
     model = make_test_model_config(name="qwen3/8B")
     rules = {r"layers\.0\.": 0.5, "attention": 0.2}
-    train = make_test_train_config(data_loading="full_preload", optimizer={"layer_lr_overrides": rules})
+    train = make_test_train_config(optimizer={"layer_lr_overrides": rules})
     path = tmp_path / "plan.json"
     plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=2))
-    plan.require_valid()
+    assert plan.require_valid().inputs.kind == "grain"
     path.write_text(plan.to_json())
     monkeypatch.setenv("TITANINFRA_PLAN", str(path))
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    assert bind_launch(model=model, train=train, world_size=2).inputs.kind == "grain"
     reordered = train.model_copy(update={"optimizer": {"layer_lr_overrides": dict(reversed(list(rules.items())))}})
     with pytest.raises(ValueError, match="stale"):
         bind_launch(model=model, train=reordered, world_size=2)
@@ -301,3 +326,43 @@ def test_shape_analysis_rejects_only_proven_storage_floor():
     assert candidate.costs.capacity_violations
     assert candidate.shapes.num_experts == 128
     assert candidate.shapes.effective_layers == 48
+
+
+@pytest.mark.parametrize("loader", ["streaming", "full_preload"])
+def test_historical_mix_is_distinct_from_a_fresh_plan(loader):
+    from titaninfra.config import TrainConfig
+
+    model = make_test_model_config(name="qwen3/8B")
+    fresh = make_test_train_config(data_loading=loader, seq_len=8)
+    archived = TrainConfig.from_manifest(fresh.model_dump() | {"mix_unit": "loss_tokens"})
+    assert archived.model_dump() == fresh.model_dump()
+    options = dict(model=model, cluster=ClusterConfig(gpus_per_node=2))
+    historical = preflight(train=archived, **options)
+    candidate = historical.require_valid()
+    assert any("loss_tokens cursor" in check.reason for check in candidate.pending)
+    assert historical.recipe_sha256 != preflight(train=fresh, **options).recipe_sha256
+    with pytest.raises(ValueError, match="Recipe differs"):
+        historical.explain(model=model, train=fresh)
+    if loader == "streaming":
+        assert candidate.inputs.token_target is None and candidate.inputs.target_source is None
+        assert candidate.recovery is not None and candidate.recovery.saved_target is None
+    else:
+        assert candidate.recovery is None
+
+
+def test_historical_mix_still_requires_grain_cursor_with_a_saved_budget():
+    from tests.test_preflight_recovery import _data, _seal
+    from titaninfra.config import TrainConfig
+
+    train = TrainConfig.from_manifest(make_test_train_config(seq_len=8).model_dump() | {"mix_unit": "loss_tokens"})
+    options = dict(model=make_test_model_config(name="qwen3/8B"), cluster=ClusterConfig(gpus_per_node=2), train=train)
+    budget_only = preflight(**options, saved_target=16).require_valid()
+    assert budget_only.inputs.token_target == 16
+    assert any("loss_tokens cursor" in check.reason for check in budget_only.pending)
+    cursor = _data()
+    with pytest.raises(ValueError, match="loss_tokens cursor"):
+        preflight(**options, checkpoint=cursor).require_valid()
+    cursor["mix_unit"] = cursor["planner"]["mix_unit"] = "loss_tokens"
+    restored = preflight(**options, checkpoint=_seal(cursor)).require_valid()
+    assert restored.recovery.step == 1
+    assert not any("loss_tokens cursor" in check.reason for check in restored.pending)

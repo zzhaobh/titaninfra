@@ -11,7 +11,7 @@ vllm, torch, torchtitan, torchstore or any external RL framework, and it
 never touches the weight update lifecycle (no ``init_transfer_engine`` / ``start_update`` /
 ``update_weights`` / ``finish_update`` / ``reset_weights`` / ``compare`` and no
 ``finish_update`` method at all): labeling the weights is
-``TrainerService.publish_weights``'s one official transaction, and finishing the
+``RLTrainerService.publish_weights``'s one official transaction, and finishing the
 same update round a second time from the generator side would double-commit it.
 
 Lifecycle: ``start()`` reads the server's label (must be ``"default"``) and one

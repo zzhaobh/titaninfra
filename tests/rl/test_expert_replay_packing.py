@@ -261,7 +261,7 @@ def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
     from titaninfra.rl.services.trainer import _default_batcher_factory
 
     common = dict(
-        # Mirror TrainerService._batcher_kwargs.
+        # Mirror RLTrainerService._batcher_kwargs.
         num_tokens_per_microbatch_per_dp_rank=16,
         max_context_length=16,
         num_prompts_per_train_step=1,

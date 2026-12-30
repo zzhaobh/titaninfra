@@ -1,8 +1,7 @@
 """Single source of truth for multimodal image sizing and patch conversion.
 
-Offline token estimates and runtime image-pad/ViT scatter counts must use the
-same smart_resize and calculate_vision_tokens path. This guarantees N agrees
-across est_tokens, runtime grid_thw, and preprocess_image.
+Offline token estimates and runtime image-pad/ViT scatter counts share
+the same family-specific sizing rules.
 
 Defaults target Qwen3-VL: patch_size=16 and spatial_merge_size=2, so factor=32.
 Pure sizing functions have no torch dependency; decode and patchify import
@@ -14,6 +13,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+from titaninfra.data.budget import INKLING_PATCH_SIDE, KIMI_PATCH_SIDE
+from titaninfra.data.message_family import THINKING_2506
 from titaninfra.data.schema import InvalidSampleError
 
 if TYPE_CHECKING:
@@ -21,6 +22,44 @@ if TYPE_CHECKING:
 
 
 # Pure sizing math with no torch dependency.
+
+KIMI_IMAGE_RECIPE = "kimi-vl/398eede-fp32-v1"
+_MIN_PIXELS = 65536
+_MAX_PIXELS = 16777216
+
+
+def uses_kimi_grid(family: str | None, min_pixels: int, max_pixels: int) -> bool:
+    """Non-default pixel budgets retain their existing smart_resize behavior."""
+    return family in ("kimi_vl", THINKING_2506) and (min_pixels, max_pixels) == (_MIN_PIXELS, _MAX_PIXELS)
+
+
+def inkling2_image_grid(width: int, height: int) -> tuple[int, int, int]:
+    """The native Mini processor pads partial cells without merging them."""
+    return 1, math.ceil(height / INKLING_PATCH_SIDE), math.ceil(width / INKLING_PATCH_SIDE)
+
+
+def _kimi_size(width: int, height: int) -> tuple[int, int, int, int]:
+    """PIL resize width/height and padded patch grid H/W for Kimi-VL-A3B-Instruct@398eede.
+
+    The 4096 limit applies to complete patches before scaling and padding.
+    A partially filled row or column can take the final grid above 4096.
+    """
+    side = KIMI_PATCH_SIDE
+    patches = (width // side) * (height // side)
+    if patches > 4096:
+        scale = math.sqrt(4096 / patches)
+        width, height = int(width * scale), int(height * scale)
+    unit = 2 * side
+    h, w = 2 * math.ceil(height / unit), 2 * math.ceil(width / unit)
+    if min(width, height) < 1 or max(h, w) >= 512:
+        raise InvalidSampleError("image exceeds Kimi-VL spatial limits")
+    return width, height, h, w
+
+
+def kimi_image_grid(width: int, height: int) -> tuple[int, int, int]:
+    """Native pre-merge Kimi grid, after its resize and bottom/right padding."""
+    _, _, h, w = _kimi_size(width, height)
+    return 1, h, w
 
 
 def smart_resize(
@@ -88,17 +127,18 @@ def estimate_image_tokens(
     patch_size: int = 16,
     spatial_merge_size: int = 2,
     temporal_patch_size: int = 2,
-    min_pixels: int = 65536,
-    max_pixels: int = 16777216,
+    min_pixels: int = _MIN_PIXELS,
+    max_pixels: int = _MAX_PIXELS,
 ) -> int:
     """Return the number of image_pad tokens produced by one image.
 
-    Compose smart_resize and calculate_vision_tokens so offline estimates and
-    runtime insertion always use identical dimensions and merge semantics.
+    Use the same dimensions and merge semantics as runtime insertion.
     """
     if family == "inkling2_loop":
-        return math.ceil(height / 40) * math.ceil(width / 40)
-    if family == "kimi_vl":
+        return math.prod(inkling2_image_grid(width, height))
+    if spatial_merge_size == 2 and uses_kimi_grid(family, min_pixels, max_pixels):
+        return math.prod(kimi_image_grid(width, height)) // 4
+    if family in ("kimi_vl", THINKING_2506):
         patch_size, temporal_patch_size = 14, 1
     factor = patch_size * spatial_merge_size
     h_bar, w_bar = smart_resize(height, width, factor, min_pixels, max_pixels)
@@ -239,22 +279,66 @@ def _inkling2_patches(raw: bytes | str) -> tuple[torch.Tensor, torch.Tensor]:
 
     try:
         with Image.open(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as image:
-            rgba = pil_to_tensor(image.convert("RGBA")).to(torch.int32)
+            rgba = pil_to_tensor(image.convert("RGBA"))
     except (OSError, Image.DecompressionBombError) as exc:
         if isinstance(raw, str) or getattr(exc, "errno", None) is not None:
             raise
         raise InvalidSampleError(f"invalid image bytes: {exc}") from exc
     _, height, width = rgba.shape
-    y = torch.arange(height)[:, None] // 8
-    x = torch.arange(width)[None, :] // 8
-    background = torch.where((y + x) % 2 == 0, 204, 153)
-    alpha = rgba[3:]
-    rgb = (rgba[:3] * alpha + background * (255 - alpha) + 127) // 255
-    rows, cols = math.ceil(height / 40), math.ceil(width / 40)
-    padded = torch.nn.functional.pad(rgb.float(), (0, cols * 40 - width, 0, rows * 40 - height), value=-1)
+    if rgba[3].amin().item() == 255:
+        rgb = rgba[:3]
+    else:
+        rgba = rgba.to(torch.int32)
+        y = torch.arange(height)[:, None] // 8
+        x = torch.arange(width)[None, :] // 8
+        background = torch.where((y + x) % 2 == 0, 204, 153)
+        alpha = rgba[3:]
+        rgb = (rgba[:3] * alpha + background * (255 - alpha) + 127) // 255
+    _, rows, cols = inkling2_image_grid(width, height)
+    side = INKLING_PATCH_SIDE
+    padded = torch.nn.functional.pad(rgb.float(), (0, cols * side - width, 0, rows * side - height), value=-1)
     padded.sub_(127.5).div_(127.5)
-    patches = padded.reshape(3, rows, 40, cols, 40).permute(1, 3, 2, 4, 0)
-    return patches.reshape(-1, 40, 40, 3).contiguous(), torch.tensor([1, rows, cols])
+    patches = padded.reshape(3, rows, side, cols, side).permute(1, 3, 2, 4, 0)
+    return patches.reshape(-1, side, side, 3).contiguous(), torch.tensor([1, rows, cols])
+
+
+def normalized_kimi_pixels(patches: torch.Tensor) -> torch.Tensor:
+    """Convert legacy byte patches once, before mixing Kimi image streams."""
+    import torch
+
+    if patches.dtype == torch.uint8:
+        # The pinned RGB processor applies each operation in float32 before
+        # the encoder casts to projection dtype. Keep the exact rounding order.
+        return patches.float().div_(255).sub_(0.5).div_(0.5)
+    return patches
+
+
+def _kimi_patches(raw: bytes | str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the Kimi-VL Instruct 398eede RGB resize, padding and normalization."""
+    import io
+
+    from PIL import Image
+    from torchvision.transforms import functional as tf
+
+    try:
+        with Image.open(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as source:
+            width, height, h, w = _kimi_size(*source.size)
+            image = source.convert("RGB")
+            if image.size != (width, height):
+                image = image.resize((width, height), Image.Resampling.BICUBIC)
+            right = w * KIMI_PATCH_SIDE - width
+            bottom = h * KIMI_PATCH_SIDE - height
+            if right or bottom:
+                image = tf.pad(image, (0, 0, right, bottom))
+            chw = tf.pil_to_tensor(image)
+    except (OSError, Image.DecompressionBombError) as exc:
+        if isinstance(raw, str) or getattr(exc, "errno", None) is not None:
+            raise
+        raise InvalidSampleError(f"invalid Kimi-VL image: {exc}") from exc
+    pixels, grid = vision_to_patches(chw.permute(1, 2, 0).unsqueeze(0), KIMI_PATCH_SIDE, 1, 1)
+    if grid.tolist() != [1, h, w] or len(pixels) != h * w:
+        raise ValueError("Kimi-VL patch grid differs from the image-token estimate")
+    return normalized_kimi_pixels(pixels), grid
 
 
 def preprocess_image(
@@ -264,10 +348,14 @@ def preprocess_image(
     patch_size: int = 16,
     spatial_merge_size: int = 2,
     temporal_patch_size: int = 2,
-    min_pixels: int = 65536,
-    max_pixels: int = 16777216,
+    min_pixels: int = _MIN_PIXELS,
+    max_pixels: int = _MAX_PIXELS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode, resize, and patchify one image into pixel_values and grid_thw.
+
+    Default Kimi-VL patches are normalized float32. Non-default Kimi
+    budgets preserve the low-level uint8 return for existing consumers.
+    Training converts these bytes before concatenating across streams.
 
     After patchify, validate that runtime grid token count equals
     estimate_image_tokens for the original dimensions. Any mismatch raises
@@ -277,7 +365,9 @@ def preprocess_image(
 
     if family == "inkling2_loop":
         return _inkling2_patches(raw)
-    if family == "kimi_vl":
+    if spatial_merge_size == 2 and uses_kimi_grid(family, min_pixels, max_pixels):
+        return _kimi_patches(raw)
+    if family in ("kimi_vl", THINKING_2506):
         patch_size, temporal_patch_size = 14, 1
     img_chw = decode_image(raw)  # (C, H0, W0) uint8
     _, h0, w0 = img_chw.shape
@@ -295,7 +385,7 @@ def preprocess_image(
         img_thwc,
         patch_size=patch_size,
         temporal_patch_size=temporal_patch_size,
-        merge_size=1 if family == "kimi_vl" else spatial_merge_size,
+        merge_size=1 if family in ("kimi_vl", THINKING_2506) else spatial_merge_size,
     )
 
     # Runtime grid token count must equal the offline estimate.

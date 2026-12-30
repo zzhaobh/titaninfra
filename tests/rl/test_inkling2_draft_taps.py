@@ -1,13 +1,13 @@
 """Check the independent DSpark feature ABI at the real Loop call sites."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from torchtitan.models.common.aux_loss import AuxLoss
 
 from titaninfra.models.inkling2_loop import model as inkling
+from titaninfra.models.inkling2_loop import model_registry
 from titaninfra.models.inkling2_loop.draft_taps import TARGET_LAYER_IDS, capture_draft_taps
 
 
@@ -34,9 +34,11 @@ class _Backbone(inkling.Inkling2Mini):
     def __init__(self):
         nn.Module.__init__(self)
         self.trace = []
-        self.loop = inkling.Inkling2Loop(start=6, end=18, passes=3)
-        self.layers = nn.ModuleDict({str(i): _TraceBlock(i, self.trace) for i in range(24)})
-        self.config = SimpleNamespace(dim=2304, layers=[SimpleNamespace(block_size=6) for _ in self.layers])
+        self.config = model_registry("Mini")
+        # Match Decoder.__init__'s preprocessing contract without allocating the real blocks.
+        self._uses_aux_loss = next(self.config.traverse(AuxLoss.Config), None) is not None
+        self.loop = self.config.loop
+        self.layers = nn.ModuleDict({str(i): _TraceBlock(i, self.trace) for i in range(len(self.config.layers))})
         self.norm = nn.Identity()
         self.eps = 1e-5
         self._skip_lm_head = True

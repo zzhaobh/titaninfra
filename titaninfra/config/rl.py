@@ -53,10 +53,18 @@ from titaninfra.config.gym import (
 from titaninfra.config.image_budget import ImageBudgetConfig
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.config.model import ModelConfig
+from titaninfra.config.mtp import (
+    DSparkConfig,
+    MTPConfig,
+    document_anchor_overflow,
+    resolve_training_request,
+    serialize_training_request,
+    validate_mtp,
+)
 from titaninfra.config.optimizer import DistMuonConfig, MuonAdamWConfig
 from titaninfra.config.placement import PlacementConfig, normalize_legacy_placement
 from titaninfra.config.repetition import RepetitionDetectionConfig
-from titaninfra.config.task_pair import ToolTaskPair, uses_bound_checkpoint, validate_task_pair
+from titaninfra.config.task_pair import ToolTaskPair, screened_draw_ids, uses_bound_checkpoint, validate_task_pair
 from titaninfra.config.train import TrainConfig, _RolloutTrainConfig
 from titaninfra.config.vllm import (
     DEFAULT_ROLLOUT_TEMPERATURE,
@@ -96,7 +104,6 @@ __all__ = [
     "RolloutTestConfig",
     "MessageEnvironmentConfig",
     "VectorEnvironmentConfig",
-    "Inkling2MTPConfig",
     "AsyncConfig",
     "PipelinedConfig",
     "PPOConfig",
@@ -622,12 +629,15 @@ class RolloutConfig(ConfigModel):
         return generator.model_copy(update=params)
 
 
+_TEXT_STOPS = {"deepseek_v3": (1,), "deepseek_v4": (1,), "qwen3_5": (248046, 248044)}
+
+
 class RendererConfig(ConfigModel):
     """Pure-Python family template selection for SFT/RL rendering."""
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
-    family: Literal["kimi_vl", "inkling2_loop", "qwen3"] = "kimi_vl"
+    family: Literal["kimi_vl", "inkling2_loop", "qwen3", "deepseek_v3", "deepseek_v4", "qwen3_5"] = "kimi_vl"
     reasoning_effort: float | None = Field(
         default=None, strict=True, ge=0, le=0.99, allow_inf_nan=False, exclude_if=lambda value: value is None,
         description="Legacy numeric Inkling control. Prefer rollout.effort. If both are set they must agree.",
@@ -644,6 +654,10 @@ class RendererConfig(ConfigModel):
 
     @model_validator(mode="after")
     def _validate_image_budget(self) -> RendererConfig:
+        if self.family in _TEXT_STOPS and (
+            self.system_instruction is not None or self.reasoning_effort is not None or self.image_budget is not None
+        ):
+            raise ValueError(f"{self.family} uses native text messages. Omit additional renderer options.")
         if self.family == "qwen3" and (self.reasoning_effort is not None or self.system_instruction is not None):
             raise ValueError("Qwen3 chat requires native messages without Inkling renderer options")
         if self.image_budget is not None:
@@ -653,6 +667,11 @@ class RendererConfig(ConfigModel):
 
             Inkling2ImageBudgetConfig.model_validate(self.image_budget.model_dump())
         return self
+
+    @property
+    def text_stop_token_ids(self) -> tuple[int, ...]:
+        """Expected single-turn text stops. Other renderers resolve their own policies."""
+        return _TEXT_STOPS.get(self.family, ())
 
     def image_prompt_limit(
         self, *, max_prompt_tokens: int | None, max_response_tokens: int | None, max_context_tokens: int | None
@@ -1406,101 +1425,6 @@ class IFEnvironmentConfig(MessageEnvironmentConfig):
         return data
 
 
-class Inkling2MTPConfig(ConfigModel):
-    """Detached Mini DSpark training. Omit RLConfig.mtp to disable it.
-
-    The factory draft has three decoder layers and seven prediction depths.
-    Neither value is a tunable number of in-model TorchTitan MTP layers.
-    Training the draft does not enable speculative sampling on the servers.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    raw_model_path: str = Field(
-        strict=True, min_length=1, pattern=r"^/.*\S$",
-        description="Absolute path to the original Mini config.json and mtp.safetensors directory on all trainers.",
-    )
-    warm_start_path: str | None = Field(
-        default=None, strict=True, pattern=r"^/.*\S$", exclude_if=lambda value: value is None,
-        description=(
-            "Optional absolute directory of a verified Mini SFT draft. Only fresh RL trainers read it. "
-            "Import FP32 decoder weights and start private RL AdamW at step zero. Pair with the manifest SHA-256."
-        ),
-    )
-    warm_start_manifest_sha256: str | None = Field(
-        default=None, strict=True, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
-        description=(
-            "Trusted lowercase 64-digit SHA-256 of the offline SFT manifest. Requires warm_start_path. "
-            "This identity stays bound to the draft recipe and RL checkpoints across path relocation."
-        ),
-    )
-    mtp_scale: float = Field(
-        default=0.3, strict=True, gt=0, allow_inf_nan=False,
-        description=(
-            "Finite positive multiplier shared equally by the seven auxiliary CE terms, as in TorchTitan. "
-            "Scales only the detached decoder gradients. Omit mtp to disable training."
-        ),
-    )
-    lr: float = Field(
-        default=1e-5, strict=True, gt=0, allow_inf_nan=False,
-        description="Positive, finite learning rate for the independent AdamW optimizer. No target LR coupling.",
-    )
-    # Keep the schema-1 recipe digest and DCP identity of the original AdamW
-    # defaults. Every nondefault value is included in the resolved config.
-    beta1: float = Field(
-        default=0.9, strict=True, ge=0, lt=1, allow_inf_nan=False, exclude_if=lambda value: value == 0.9,
-        description="Draft AdamW first moment decay in [0, 1). Defaults to 0.9.",
-    )
-    beta2: float = Field(
-        default=0.999, strict=True, ge=0, lt=1, allow_inf_nan=False, exclude_if=lambda value: value == 0.999,
-        description="Draft AdamW second moment decay in [0, 1). Defaults to 0.999.",
-    )
-    eps: float = Field(
-        default=1e-8, strict=True, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1e-8,
-        description="Finite positive stability term in the draft AdamW denominator. Defaults to 1e-8.",
-    )
-    weight_decay: float = Field(
-        default=0.0, strict=True, ge=0, allow_inf_nan=False, exclude_if=lambda value: value == 0.0,
-        description="Finite nonnegative decoupled decay on every private draft parameter. Zero disables decay.",
-    )
-    max_grad_norm: float = Field(
-        default=1.0, strict=True, gt=0, allow_inf_nan=False,
-        description="Positive, finite global L2 clip bound on the averaged draft gradients only.",
-    )
-    anchors_per_microbatch: int = Field(
-        default=4, strict=True, ge=1, le=64,
-        description=(
-            "Maximum selected anchors per rank per microbatch, 1–64. A higher cap improves potential coverage "
-            "and may select different positions. It increases draft work without increasing anchor_chunk_size."
-        ),
-    )
-    anchors_per_document: int | None = Field(
-        default=None, strict=True, ge=1, le=32, exclude_if=lambda value: value is None,
-        description=(
-            "Optional 1–32 evenly spaced eligible anchors per packed document. None samples by microbatch. "
-            "Requires an explicit max_num_documents with the product bounded by anchors_per_microbatch. "
-            "The selector keeps each document's training positions stable when documents are repacked."
-        ),
-    )
-    anchor_chunk_size: int = Field(
-        default=1, strict=True, ge=1, le=32,
-        description=(
-            "Process 1–32 anchors per draft forward and backward, at most anchors_per_microbatch. This bounds "
-            "context and vocabulary memory. Chunking does not change which anchors or depth counts are selected."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _check_chunk(self) -> Inkling2MTPConfig:
-        if (self.warm_start_path is None) != (self.warm_start_manifest_sha256 is None):
-            raise ValueError("warm_start_path and warm_start_manifest_sha256 must be provided together")
-        if self.anchors_per_document is not None and self.anchors_per_document > self.anchors_per_microbatch:
-            raise ValueError("anchors_per_document must be <= anchors_per_microbatch")
-        if self.anchor_chunk_size > self.anchors_per_microbatch:
-            raise ValueError("anchor_chunk_size must be <= anchors_per_microbatch")
-        return self
-
-
 def _validate_rl_vision_training(model, train):
     """Keep RL vision updates disabled until their weight publication is verified."""
     options = getattr(train, "vision_training", None)
@@ -1658,14 +1582,23 @@ class RLConfig(ConfigModel):
             "existing resources behavior."
         ),
     )
-    mtp: Inkling2MTPConfig | None = Field(
+    speculative: DSparkConfig | MTPConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Train native MTP heads or an independent DSpark decoder. Configure generation separately.",
+    )
+    mtp: MTPConfig | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Optional detached online Mini DSpark training. Independent of vLLM speculation. None disables it.",
+        description="Historical spelling of speculative. Omit when using the typed request.",
     )
     generator: RLGeneratorConfig
     weights: VLLMWeightConfig
-    schedule: SyncConfig | PipelinedConfig | AsyncConfig
+    schedule: SyncConfig | PipelinedConfig | AsyncConfig = Field(
+        description=(
+            "Control how rollout generation, policy updates and weight publication overlap. Choose "
+            "SyncConfig, PipelinedConfig or AsyncConfig. Configure learning rates separately in train.scheduler."
+        ),
+    )
     stream_training: StreamTrainingConfig | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1801,6 +1734,8 @@ class RLConfig(ConfigModel):
     @field_validator("train", mode="before")
     @classmethod
     def _bind_rollout_input(cls, train: Any) -> Any:
+        if isinstance(train, TrainConfig) and train.requires_loss_token_cursor:
+            raise ValueError("A historical loss_tokens training cursor cannot be used for RL rollouts.")
         if isinstance(train, TrainConfig) and not isinstance(train, _RolloutTrainConfig):
             # Reproduce the same explicit inputs as a validated nested edit.
             # In particular the default streaming worker must not become explicit.
@@ -1816,6 +1751,7 @@ class RLConfig(ConfigModel):
     @model_serializer(mode="wrap")
     def _serialize_recipe(self, handler):
         values = handler(self)
+        serialize_training_request(self, values)
         if self.rollout.effort is not None and "renderer" in values:
             # The typed rollout keeps the original name or value. Reconstruct
             # the resolved template control on load without a second input.
@@ -1854,6 +1790,9 @@ class RLConfig(ConfigModel):
         """Resolve model-dependent defaults before checking any incompatible modes."""
         original = self.algorithm.expert_replay
         spec = original.resolve_policy(self.model)
+        if self.model.name == "kimi_k2_7/Kimi-VL-A3B" and self.model.ep_backend == "deepep":
+            if not isinstance(self.algorithm, GRPOConfig) or not spec.enabled:
+                raise ValueError("Kimi-VL DeepEP requires GRPO with ordered expert replay")
         if not spec.enabled:
             return
         if isinstance(self.algorithm, _OnPolicyGroupConfig):
@@ -1879,8 +1818,10 @@ class RLConfig(ConfigModel):
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
         """Keep the first error stable and resolve each derived value before its consumers."""
+        resolve_training_request(self)
         self._validate_placement()
         self._validate_candidate_groups()
+        self._resolve_text_freeze()
         self._validate_trainer()
         self._resolve_policy_replay()
         self._validate_execution()
@@ -1919,8 +1860,23 @@ class RLConfig(ConfigModel):
                     "with dataset_mode='stream' and FunctionRubricConfig."
                 )
 
+    def _resolve_text_freeze(self) -> None:
+        """Keep omitted vision weights out of the text policy optimizer."""
+        from titaninfra.planning.ownership import RL_VISION_ROOTS
+
+        if self.renderer.family not in _TEXT_STOPS or self.renderer.family != self.model.family:
+            return
+        if self.model.family == "qwen3_5":
+            # The bound training section is isolated from the caller's TrainConfig.
+            if "freeze_params" not in self.train.model_fields_set:
+                self.train.freeze_params = ["vision_encoder"]
+            elif self.train.freeze_params != ["vision_encoder"]:
+                raise ValueError("Qwen3.5 text RL requires train.freeze_params=['vision_encoder']")
+        elif any(name in RL_VISION_ROOTS for name in self.train.freeze_params or ()):
+            raise ValueError("DeepSeek text RL has no vision encoder. Remove vision rules from train.freeze_params.")
+
     def _validate_trainer(self) -> None:
-        from titaninfra.config._dist_muon import resolve_dist_muon_ctas, validate_muon_layout
+        from titaninfra.config._dist_muon import validate_muon_layout
         from titaninfra.config._pipeline import validate_rl_mesh
 
         # A nested optimizer can be edited after the rollout input is bound.
@@ -1928,18 +1884,49 @@ class RLConfig(ConfigModel):
         _RolloutTrainConfig.model_validate(self.train)
         trainer_mesh = validate_rl_mesh(self)
         self._validate_training_inputs()
-        validate_muon_layout(self.train, self.model, rl_dp_shard=trainer_mesh["dp_shard"])
-        if self.model.name == "kimi_k2_7/Kimi-VL-A3B" and self.model.ep_backend == "deepep":
-            if not isinstance(self.algorithm, GRPOConfig) or not self.algorithm.expert_replay.enabled:
-                raise ValueError("Kimi-VL DeepEP requires GRPO with ordered expert replay")
-        if isinstance(self.train.optimizer, DistMuonConfig) and self.train.optimizer.dist_muon_compile_ns is not None:
-            family = "Kimi-VL" if self.model.name == "kimi_k2_7/Kimi-VL-A3B" else "Mini"
-            if not isinstance(self.algorithm, GRPOConfig) or self.generator.image_inputs:
-                raise ValueError(f"{family} DistMuon RL requires text-only GRPO without image inputs")
+        dist_muon = validate_muon_layout(self.train, self.model, rl_dp_shard=trainer_mesh["dp_shard"])
+        if dist_muon is not None:
+            family = "Kimi-VL" if dist_muon.layout == "kimi_vl" else "Mini"
+            if not isinstance(self.algorithm, GRPOConfig):
+                raise ValueError(f"{family} DistMuon RL requires GRPO")
+            if self.generator.image_inputs and dist_muon.layout == "kimi_vl":
+                self._validate_kimi_image_dist_muon(self.algorithm)
             if self.train.exclude_from_loading or self.train.last_save_model_only or self.train.last_save_in_hf:
                 raise ValueError(f"{family} DistMuon GRPO requires full optimizer and scheduler checkpoint state")
-        resolve_dist_muon_ctas(self.train, self.model)
         self.train.validate_qk_clip(self.model)
+
+    def _validate_kimi_image_dist_muon(self, algorithm: GRPOConfig) -> None:
+        # The general image gate also checks compaction, CP and replay. Only
+        # language weights are published, so both frozen modules must survive reload.
+        if (
+            self.renderer.family != "kimi_vl"
+            or not isinstance(self.environment, MessageEnvironmentConfig)
+            or self.environment.max_turns != 1
+            or not isinstance(self.schedule, SyncConfig)
+            or self.stream_training is not None
+            or algorithm.tis is not None
+            or algorithm.loss_reduction != "token_mean"
+        ):
+            raise ValueError(
+                "Kimi-VL image DistMuon requires single-turn synchronous message GRPO "
+                "with whole-batch token-mean updates and no TIS"
+            )
+        if (
+            self.model.ep_backend != "standard"
+            or self.model.attn_backend != "flex"
+            or self.model.attn_mask_type != "block_causal"
+            or self.packed_trim_alignment is not None
+        ):
+            raise ValueError(
+                "Kimi-VL image DistMuon requires standard EP, block-causal FlexAttention "
+                "and no packed_trim_alignment to preserve native QK-Clip statistics"
+            )
+        preserved = self.resources.serving_preserve_parameter_globs("kimi_vl")
+        if self.weights.backend != "nccl" or sorted(self.resources.sleep_preserve_parameter_names) != sorted(preserved):
+            raise ValueError(
+                "Kimi-VL image DistMuon requires NCCL and resources.sleep_preserve_parameter_names="
+                f"{preserved!r} to preserve the frozen vision tower and projector"
+            )
 
     def _validate_training_inputs(self) -> None:
         if "train_state" in self.train.exclude_from_loading:
@@ -1994,6 +1981,8 @@ class RLConfig(ConfigModel):
         from titaninfra.config.schedule import resolve_schedule
 
         policy = resolve_schedule(self.train, rl=True)
+        if policy.rl.rollout_lance and self.algorithm.expert_replay.enabled:
+            raise ValueError("train.logging.rl.rollout_lance cannot store expert_replay routes")
         if policy.rl.spec_decode_metrics:
             if self.generator.inkling2_dspark is None:
                 raise ValueError("train.logging.rl.spec_decode_metrics requires generator.inkling2_dspark")
@@ -2020,7 +2009,93 @@ class RLConfig(ConfigModel):
                     raise ValueError("renderer.reasoning_effort must agree with rollout.effort")
                 object.__setattr__(self, "renderer", self.renderer.model_copy(update={"reasoning_effort": level}))
 
+    def _validate_mini_image_grpo(self) -> None:
+        """Require the finite Base input contract and the qualified trainer and serving layout."""
+        algorithm, env = self.algorithm, self.environment
+        if (
+            type(env) is not MessageEnvironmentConfig
+            or screened_draw_ids(self) is None
+            or env.max_turns != 1
+            or env.compaction is not None
+            or self.stream_training is not None
+            or self.rollout_test is not None
+            or not isinstance(algorithm, GRPOConfig)
+            or algorithm.tis is not None
+            or algorithm.off_policy_correction is not None
+            or algorithm.loss_reduction != "token_mean"
+            or self.rollout.message_mask is not None
+        ):
+            raise ValueError("inkling2_loop image_inputs requires single-turn, fixed-draw Mini Base message GRPO")
+        # A second worker layout needs ordered R3 replay, publication and
+        # recovery across empty draws. Equal rollout slot counts are insufficient.
+        if (algorithm.num_prompts_per_step, algorithm.group_size) != (4, 4):
+            raise ValueError("Mini Base image workers require 4 prompts and 4 replies per prompt")
+        if (
+            self.generator.stop_token_ids != (199999,)
+            or self.renderer.reasoning_effort is not None
+            or self.renderer.system_instruction is not None
+            or self.rollout.effort is not None
+            or self.generator.inkling2_dspark is not None
+            or self.inkling2_pre_w2
+        ):
+            raise ValueError("Mini Base requires EOS 199999, no Chat controls, pre-W2 or speculative draft serving")
+        if (
+            not isinstance(self.train.optimizer, DistMuonConfig)
+            or self.train.freeze_params != ["vision_encoder"]
+            or self.train.vision_training is not None
+            or not self.model.freeze_expert_bias
+            or self.model.freeze_router
+            or self.model.compile
+            or self.model.ep_backend != "standard"
+            or self.model.attn_backend != "flex"
+            or self.model.attn_mask_type != "block_causal"
+            or (self.model.dp_replicate, self.model.dp_shard, self.model.ep) != (1, 8, 8)
+            or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
+            or not algorithm.expert_replay.enabled
+            or not self.generator.inkling2_r3_cache_isolation
+        ):
+            raise ValueError("Mini Base image GRPO requires native DP8/EP8 DistMuon, frozen vision and ordered R3")
+        if (
+            not self.generator.enforce_eager
+            or self.generator.async_scheduling
+            or self.generator.inkling2_single_decode_split
+            or not self.resources.is_colocated
+            or self.resources.sleep_level != 1
+        ):
+            raise ValueError("Mini Base requires synchronous eager serving, no decode split and sleep level 1")
+        checkpoint = self.train.logging.checkpoint
+        if (
+            self.resources.generator_gpus != 8
+            or self.resources.trainer_gpus != 8
+            or list(self.resources.sleep_preserve_parameter_names) != ["visual.*"]
+            or not self.weights.match_inkling2_hf_export_dtypes
+            or self.weights.verification_mode != "full"
+            or not self.train.logging.save_weights
+            or checkpoint is None
+            or not checkpoint.save_last
+        ):
+            raise ValueError("Mini Base requires eight colocated replicas, full HF verification and final checkpoint")
+
     def _validate_rollout_modes(self) -> None:
+        if self.renderer.family in _TEXT_STOPS or (
+            self.model.family in _TEXT_STOPS and self.mtp is not None and not self.mtp.detached
+        ):
+            if self.renderer.family != self.model.family:
+                raise ValueError(f"renderer.family must match model family {self.model.family!r}")
+            if self.generator.stop_token_ids and self.generator.stop_token_ids != self.renderer.text_stop_token_ids:
+                raise ValueError(f"generator.stop_token_ids conflict with renderer.family={self.renderer.family!r}")
+            # Message environments inherit the function fields but use a
+            # different rollout driver even with a one-turn budget.
+            if (
+                not isinstance(self.environment, FunctionEnvConfig)
+                or isinstance(self.environment, MessageEnvironmentConfig)
+                or self.environment.max_turns != 1
+                or self.generator.image_inputs
+                or self.rollout.message_mask is not None
+            ):
+                raise ValueError(
+                    f"{self.renderer.family} requires single-turn text FunctionEnvConfig without message masks"
+                )
         if self.weights.match_inkling2_hf_export_dtypes and self.model.name != "inkling2_loop/Mini":
             raise ValueError("weights.match_inkling2_hf_export_dtypes requires inkling2_loop/Mini")
         if self.model.family == "inkling2_loop" or self.renderer.family == "inkling2_loop":
@@ -2030,7 +2105,7 @@ class RLConfig(ConfigModel):
                     or self.weights.backend != "nccl"):
                 raise ValueError("inkling2_loop requires synchronous GRPO with NCCL")
             if self.generator.image_inputs:
-                raise ValueError("inkling2_loop image_inputs requires verified vLLM content_parts and weight sync")
+                self._validate_mini_image_grpo()
             if self.inkling2_pre_w2 and self.model.ep_backend != "standard":
                 raise ValueError(
                     "inkling2_pre_w2 sends router scores using AllToAllDispatchMetadata permutations and splits. "
@@ -2056,7 +2131,7 @@ class RLConfig(ConfigModel):
             raise ValueError(
                 "resources.trainer_tail_cache_release_free_fraction requires synchronous GRPO with model.pp=1"
             )
-        if self.generator.image_inputs and (
+        if self.generator.image_inputs and self.model.family != "inkling2_loop" and (
             self.model.name != 'kimi_k2_7/Kimi-VL-A3B'
             or not isinstance(self.environment, MessageEnvironmentConfig)
             or self.environment.compaction is not None
@@ -2101,7 +2176,7 @@ class RLConfig(ConfigModel):
             or self.resources.trainer_gpus != 8
             or (self.model.dtype, self.model.param_dtype, self.model.ac_mode, self.model.attn_backend)
             != ("bf16", "fp32", "full", "flex")
-            or self.model.compile or self.model.use_mxfp8 or self.model.lora_rank is not None
+            or self.model.compile or self.model.use_mxfp8 or self.model.lora is not None
             or self.model.cpu_offload or self.model.ac_offload_block_input
             or self.model.moe_top_k is not None
             or self.model.moe_aux_loss_coeff is not None or self.model.moe_load_balance_coeff is not None
@@ -2201,33 +2276,31 @@ class RLConfig(ConfigModel):
             )
 
     def _validate_mtp(self) -> None:
-        if self.mtp is not None:
-            per_document = self.mtp.anchors_per_document
-            if per_document is not None and (
-                self.max_num_documents is None
-                or self.max_num_documents * per_document > self.mtp.anchors_per_microbatch
-            ):
-                raise ValueError(
-                    "mtp.anchors_per_document requires max_num_documents and "
-                    "max_num_documents * anchors_per_document <= anchors_per_microbatch"
-                )
-            if (
-                self.model.name != "inkling2_loop/Mini"
-                or self.model.dtype != "bf16"
-                or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
-                or self.model.compile
-                or _has_mtp_layers(self.model)
-                or self.train.local_batch_size != 1 or self.train.async_checkpoint != "disabled"
-                or not isinstance(self.schedule, SyncConfig)
-                or self.algorithm.name != "grpo" or self.algorithm.tis is not None
-                or self.algorithm.loss_reduction != "token_mean" or self.rollout.message_mask is not None
-                or self.environment.max_turns != 1 or self.packed_trim_alignment is not None
-            ):
-                raise ValueError(
-                    "mtp requires detached BF16 Inkling-2-Mini single-turn synchronous token-mean GRPO, "
-                    "TP=CP=PP=1, local_batch_size=1, synchronous checkpoints, "
-                    "no model compile, embedded MTP, TIS, message weighting or packed trimming"
-                )
+        if self.mtp is None:
+            return
+        validate_mtp(self.model, self.train, self.mtp, rl=True)
+        if (
+            not isinstance(self.schedule, SyncConfig)
+            or self.algorithm.name != "grpo" or self.algorithm.tis is not None
+            or self.algorithm.loss_reduction != "token_mean" or self.rollout.message_mask is not None
+            or self.environment.max_turns != 1 or self.packed_trim_alignment is not None
+        ):
+            raise ValueError(
+                "mtp requires single-turn synchronous token-mean GRPO without TIS, message weighting or packed trimming"
+            )
+        if not self.mtp.detached:
+            if self.algorithm.expert_replay.enabled or self.generator.image_inputs:
+                raise ValueError("Built-in mtp requires text GRPO without expert replay")
+            return
+        if _has_mtp_layers(self.model):
+            raise ValueError("Detached mtp cannot train an embedded head")
+        if self.mtp.anchors_per_document is not None and (
+            self.max_num_documents is None or document_anchor_overflow(self.mtp, self.max_num_documents)
+        ):
+            raise ValueError(
+                "mtp.anchors_per_document requires max_num_documents and "
+                "max_num_documents * anchors_per_document <= anchors_per_microbatch"
+            )
 
     def _validate_packing(self, diagnostics: RLDiagnosticsConfig) -> None:
         if self.packed_trim_alignment is not None:
@@ -2423,6 +2496,8 @@ class RLConfig(ConfigModel):
                 )
 
     def _validate_batch_geometry(self) -> None:
+        from titaninfra.config._execution import requested_rollout_slots
+
         if self.weights.backend == "sparse_nccl" and (self.model.pp != 1 or self.model.cp != 1):
             raise ValueError("sparse_nccl requires model.pp=1 and model.cp=1")
         if self.model.tp != 1:
@@ -2436,7 +2511,7 @@ class RLConfig(ConfigModel):
                 "train.seq_len must be divisible by algorithm.num_loss_chunks "
                 f"({self.train.seq_len} % {self.algorithm.num_loss_chunks} != 0)"
             )
-        expected_batch = self.algorithm.group_size * self.algorithm.num_prompts_per_step
+        expected_batch = requested_rollout_slots(self)
         self._validate_rollout_budget()
         if self.balance_packed_rows and (
             self.model.dp_replicate != 2 or self.model.dp_shard < 1
@@ -2636,51 +2711,6 @@ class RLConfig(ConfigModel):
                     "rollout.message_mask.supervise_only requires per-token supervision weights, "
                     "which algorithm.expert_replay does not support"
                 )
-            spec = self.algorithm.expert_replay
-            if self.model.name == "kimi_k2_7/Kimi-VL-A3B":
-                if spec.loop_start is not None:
-                    raise ValueError("kimi_k2_7 expert replay is non-loop; loop bounds must be None")
-                from titaninfra.config._pipeline import KIMI_VL_A3B_NUM_EXPERTS
-
-                if (spec.num_hidden_layers, spec.top_k, spec.num_experts) != (27, 6, KIMI_VL_A3B_NUM_EXPERTS):
-                    raise ValueError("expert_replay topology for Kimi-VL-A3B must be (27, 6, 64)")
-            elif self.model.family == "inkling2_loop":
-                from titaninfra.config._inkling2 import (
-                    MODEL_FLAVORS as INKLING2_LOOP_FLAVORS,
-                )
-
-                shape = INKLING2_LOOP_FLAVORS.get(self.model.flavor)
-                if shape is None:
-                    raise ValueError(
-                        f"algorithm.expert_replay inkling2_loop flavor {self.model.flavor!r} is unknown"
-                    )
-                expected_loop = (shape.loop.start, shape.loop.end, shape.loop.passes)
-                if self.model.moe_top_k not in (None, shape.top_k):
-                    raise ValueError(
-                        f"model.moe_top_k={self.model.moe_top_k} changes the replay row width. "
-                        f"Set model.moe_top_k={shape.top_k} or omit it to match algorithm.expert_replay.top_k."
-                    )
-                got_loop = (spec.loop_start, spec.loop_end, spec.loop_passes)
-                if got_loop != expected_loop:
-                    raise ValueError(
-                        f"expert_replay loop bounds {got_loop} do not match model "
-                        f"loop {expected_loop}; use ExpertReplayConfig.from_model_config(model_spec)"
-                    )
-                if (spec.num_hidden_layers, spec.top_k, spec.num_experts) != (
-                    shape.num_layers,
-                    shape.top_k,
-                    shape.num_experts,
-                ):
-                    raise ValueError(
-                        f"expert_replay topology ({spec.num_hidden_layers}, {spec.top_k}, {spec.num_experts}) "
-                        f"does not match {self.model.name} ({shape.num_layers}, {shape.top_k}, {shape.num_experts})"
-                    )
-            else:
-                raise ValueError(
-                    "algorithm.expert_replay supports only "
-                    "model.name='kimi_k2_7/Kimi-VL-A3B' or inkling2_loop flavors; got "
-                    f"{self.model.name!r}"
-                )
             if not self.generator.enable_prefix_caching:
                 raise ValueError(
                     "algorithm.expert_replay.enabled requires "
@@ -2842,7 +2872,7 @@ class RLConfig(ConfigModel):
                     raise ValueError("R3 with compaction requires verified independent segment route replay")
                 if not isinstance(self.algorithm, GRPOConfig) or not isinstance(self.schedule, SyncConfig):
                     raise ValueError("compaction requires synchronous GRPO")
-                if self.algorithm.tis or _has_mtp_layers(self.model):
+                if self.algorithm.tis or self.mtp is not None or _has_mtp_layers(self.model):
                     raise ValueError("compaction does not support TIS or MTP")
             response_budget = self.rollout.max_response_tokens
             # MessageRollout checks the rendered input before each generation.

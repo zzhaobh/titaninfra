@@ -532,8 +532,21 @@ def test_mini_vision_rejects_jsonl(tmp_path, mini):
         )
 
 
-@pytest.mark.parametrize("family,kind", [("inkling2_loop", "text"), ("qwen3", "messages"), ("kimi_vl", "messages")])
-def test_mini_vision_requires_mini_messages(tmp_path, family, kind, monkeypatch, capsys):
+def test_kimi_vision_stats_require_audited_local_tokenizer(tmp_path, monkeypatch, capsys):
+    from titaninfra.data.grain_token_stats import main
+
+    monkeypatch.setattr(sys, "argv", [
+        "stats", "src", "--tokenizer", str(tmp_path), "--family", "kimi_vl",
+        "--data-type", "messages", "--seq-len", "256", "--vision",
+        "--image-budget", json.dumps(dict(min_side=28, max_side=224, max_tokens_per_image=24, max_tokens_total=48)),
+    ])
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    assert "Kimi requires --trust-local-code" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("family,kind", [("inkling2_loop", "text"), ("qwen3", "messages"), ("kimi_vl", "text")])
+def test_vision_requires_supported_image_messages(tmp_path, family, kind, monkeypatch, capsys):
     from titaninfra.data.grain_token_stats import main
 
     monkeypatch.setattr(

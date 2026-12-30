@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_test_model_config
-from titaninfra.config import ModelConfig, RLConfig
+from titaninfra.config import LoRAConfig, ModelConfig, RLConfig
 
 _DENSE = "qwen3/8B"
 _MOE = "deepseek_v3/16B"
@@ -57,12 +57,6 @@ def test_vision_models_reject_current_stream_at_configuration_time(name):
         (_DENSE, "dp_shard", 0),
         (_DENSE, "dp_shard", -2),
         (_DENSE, "dp_replicate", 0),
-        (_DENSE, "lora_rank", 0),
-        (_DENSE, "lora_alpha", 0),
-        (_DENSE, "lora_alpha", float("inf")),
-        (_DENSE, "lora_target_modules", []),
-        (_DENSE, "lora_target_modules", [""]),
-        (_DENSE, "lora_trainable_modules", ["head", "head"]),
         (_DENSE, "kernel_impls", ["  "]),
         (_DENSE, "pipeline_parallel_schedule", " "),
         (_DENSE, "dp_replicas", 2),
@@ -78,7 +72,7 @@ def test_invalid_model_field_location(name, field, value):
     assert error.value.errors()[0]["loc"] == (field,)
 
 
-@pytest.mark.parametrize("field", ["tp", "pp", "cp", "ep", "dp_shard", "dp_replicate", "moe_top_k", "lora_rank"])
+@pytest.mark.parametrize("field", ["tp", "pp", "cp", "ep", "dp_shard", "dp_replicate", "moe_top_k"])
 def test_boolean_is_not_a_parallel_degree_or_count(field):
     with pytest.raises(ValidationError, match=field):
         make_test_model_config(name=_MOE, **{field: True})
@@ -213,23 +207,110 @@ def test_nested_override_and_manifest_report_the_model_field(tmp_path):
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("lora_alpha", 32.0),
-        ("lora_target_modules", ["wq"]),
-        ("lora_trainable_modules", ["output"]),
-        ("lora_expert_adapter_layout", "shared_outer"),
+        ("rank", 0),
+        ("rank", -1),
+        ("rank", True),
+        ("rank", "8"),
+        ("rank", 8.0),
+        ("alpha", 0),
+        ("alpha", float("inf")),
+        ("alpha", float("nan")),
+        ("alpha", True),
+        ("target_modules", []),
+        ("target_modules", [""]),
+        ("target_modules", ["layers.*.wo"]),
+        ("target_modules", ["wq", "wq"]),
+        ("trainable_modules", ["head", "head"]),
+        ("trainable_modules", [" output"]),
+        ("trainable_modules", ["layers..0"]),
+        ("expert_adapter_layout", "unknown"),
+        ("enabled", True),
     ],
 )
-def test_lora_options_require_an_enabled_adapter(field, value):
-    model = make_test_model_config(name=_MOE, lora_rank=8, **{field: value})
-    assert ModelConfig.model_validate_json(model.model_dump_json()) == model
-    with pytest.raises(ValidationError, match=rf"{field}.*lora_rank"):
-        model.lora_rank = None
-    assert model.lora_rank == 8
+def test_lora_invalid_inputs(field, value):
+    with pytest.raises(ValidationError, match=field) as error:
+        make_test_model_config(name=_DENSE, lora={"rank": 8} | {field: value})
+    assert error.value.errors()[0]["loc"] == ("lora", field)
 
 
-def test_expert_adapter_layout_requires_experts():
-    with pytest.raises(ValidationError, match="shared_outer.*MoE"):
-        make_test_model_config(name=_DENSE, lora_rank=8, lora_expert_adapter_layout="shared_outer")
+def test_lora_defaults_and_editing():
+    base = make_test_model_config(name=_DENSE)
+    assert base.lora is None
+    assert base == base.model_copy(update={"lora": None})
+    with pytest.raises(ValidationError, match="rank"):
+        LoRAConfig()
+    adapter = LoRAConfig(rank=3)
+    assert adapter.model_dump() == dict(
+        rank=3, alpha=16.0, target_modules=None, trainable_modules=[], expert_adapter_layout="per_expert"
+    )
+    one = make_test_model_config(name=_DENSE, lora=adapter)
+    assert one.lora == adapter
+    changed = one.model_copy(update={"lora": {"alpha": 24, "target_modules": ["wq"]}})
+    assert changed.lora == LoRAConfig(rank=3, alpha=24, target_modules=["wq"])
+    assert changed.model_copy(update={"lora": None}) == base
+    with pytest.raises(ValidationError, match="rank"):
+        changed.lora.rank = None
+    assert changed.lora.rank == 3
+    assert one.lora.alpha == 16.0 and one.lora.target_modules is None
+    one.lora.trainable_modules.append("output")
+    assert LoRAConfig(rank=3).trainable_modules == []
+
+
+def test_lora_archive_requires_unmixed_schema_and_preserves_original_model_execution():
+    import hashlib
+    import json
+
+    model = make_test_model_config(name="qwen2_5/debugmodel", attn_backend="varlen")
+    original = model.model_dump(mode="json", exclude={"lora"})
+    adapter = LoRAConfig(rank=8, alpha=32, target_modules=["attention.wo"], trainable_modules=["output"])
+    legacy = {**original, **{f"lora_{k}": v for k, v in adapter.model_dump().items()}}
+    raw = json.dumps(legacy, sort_keys=True)
+    receipt = {"attn_backend": "varlen", "model_sha256": hashlib.sha256(raw.encode()).hexdigest()}
+    with pytest.raises(ValidationError, match="lora_rank"):
+        ModelConfig.model_validate(legacy)
+    with pytest.raises(ValueError, match="mixes"):
+        ModelConfig.from_manifest(legacy | {"lora": None})
+    with pytest.raises(ValueError, match="attn_backend"):
+        ModelConfig.from_manifest(legacy | {"lora_rank": 0}, model_execution=receipt)
+    restored = ModelConfig.from_manifest(legacy, model_execution=receipt)
+    assert restored == model.model_copy(update={"lora": adapter})
+    assert ModelConfig.model_validate_json(restored.model_dump_json()) == restored
+    assert json.dumps(legacy, sort_keys=True) == raw
+
+
+def test_lora_disabled_archive_and_unknown_fields():
+    base = make_test_model_config(name=_DENSE)
+    fields = base.model_dump(mode="json", exclude={"lora"})
+    old = fields | dict(
+        lora_rank=None,
+        lora_alpha=16.0,
+        lora_target_modules=None,
+        lora_trainable_modules=[],
+        lora_expert_adapter_layout="per_expert",
+    )
+    assert ModelConfig.from_manifest(old) == base == ModelConfig.from_manifest(fields)
+    for field, value in (
+        ("alpha", 32),
+        ("target_modules", ["wq"]),
+        ("trainable_modules", ["output"]),
+        ("expert_adapter_layout", "shared_outer"),
+    ):
+        with pytest.raises(ValueError, match=f"lora_{field}.*lora_rank"):
+            ModelConfig.from_manifest(old | {f"lora_{field}": value})
+    with pytest.raises(ValidationError, match="lora_dropout"):
+        ModelConfig.from_manifest(old | {"lora_dropout": 0.1})
+    with pytest.raises(ValidationError, match="rank"):
+        ModelConfig.from_manifest(old | {"lora_rank": False})
+
+
+def test_lora_layout_is_resolved_against_projections_instead_of_names():
+    model = make_test_model_config(name=_DENSE, lora=LoRAConfig(rank=8, expert_adapter_layout="shared_outer"))
+    assert model.lora.expert_adapter_layout == "shared_outer"
+    old = model.model_dump(mode="json", exclude={"lora"}) | {
+        "lora_rank": 8,
+        "lora_expert_adapter_layout": "shared_outer",
+    }
+    assert ModelConfig.from_manifest(old) == model
 
 
 def test_dualpipev_needs_pipeline_and_experts_without_activation_recomputation():

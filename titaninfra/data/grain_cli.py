@@ -1,17 +1,24 @@
-"""Preview, write, convert and compare local RecordV1 datasets."""
+"""Preview, write, convert, compare and prepare local Grain datasets."""
 
 import argparse
 import json
 import sys
 from dataclasses import asdict
+from hashlib import sha256
+from pathlib import Path
 
 from titaninfra.data import grain_bundle, grain_records
-from titaninfra.data.grain_sources import MAX_WINDOW
+from titaninfra.data.grain_sources import MAX_WINDOW, _local_path
 
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("prepare", allow_abbrev=False, help="prepare local model inputs without training")
+    prepare.add_argument("src", help="local source or RecordV1 bundle matching a recipe stream")
+    prepare.add_argument("--recipe", required=True, help="local training JSON with train and streams")
+    prepare.add_argument("--stream-id", help="select one stream when more than one uses this source")
+    prepare.add_argument("--prepack", action="store_true", help="also prepare fixed, unshuffled text SFT rows")
     for name in ("read", "write", "convert", "inspect"):
         cmd = commands.add_parser(name, allow_abbrev=False)
         cmd.add_argument("src")
@@ -50,6 +57,47 @@ def _parser():
             cmd.add_argument("--baseline-media-root")
             cmd.add_argument("--baseline-stream-id")
     return parser
+
+
+def _prepare(args):
+    from titaninfra.config import ModelConfig, StreamConfig, TrainConfig
+    from titaninfra.data.grain_jsonl import decode
+    from titaninfra.data.grain_processors import bind_bundle
+    from titaninfra.planning.inputs import resolve_grain_training
+
+    path = _local_path(args.recipe)
+    recipe = decode(path.read_bytes(), path, 1, 0)
+    if "sha256" in recipe:
+        # Ordinary RunOutput fingerprints the original JSON before binding defaults.
+        expected = recipe.pop("sha256")
+        if sha256(json.dumps(recipe, sort_keys=True, allow_nan=False).encode()).hexdigest() != expected:
+            raise ValueError("recipe sha256 mismatch")
+    if recipe.keys() - {"model", "train", "streams", "hf_ckpt_path", "task_name"}:
+        raise ValueError("unexpected recipe fields, expected an ordinary training recipe")
+    if "train" not in recipe or not isinstance(recipe.get("streams"), list) or not recipe["streams"]:
+        raise ValueError("--recipe requires train and a nonempty streams list")
+    model = ModelConfig.model_validate(recipe["model"]) if "model" in recipe else None
+    train = TrainConfig.model_validate(recipe["train"])
+    if not train.uses_grain:
+        raise ValueError("prepare requires a Grain training recipe")
+    assets = train.tokenizer_path or recipe.get("hf_ckpt_path")
+    if not isinstance(assets, str) or not assets.strip() or not Path(assets).is_dir():
+        raise ValueError("prepare requires a local train.tokenizer_path or hf_ckpt_path directory")
+    if not train.tokenizer_path:
+        train = train.model_copy(update={"tokenizer_path": assets})
+
+    streams = [StreamConfig.model_validate(item) for item in recipe["streams"]]
+    train = resolve_grain_training(train, streams)
+    src = _local_path(args.src).resolve(strict=True)
+    matches = [s for s in streams if s.remote is None and Path(s.local).resolve() == src]
+    if args.stream_id is not None:
+        matches = [s for s in matches if bind_bundle(s).resolve_stream_id() == args.stream_id]
+    if len(matches) != 1:
+        raise ValueError("SRC must match exactly one local recipe stream. Check local and --stream-id.")
+
+    from titaninfra.data.grain_prepare import prepare_stream
+
+    return prepare_stream(matches[0], train, model=model, prepack=args.prepack)
 
 
 def _summary(result):
@@ -108,6 +156,8 @@ def _preview(value, limit: int, key: str = "", media: bool = False):
 
 
 def _run(args):
+    if args.command == "prepare":
+        return _prepare(args), 0
     source = dict(split=args.split, stream_id=args.stream_id, media_root=args.media_root)
     tokenization = None if args.tokenization is None else {"name": args.tokenization}
     source.update(grain_bundle.labels(args.name, tokenization))

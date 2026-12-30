@@ -30,7 +30,6 @@ def recipe(*, optimizer=None, scheduler=None, **kw):
                 seq_len=896,
                 global_batch_size=2,
                 max_grad_norm=1,
-                num_workers=0,
             )
             | kw
         ),

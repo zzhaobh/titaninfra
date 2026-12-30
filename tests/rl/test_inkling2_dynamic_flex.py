@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from examples.rl.inkling2_mini_grpo import build_config, build_mtp_config
-from titaninfra.config import Inkling2MTPConfig
+from titaninfra.config import MTPConfig
 from titaninfra.models.inkling2_loop import attention
 from titaninfra.rl.services.trainer import TrainerStateError, _check_flex_dynamic_on_disk, _check_training_determinism
 
@@ -28,7 +28,7 @@ def test_dynamic_flex_recipe_omits_false_and_round_trips_true():
 
 def test_dynamic_flex_mtp_recipe_passes_through_the_same_guard(tmp_path):
     config = build_mtp_config(
-        mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path)),
+        mtp=MTPConfig(raw_model_path=str(tmp_path)),
         deterministic_training=True,
         deterministic_flex_dynamic=True,
     )

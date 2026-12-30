@@ -41,9 +41,14 @@ def test_preload_resize_replays_the_same_weighted_rows_from_v1_dcp(tmp_path, fam
     path.write_text(plan.to_json())
     admit(path, nodes="1:2", gpus_per_node=1)
     if family == "llama3":
-        streaming = make_test_train_config()
-        with pytest.raises(ValueError, match="full_preload"):
-            preflight(model=model, train=streaming, cluster=ClusterConfig(gpus_per_node=1)).require_valid()
+        streaming = make_test_train_config(steps=3, seq_len=64, scheduler={"warmup_steps": 0})
+        cluster = ClusterConfig(gpus_per_node=1)
+        # Fresh packed runs require isolated documents. The historical v1
+        # checkpoint below must still use its original in-memory row sampler.
+        with pytest.raises(ValueError, match="block_causal"):
+            preflight(model=model, train=streaming, cluster=cluster).require_valid()
+        packed = model.model_copy(update={"attn_mask_type": "block_causal"})
+        assert preflight(model=packed, train=streaming, cluster=cluster).require_valid().inputs.kind == "grain"
 
     assets = Path(__file__).parent / "fixtures" / "tokenizers" / family
     tok = HuggingFaceTokenizer.Config().build(tokenizer_path=str(assets))
@@ -61,9 +66,10 @@ def test_preload_resize_replays_the_same_weighted_rows_from_v1_dcp(tmp_path, fam
             shuffle=True,
             shuffle_seed=train.shuffle_seed,
             training_steps=train.steps,
+            legacy_quotas=True,  # The v1 checkpoint used choose as a row weight.
             label_vocab_size=tok.get_vocab_size(),
             gas=inputs.microbatches_per_step,
-            num_workers=train.num_workers,
+            num_workers=0,
         )
         return TokenTextDataLoader(
             config,
@@ -110,7 +116,9 @@ def _finite(monkeypatch, dp, rank=0, local=1):
     pool = [({"input": torch.tensor([i])}, torch.tensor([i + 1])) for i in range(9)]
     monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: pool)
     monkeypatch.setattr(token_dataloader, "pack_stream_pool", lambda rows, *args, **kwargs: rows)
-    config = TokenTextDataLoader.Config(streams=[stream], gas=4 // (local * dp), shuffle=False)
+    config = TokenTextDataLoader.Config(
+        streams=[stream], gas=4 // (local * dp), shuffle=False, legacy_quotas=True,
+    )
     return TokenTextDataLoader(
         config,
         dp_world_size=dp,
@@ -192,3 +200,123 @@ def test_preload_rejects_invalid_cursor_before_touching_live_iterator(monkeypatc
         loader.load_state_dict({"token_loader_version": 1, "world_size": 2, "yielded": 1} | change)
     assert loader.state_dict() == saved
     assert next(loader).input.item() == 2
+
+
+@pytest.mark.parametrize("family", ["kimi_vl", "kimi_vl_thinking_2506"])
+def test_full_preload_rejects_incompatible_kimi_grids_before_replay(monkeypatch, tmp_path, family):
+    from titaninfra.config import ResolutionPolicy
+
+    def make(policy):
+        loader = _finite(monkeypatch, 2)
+        # Only the cursor is under test. Keep _finite's deterministic packed rows.
+        loader.streams_eff = [
+            StreamConfig(
+                local="packed", stream_id="photos", data_type="messages", family=family,
+                tokenizer_name="kimi_vl", resolution_policy=policy,
+            )
+        ]
+        return loader
+
+    legacy = make(ResolutionPolicy(min_pixels=1))
+    default = make(ResolutionPolicy())
+    assert next(default).input.item() == next(legacy).input.item() == 0
+    saved, previous = default.state_dict(), legacy.state_dict()
+    assert saved["token_loader_version"] == 3 and previous["token_loader_version"] == 2
+    for loader, incompatible in (
+        (default, previous),
+        (default, {"token_loader_version": 1, "yielded": 1, "world_size": 2}),
+        (default, {**saved, "yielded": (*saved["yielded"][:4], ((0, "wrong"),))}),
+        (legacy, saved),
+    ):
+        before = loader.state_dict()
+        with pytest.raises(ValueError, match="full_preload image preprocessing changed"):
+            loader.load_state_dict(incompatible)
+        assert loader.state_dict() == before
+
+    dcp.save({"dataloader": saved}, checkpoint_id=tmp_path / "saved", no_dist=True)
+    restored = make(ResolutionPolicy())
+    destination = {"dataloader": restored.state_dict()}
+    dcp.load(destination, checkpoint_id=tmp_path / "saved", no_dist=True)
+    restored.load_state_dict(destination["dataloader"])
+    assert next(restored).input.item() == next(default).input.item() == 2
+
+
+def _record_loaders(source, dp, local=1, *, legacy=False, seed=42):
+    config = TokenTextDataLoader.Config(
+        streams=[source.config],
+        gas=4 // (dp * local),
+        shuffle=True,
+        shuffle_seed=seed,
+        legacy_quotas=legacy,
+    )
+    return [
+        TokenTextDataLoader(
+            config,
+            dp_world_size=dp,
+            dp_rank=rank,
+            tokenizer=source.tokenizer,
+            max_context_length=5,
+            num_tokens_per_microbatch=5 * local,
+        )
+        for rank in range(dp)
+    ]
+
+
+@pytest.mark.parametrize("old,new,local", [(1, 4, 1), (4, 2, 2)])
+@pytest.mark.parametrize("quota", [{"choose": 9}, {"repeat": 1.5}])
+def test_record_quota_dcp_resize_masks_tail_and_stops(tmp_path, old, new, local, quota):
+    from tests.test_grain_plan import stream
+
+    names = "ABCDEFGHIJ" if "choose" in quota else "ABCDEF"
+    source = stream(tmp_path, [name * 6 for name in names], pack_strategy="no_pack", **quota)
+    original = _record_loaders(source, old)
+    plan = original[0].quota_plan
+    assert plan.steps == 3 and plan.padding_rows == 3
+    expected = [ord(names[occ.index]) for occ in plan.streams[0].selected]
+    assert len(expected) == 9
+    for start in (0, 4):
+        full = _next_update(original)
+        assert full["input"].view(4, 5)[:, 0].tolist() == expected[start : start + 4]
+        assert torch.equal(full["input"], full["labels"])
+
+    path = tmp_path / "step-2"
+    cursor = original[0].state_dict()
+    assert cursor["token_loader_version"] == 5
+    assert cursor["yielded"][-2:] == (plan.digest, plan.steps)
+    dcp.save({"dataloader": original[0]}, checkpoint_id=path, no_dist=True)
+    resumed = _record_loaders(source, new, local)
+    for loader in resumed:
+        dcp.load({"dataloader": loader}, checkpoint_id=path, no_dist=True)
+        assert loader.quota_plan.digest == plan.digest
+
+    # One global record remains. All other physical slots are entirely
+    # ignored, including ranks that receive no data after the resize.
+    for group in (original, resumed):
+        batches = [next(loader) for _ in range(group[0].config.gas) for loader in group]
+        assert torch.cat([b.padding_mask for b in batches]).tolist() == [False] * 5 + [True] * 15
+        assert torch.cat([b.labels for b in batches]).tolist() == [expected[-1]] * 5 + [-100] * 15
+        assert sum(b.loss_token_counts.item() for b in batches) == 5
+        assert sum(b.routing_token_counts.item() for b in batches) == 5
+        for loader in group:
+            with pytest.raises(StopIteration):
+                next(loader)
+
+    # EOF itself is a resumable optimizer boundary.
+    again = _record_loaders(source, old)[0]
+    again.load_state_dict(resumed[0].state_dict())
+    with pytest.raises(StopIteration):
+        next(again)
+
+
+def test_record_quota_cursor_rejects_legacy_and_changed_selection(tmp_path):
+    from tests.test_grain_plan import stream
+
+    source = stream(tmp_path, [c * 6 for c in "ABCDEFG"], choose=5, pack_strategy="no_pack")
+    fresh = _record_loaders(source, 2)[0]
+    legacy = _record_loaders(source, 2, legacy=True)[0]
+    changed = _record_loaders(source, 2, seed=123)[0]
+    for target, incompatible in ((fresh, legacy), (legacy, fresh), (fresh, changed)):
+        before = target.state_dict()
+        with pytest.raises(ValueError, match="quota"):
+            target.load_state_dict(incompatible.state_dict())
+        assert target.state_dict() == before

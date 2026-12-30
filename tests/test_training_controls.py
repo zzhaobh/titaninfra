@@ -12,6 +12,55 @@ from tests.training_controls import build_ordinary_config
 from titaninfra.config import RLConfig
 
 
+def test_grain_end_policies_reject_removed_spelling_on_input_and_override():
+    from titaninfra.config import TrainConfig
+
+    config = make_test_train_config(steps=512)
+    assert config.grain_end_policy == "strict"
+    assert TrainConfig.model_json_schema()["properties"]["grain_end_policy"]["enum"] == [
+        "strict", "drop_last", "infinite",
+    ]
+    with pytest.raises(ValidationError, match="grain_end_policy"):
+        make_test_train_config(steps=512, grain_end_policy="cycle")
+    with pytest.raises(ValidationError, match="grain_end_policy"):
+        config.model_copy(update={"grain_end_policy": "cycle"})
+
+
+def test_looping_text_layout_depends_on_packing_and_budget_regardless_of_shares():
+    from titaninfra.config import StreamConfig
+    from titaninfra.config.data import grain_full_row_layout
+
+    plain = [StreamConfig(local=sid) for sid in ("a", "b")]
+    mixed = [s.model_copy(update={"proportion": 0.5}) for s in plain]
+    for streams in (plain, plain[:1], mixed):
+        assert grain_full_row_layout(streams, "infinite", "exact")
+        assert not grain_full_row_layout(streams, "infinite", "cumulative")
+        assert not grain_full_row_layout(streams, "strict", "exact")
+    for change in ({"pack_strategy": "full_sample"}, {"choose": 1}, {"repeat": 1.5}):
+        assert not grain_full_row_layout([plain[0], plain[1].model_copy(update=change)], "infinite", "exact")
+
+
+def test_bound_exact_moe_mix_requires_the_full_text_layout():
+    from titaninfra.config import StreamConfig
+    from titaninfra.config._grain import validate_grain_decoder
+
+    model = make_test_model_config(
+        name="qwen3/30B-A3B_titaninfra", dp_shard=8, ep=1, ep_backend="standard",
+        ac_mode="selective", attn_mask_type="causal",
+    )
+    streams = [StreamConfig(local=sid, proportion=0.5, add_bos_eos=True) for sid in ("a", "b")]
+    train = make_test_train_config(
+        steps=512, grain_end_policy="infinite", global_batch_size=8, seq_len=2048, shuffle=False,
+    )
+    assert validate_grain_decoder(model, train, streams=streams) == "dp8"
+    assert validate_grain_decoder(model, train, streams=streams[:1]) == "dp8"
+    unweighted = [s.model_copy(update={"proportion": None}) for s in streams]
+    assert validate_grain_decoder(model, train, streams=unweighted) == "dp8"
+    short = streams[1].model_copy(update={"pack_strategy": "full_sample"})
+    with pytest.raises(ValueError, match="exact infinite text"):
+        validate_grain_decoder(model, train, streams=[streams[0], short])
+
+
 @pytest.mark.parametrize(
     ("field", "valid", "invalid"),
     [
@@ -88,7 +137,7 @@ def test_fp32_compute_requires_fp32_storage_before_engine_construction():
     assert actual.precision.reduce_dtype == "bfloat16"
 
 
-@pytest.mark.parametrize("loading", ["full_preload", "streaming"])
+@pytest.mark.parametrize("loading", [{}, {"data_loading": "streaming"}], ids=["default", "streaming"])
 @pytest.mark.parametrize(
     "options",
     [
@@ -99,8 +148,9 @@ def test_fp32_compute_requires_fp32_storage_before_engine_construction():
     ],
 )
 def test_parallel_and_precision_projection(loading, options):
-    model = make_test_model_config(name="qwen3/0.6B", tp=2, **options)
-    train = make_test_train_config(data_loading=loading)
+    model = make_test_model_config(name="qwen3/0.6B", tp=2, attn_mask_type="block_causal", **options)
+    train = make_test_train_config(**loading)
+    assert train.uses_grain
     actual = build_ordinary_config(type(model).model_validate_json(model.model_dump_json()), train)
     assert actual.precision.dtype == "float32" and actual.precision.param_dtype == "bfloat16"
     assert actual.precision.reduce_dtype == ("bfloat16" if "reduce_dtype" in options else "float32")
@@ -119,24 +169,26 @@ def test_parallel_and_precision_projection(loading, options):
         ("auto", True, True, False),
     ],
 )
-def test_graph_choices_reach_installed_training_config(monkeypatch, mode, lazy, disabled, per_group):
+def test_graph_choices_reach_installed_training_config(tmp_path, monkeypatch, mode, lazy, disabled, per_group):
     from torchtitan.distributed import accelerator_graph
 
+    from tests.test_grain_accelerator_graph import _loader, _pair
+
     monkeypatch.setattr(accelerator_graph, "accelerator_graphs_supported", lambda: True)
-    train = make_test_train_config(
-        data_loading="full_preload", accelerator_graph=mode, preprocess_microbatch_groups_lazily=lazy
-    )
-    actual = build_ordinary_config(make_test_model_config(name="qwen3/0.6B"), train).training
+    model, train = _pair(mode)
+    train = train.model_copy(update={"preprocess_microbatch_groups_lazily": lazy})
+    # Auto selection needs the real unweighted looping text stream, not just a model and a device flag.
+    actual = build_ordinary_config(model, train, dataloader_cfg=_loader(tmp_path)).training
     assert actual.disable_accelerator_graphs is disabled
     assert actual.accelerator_graph_per_microbatch_group is per_group
     assert actual.preprocess_microbatch_groups_lazily is lazy
 
 
 def test_conflict_rejected_before_starting_a_run(monkeypatch):
+    from tests.test_grain_accelerator_graph import _pair
     from titaninfra.engine import pretrain
 
-    model = make_test_model_config(name="qwen3/0.6B", fsdp_defer_gradient_reduction=True)
-    train = make_test_train_config(data_loading="full_preload", accelerator_graph="per_group")
+    model, train = _pair("per_group", defer=True)
     monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("worker started"))
     with pytest.raises(ValueError, match="accelerator_graph.*fsdp_defer_gradient_reduction"):
         pretrain.run_train(model, train, [])
@@ -145,7 +197,7 @@ def test_conflict_rejected_before_starting_a_run(monkeypatch):
 @pytest.mark.parametrize("offload", [False, True])
 def test_cpu_offload_seeds_shards_independently_but_keeps_replicas_identical(offload):
     model = make_test_model_config(name="qwen3/0.6B", cpu_offload=offload, dp_shard=2, dp_replicate=2)
-    config = build_ordinary_config(model, make_test_train_config(data_loading="full_preload"))
+    config = build_ordinary_config(model, make_test_train_config())
     assert config.parallelism.fsdp_enable_cpu_offloading is offload
     assert config.debug.distinct_seed_mesh_axes == (["pp", "dp_shard"] if offload else ["pp"])
     for degree in ("tp", "cp"):
@@ -182,7 +234,7 @@ def test_symmetric_memory_checks_the_worker_device(monkeypatch, visible, rank, c
     from titaninfra.engine import pretrain
 
     model = make_test_model_config(name="qwen3/0.6B", fsdp_symm_mem_scope="all")
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     monkeypatch.setenv("LOCAL_RANK", str(rank))
     monkeypatch.setattr(utils, "device_type", "cuda")
     monkeypatch.setattr(utils, "device_module", torch.cuda)
@@ -220,7 +272,7 @@ def test_current_stream_requires_an_ordered_decoder_prefetch_chain():
     from titaninfra.engine._pretrain_helpers import _resolve_training_execution
 
     model = make_test_model_config(name="qwen3/0.6B", fsdp_unshard_in_current_stream=True)
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     assert build_ordinary_config(model, train).parallelism.fsdp_unshard_in_current_stream
     with pytest.raises(ValueError, match="multimodal"):
         model.model_copy(update={"name": "inkling2_loop/Mini"})
@@ -230,20 +282,30 @@ def test_current_stream_requires_an_ordered_decoder_prefetch_chain():
 
 
 def test_gemma_decoder_inherits_current_stream_prefetch():
+    from titaninfra.config._grain import validate_grain_decoder
+
     # Gemma4 here is a decoder. Its EP hook shards expert weights before the normal decoder setup.
-    model = make_test_model_config(name="gemma4/debugmodel", fsdp_unshard_in_current_stream=True)
-    train = make_test_train_config(data_loading="full_preload")
+    model = make_test_model_config(
+        name="gemma4/debugmodel",
+        ep=2,
+        dp_shard=2,
+        ac_mode="selective",
+        attn_mask_type="block_causal",
+        fsdp_unshard_in_current_stream=True,
+    )
+    train = make_test_train_config(grain_end_policy="infinite", global_batch_size=2, steps=512)
+    assert validate_grain_decoder(model, train, world_size=2) == "parallel_moe"
     assert build_ordinary_config(model, train).parallelism.fsdp_unshard_in_current_stream
 
 
 @pytest.mark.parametrize("defer,reduce", [(False, "fp32"), (True, "fp32"), (False, "bf16")])
 def test_rl_engine_consumes_separate_precision_and_training_options(tmp_path, monkeypatch, defer, reduce):
     from tests.rl.test_trainer_service import _config, _model, _train
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.services.trainer import _default_engine_factory
 
     # Keep the actual engine constructor and model schema. Stop at the device boundary.
-    monkeypatch.setattr(TitanInfraTrainingEngine, "_initialize_distributed_runtime", lambda self: None)
+    monkeypatch.setattr(TrainingEngine, "_initialize_distributed_runtime", lambda self: None)
     recipe = _config(
         model=_model(fsdp_defer_gradient_reduction=defer, reduce_dtype=reduce),
         train=_train(dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"), accelerator_graph="off"),

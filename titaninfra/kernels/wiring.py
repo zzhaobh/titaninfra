@@ -46,15 +46,23 @@ def preflight_custom_kernels(model_config) -> None:
 def _local_targets(model_parts, model_config, pp_has_first_stage):
     """Find only forward paths owned by this rank, including wrapped blocks."""
     modules = [module for part in model_parts for module in part.modules()]
-    if model_config.family == "kimi_vl":
+    requested = set(model_config.kernel_impls)
+    if requested <= {"moonvit_rope", "moonvit_patch_merge"}:
         if model_config.pp > 1 and pp_has_first_stage is False:
-            return {"moonvit_rope": None, "moonvit_patch_merge": None}
-        from titaninfra.models.kimi_vl.vision_encoder import PatchMerger, VisionEncoderLayer
+            return {name: None for name in requested}
+        targets = {}
+        if "moonvit_rope" in requested:
+            from titaninfra.models.kimi_vl.vision_encoder import VisionEncoderLayer
 
-        return {
-            "moonvit_rope": ([m for m in modules if isinstance(m, VisionEncoderLayer)], "_rope_impl"),
-            "moonvit_patch_merge": ([m for m in modules if isinstance(m, PatchMerger)], "_merge_impl"),
-        }
+            targets["moonvit_rope"] = ([m for m in modules if isinstance(m, VisionEncoderLayer)], "_rope_impl")
+        if "moonvit_patch_merge" in requested:
+            from titaninfra.models.kimi_vl.vision_encoder import PatchMerger
+
+            targets["moonvit_patch_merge"] = ([m for m in modules if isinstance(m, PatchMerger)], "_merge_impl")
+        return targets
+
+    if not requested <= {"hc_head", "hc_pre", "hc_post"}:
+        raise ValueError(f"No verified custom kernel binding for model.kernel_impls={model_config.kernel_impls!r}")
 
     from titaninfra.models.deepseek_v4.model import DeepSeekV4Model, DeepSeekV4TransformerBlock
 

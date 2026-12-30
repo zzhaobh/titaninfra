@@ -3,6 +3,7 @@ from pydantic import ValidationError
 
 from tests.conftest import make_test_model_config
 from tests.grain_train_support import recipe
+from tests.mtp_spmd import mtp_mesh as mtp_mesh
 from titaninfra.config import StreamConfig
 from titaninfra.config.data import validate_scheduling_combination
 
@@ -337,10 +338,15 @@ def test_validation_cleanup_on_failure(sharded):
         def __new__(cls):
             return object.__new__(cls)
 
+        def _get_fsdp_state(self):
+            return state
+
         def reshard(self):
+            assert not state._modules_to_run_forward
             self.weight = original
 
     model = torch.nn.Sequential(Shard() if sharded else torch.nn.Module())
+    state = NS(_modules_to_run_forward={model[0]}, _post_forward=lambda module, args, output: output)
     original = model[0].weight = torch.nn.Parameter(torch.ones(1))
     model[0].eval()
     closed = []
@@ -359,6 +365,7 @@ def test_validation_cleanup_on_failure(sharded):
 
     validator = NS(
         dl_config=NS(build=lambda **kw: Loader()),
+        parallelism_context=NS(),
         dp_world_size=1,
         dp_rank=0,
         tokenizer=None,
@@ -371,6 +378,98 @@ def test_validation_cleanup_on_failure(sharded):
         DenseValidator.validate(validator, [model], 1)
     assert model[0].weight is original
     assert model.training and not model[0].training and closed == [True]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_validation_finishes_fsdp_group_after_last_chunk(mtp_mesh, monkeypatch, fail):
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    import torch
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.distributed import fsdp
+
+    from titaninfra.data.grain_workers import Group
+    from titaninfra.engine.grain import DenseValidator
+
+    events = []
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(8, 4)
+            self.norm = torch.nn.LayerNorm(4)
+            self.head = torch.nn.Linear(4, 2)
+
+        def preprocess_inputs(self, batch, **kwargs):
+            events.append("batch")
+            return batch, batch % 2, {}, {}
+
+        def forward(self, x):
+            return self.norm(self.embed(x))
+
+    model = Model()
+    mesh = mtp_mesh["dp"]
+    fully_shard([model.norm, model.head], mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    state = model.head._get_fsdp_state()
+    assert state is model.norm._get_fsdp_state()
+    wrapper = ChunkedLossWrapper.Config(num_chunks=2).build()
+    wrapper.set_lm_head(model.head)
+    ce = wrapper.loss_fn
+    cleanup = fsdp.post_validate_fsdp_for_accelerator_graph
+
+    def objective(*args, **kwargs):
+        loss = ce(*args, **kwargs)
+        events.append("ce")
+        if fail and events.count("ce") == 4:
+            raise RuntimeError("last chunk failed")
+        return loss
+
+    def finish(parts):
+        assert not torch.is_grad_enabled() and not model.training
+        # The outer root forward has finished. The standalone head calls
+        # start a new partial forward with no matching norm or backward.
+        assert state._modules_to_run_forward == {model.norm}
+        cleanup(parts)
+        assert not state._modules_to_run_forward
+        assert all(isinstance(p, DTensor) for p in model.parameters())
+        events.append("finish")
+
+    wrapper.loss_fn = objective
+    monkeypatch.setattr(fsdp, "post_validate_fsdp_for_accelerator_graph", finish)
+
+    class Loader:
+        group = Group()
+        info = NS(global_loss_tokens=4, global_input_tokens=4)
+
+        def __iter__(self):
+            for self.index in (1, 2):
+                yield NS(to_input_dict=lambda device: torch.arange(4, device=device))
+
+        def close(self):
+            events.append("close")
+
+    validator = NS(
+        dl_config=NS(build=lambda **kw: Loader()),
+        parallelism_context=NS(activate_spmd=nullcontext),
+        parallelism=NS(),
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=None,
+        seq_len=4,
+        num_tokens_per_microbatch=4,
+        vision_processor=None,
+        metrics_processor=NS(scalars_enabled=False),
+        config=NS(steps=2),
+        loss_fn=wrapper,
+    )
+    with pytest.raises(RuntimeError, match="last chunk failed") if fail else nullcontext():
+        DenseValidator.validate(validator, [model], 1)
+    assert events == ["batch", "ce", "ce", "finish"] * 2 + ["close"]
+    assert model.training and all(p.grad is None for p in model.parameters())
 
 
 def test_tokenizer_padding(tmp_path):
@@ -622,8 +721,9 @@ def test_cumulative_training(tmp_path):
             total += sum(int((~b.padding_mask).sum()) for b in bs)
             if i == 0:
                 assert total != dl.target
-            assert grain._tokens_seen(dl, u) == total
+            assert grain._tokens_seen(dl) == total - u.global_input_tokens
             dl.commit(i)
+            assert grain._tokens_seen(dl) == total
             assert grain.state(dl)["planner"]["trained"]["chat"][0] == total
 
 
@@ -778,10 +878,14 @@ def test_qwen25_grain(tmp_path, flavor):
     with pytest.raises(ValidationError, match="attn_backend") as error:
         model.model_copy(update={"attn_backend": "sdpa"})
     assert error.value.errors()[0]["loc"] == ("attn_backend",)
-    with pytest.raises(ValueError, match="model.attn_backend='flex'"):
+    # The request must agree with the actual layer configs supplied to the loader.
+    with pytest.raises(ValueError, match="attn_backend"):
         loaders([stream], train, model.model_copy(update={"attn_backend": "varlen"}), spec, root)
-    for change in (dict(tp=2), dict(cp=2), dict(pp=2)):
-        with pytest.raises(ValueError, match="dense Qwen3"):
-            loaders([stream], train, model.model_copy(update=change), spec, root)
+    for change in (dict(tp=2), dict(pp=2, num_pp_microbatches=2)):
+        parallel = model.model_copy(update=change)
+        cfg, _ = loaders([stream], train, parallel, spec, root)
+        assert (cfg.tp, cfg.pp, cfg.num_pp_microbatches) == (parallel.tp, parallel.pp, parallel.num_pp_microbatches)
+    with pytest.raises(ValueError, match="dense Qwen3"):
+        loaders([stream], train, model.model_copy(update={"cp": 2}), spec, root)
     with pytest.raises(ValueError, match="family"):
         loaders([stream.model_copy(update={"family": "qwen3"})], train, model, spec, root)

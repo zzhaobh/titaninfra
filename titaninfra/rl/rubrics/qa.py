@@ -6,7 +6,8 @@ import string
 from collections import Counter
 from collections.abc import Mapping
 
-from titaninfra.rl.types import Completion, Rollout, RubricOutput
+from titaninfra.rl.rubrics._text import rollout_text
+from titaninfra.rl.types import RubricOutput
 
 _ARTICLES = {"a", "an", "the"}
 _PUNCT_TABLE = str.maketrans({char: " " for char in string.punctuation})
@@ -34,45 +35,6 @@ def _token_f1(prediction_tokens: list[str], reference_tokens: list[str]) -> floa
     return 2.0 * precision * recall / (precision + recall)
 
 
-def _message_content(message: Mapping, source: object) -> str:
-    content = message.get("content")
-    if not isinstance(content, str):
-        raise TypeError(
-            f"cannot extract text: message content must be a string for {type(source).__name__}, got {content!r}"
-        )
-    return content
-
-
-def _rollout_text(rollout: object) -> str:
-    """Extract the assistant text to score.
-
-    Supported inputs: ``str``; a canonical ``Rollout`` (last turn's completion
-    message content); a ``Completion``; a ``Mapping`` shaped like
-    ``{"message": {"content": ...}}`` or ``{"content": ...}``; or an object
-    with a string ``final_text`` attribute. Anything else raises ``TypeError``
-    instead of silently stringifying a record into its dataclass repr.
-    """
-    if isinstance(rollout, str):
-        return rollout
-    if isinstance(rollout, Rollout):
-        if not rollout.turns:
-            raise TypeError("cannot extract text from a Rollout with no turns")
-        return _message_content(rollout.turns[-1].completion.message, rollout)
-    if isinstance(rollout, Completion):
-        return _message_content(rollout.message, rollout)
-    if isinstance(rollout, Mapping):
-        message = rollout.get("message")
-        if isinstance(message, Mapping):
-            return _message_content(message, rollout)
-        if "content" in rollout:
-            return _message_content(rollout, rollout)
-        raise TypeError(f"cannot extract text from mapping without message/content: {rollout!r}")
-    final_text = getattr(rollout, "final_text", None)
-    if isinstance(final_text, str):
-        return final_text
-    raise TypeError(f"cannot extract text from rollout of type {type(rollout).__name__}")
-
-
 def _references(metadata: Mapping) -> list[str]:
     raw = metadata.get("references")
     if raw is None:
@@ -97,7 +59,7 @@ def qa_reward(sample: object, rollout: object) -> RubricOutput:
     """
     metadata = getattr(sample, "metadata", {}) or {}
     references = _references(metadata)
-    prediction = normalize_qa_answer(_rollout_text(rollout))
+    prediction = normalize_qa_answer(rollout_text(rollout))
     prediction_tokens = prediction.split()
     em = 0.0
     best_f1 = 0.0

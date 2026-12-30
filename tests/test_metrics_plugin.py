@@ -180,8 +180,8 @@ class TestIndependentDiagnosticConsumer:
 
         from tests.conftest import make_test_train_config
         from titaninfra.data.grain_workers import Group
+        from titaninfra.engine import grain
         from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
-        from titaninfra.engine.grain import dense_step
         from titaninfra.monitoring import sv_entropy
         from titaninfra.monitoring.experiment import OrdinaryProjection
 
@@ -226,13 +226,15 @@ class TestIndependentDiagnosticConsumer:
         output = NS(identity=NS(task="sft", run_id="tiny", attempt=4), metrics_sink=NS(emit=journal.append))
         projection = OrdinaryProjection(output, {}, wandb=None, trackio=False)
         processor = NS(
-            step_last_log=None, flush=MagicMock(), reset=MagicMock(), close=MagicMock(), loggers=[projection]
+            step_last_log=None, flush=MagicMock(), reset=MagicMock(), close=MagicMock(), loggers=[projection],
+            data_loading_times=[],
         )
         reports = []
 
         def report(step, avg, maximum, norm, extra_metrics, *, num_flops, trace_scalars):
             assert float(avg) == float(maximum) == step
             assert float(norm) == 1.0
+            assert extra_metrics["n_tokens_seen"] == sum(range(2, step + 2))
             reports.append(
                 (
                     step,
@@ -249,6 +251,7 @@ class TestIndependentDiagnosticConsumer:
 
         processor.log_async = report
         optim = MagicMock(ema=None, _is_first_step_call=False)
+        optim.lr_schedulers.get_metrics.return_value = {}
         optim.gradient_clipper.clip_grad_norm_.return_value = torch.tensor(1.0)
         optim.parallelism_context.get_optional_mesh.return_value = None
         model = torch.nn.Linear(2, 2, bias=False)
@@ -262,7 +265,11 @@ class TestIndependentDiagnosticConsumer:
             checkpointer=MagicMock(load_only=True),
             forward_backward=lambda **kw: NS(loss=kw["global_loss_token_counts"].float(), num_flops=1),
         )
-        loader = NS(group=Group(), state_dict=lambda: {"data_plan": json.dumps({"planner": {"trained": {}}}).encode()})
+        trained = {"chat": [0, 0, 0]}
+        loader = NS(
+            group=Group(),
+            state_dict=lambda: {"data_plan": json.dumps({"planner": {"trained": trained}}).encode()},
+        )
         trainer = NS(
             engine=engine,
             dataloader=loader,
@@ -270,6 +277,15 @@ class TestIndependentDiagnosticConsumer:
             _monitoring_attempt=4,
             config=NS(training=NS(steps=10)),
         )
+
+        # Keep the native timing and reporting boundary. Only replace the
+        # journal write with the corresponding committed cursor advance.
+        def commit(trainer, dl, update, lr):
+            assert len(reports) == update.step // 3
+            trained["chat"][0] += update.global_input_tokens
+            trained["chat"][1] += update.global_loss_tokens
+
+        monkeypatch.setattr(grain, "_commit_update", commit)
 
         def train_step(kind="real"):
             if kind == "empty":
@@ -287,7 +303,9 @@ class TestIndependentDiagnosticConsumer:
                 physical_slots=16,
             )
             batch = NS(loss_token_counts=n, routing_token_counts=torch.tensor([n + 1]))
-            dense_step(trainer, iter([batch]), update, {})
+            loader.prepare_step = lambda: update
+            grain.update(trainer, grain.dense_step, iter([batch]))
+            assert len(reports) == n // 3
 
         trainer.train_step = train_step
         build_and_inject_data_metrics(trainer, train)
@@ -354,6 +372,7 @@ class TestIndependentDiagnosticConsumer:
             try:
                 tx = object.__new__(Transaction)
                 tx.group, tx.manager = Group(), manager
+                tx.final_hf_export = train.last_save_in_hf
                 tx._save_committed_step = MagicMock(return_value=True)
                 trainer = NS(
                     engine=NS(save_checkpoint=lambda *, last_step=False, tx=tx: tx.save(1, last_step=last_step)),

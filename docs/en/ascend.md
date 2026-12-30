@@ -20,7 +20,7 @@ TorchTitan revision used by TitanInfra.
 | TorchTitan | `3f967b10` with the [HCCL metrics patch](../assets/ascend/torchtitan.patch) |
 | TorchTitan-NPU | `2d82a1d7` with the [compatibility patch](../assets/ascend/torchtitan-npu.patch) |
 
-The smoke test sets `data_loading="streaming"` and `num_workers=0`. Grain reads `data.jsonl` in the training process with the local 2048-token WordLevel tokenizer. Only this two-rank Kimi debug layout accepts the RoPE override. CPU/Gloo tests cover two input updates and TorchTitan configuration; NPU execution and checkpoint creation with Grain still need hardware validation.
+The smoke test uses Grain to read `data.jsonl` with the local 2048-token WordLevel tokenizer. Only this two-rank Kimi debug layout accepts the RoPE override. CPU/Gloo tests cover two input updates and TorchTitan configuration; NPU execution and checkpoint creation with Grain still need hardware validation.
 
 For text-only FULL checkpoints, a model-declared, fully frozen `vision_encoder` stays in model state and must be excluded from optimizer groups. For Grain text-only AdamW with PP=TP=CP=EP=1, `freeze_params=["vision_encoder"]` freezes the declared module before optimizer construction. CPU tests cover this optimizer boundary.
 

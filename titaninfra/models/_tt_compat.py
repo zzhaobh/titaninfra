@@ -1,20 +1,16 @@
 """Compatibility helpers for TorchTitan model construction.
 
-get_moe_model_nparams_and_flops preserves the older parameter/FLOP estimator.
+get_moe_model_nparams_and_flops adapts native parameter FLOPs to the legacy estimate.
 make_token_dispatcher_config selects the upstream AllToAll and HybridEP
 configs and TitanInfra's group-uniform DeepEP config before a complete
 Trainer.Config exists for config-tree transforms.
 """
-
-import logging
 
 import torch.nn as nn
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder
 
 from titaninfra.config._pipeline import validate_deepep_hidden_dim, validate_ep_backend
-
-logger = logging.getLogger(__name__)
 
 
 def _group_uniform_deepep_config(
@@ -175,102 +171,42 @@ def get_moe_model_nparams_and_flops(
     head_dims: int,
     seq_len: int,
 ) -> tuple[int, int]:
+    """Return unique parameters and the legacy full-context FLOP estimate.
+
+    Use native parameter ownership for tied heads and each routed branch's
+    top-k fraction. Vision work depends on the supplied images and is excluded
+    from this text estimate. Packed training uses build_flops_estimator instead.
     """
-    Calculate nparams and nflops for MoE models.
+    from torchtitan.models.common.flops import active_parameter_flops_per_token
 
-    Args:
-        model_config: Decoder.Config object containing model configuration parameters including MoE settings.
-        model: nn.Module representing the MoE model.
-        n_heads: The number of attention heads.
-        head_dims: The sum of qk and v head dimensions.
-        seq_len: The sequence length in training configs.
-
-    Returns:
-        Tuple of (nparams, num_flops_per_token):
-            nparams: Total number of model parameters including all experts.
-            num_flops_per_token: Estimated number of floating point operations per token
-                                based on active parameters only.
-    """
-    nparams_embedding = 0
-    nparams_moe_router = 0
-    nparams_shared_experts = 0
-    nparams_experts = 0
-    nparams_dense = 0
-    nparams_vision = 0
-
-    for name, p in model.named_parameters():
-        if "vision_encoder" in name:
-            nparams_vision += p.numel()
-        elif "embedding" in name:
-            nparams_embedding += p.numel()
-            nparams_dense += p.numel()
-        elif "moe.shared_experts" in name:
-            nparams_shared_experts += p.numel()
-        elif "moe.router" in name:
-            nparams_moe_router += p.numel()
-        elif "moe.routed_experts" in name:
-            nparams_experts += p.numel()
-        else:
-            nparams_dense += p.numel()
-
-    nparams_sparse = nparams_moe_router + nparams_shared_experts + nparams_experts
-    nparams = nparams_dense + nparams_sparse + nparams_vision
-
-    moe_config = next((layer.moe for layer in model_config.layers if layer.moe is not None), None)
-    if moe_config is not None:
-        nparams_sparse_active = (
-            nparams_moe_router
-            + nparams_shared_experts
-            + nparams_experts * moe_config.router.top_k // moe_config.num_experts
-        )
-    else:
-        nparams_sparse_active = 0
-
-    logger.info(
-        f"Total parameter count: dense {nparams_dense:,}, "
-        f"sparse {nparams_sparse:,}, vision {nparams_vision:,}, "
-        f"active {nparams_dense + nparams_sparse_active:,}"
+    nparams = sum(param.numel() for param in model.parameters())
+    parameter_flops = active_parameter_flops_per_token(
+        model, excluded_submodules=(getattr(model, "vision_encoder", None),)
     )
-
-    # With tied embeddings, PyTorch's parameter iterator already counts the
-    # shared input/output parameter once. That parameter still participates in
-    # the lm_head matmul, so do not subtract it for either size or FLOPs.
-    if getattr(model_config, "enable_weight_tying", False):
-        nparams_for_matmul = nparams_dense + nparams_sparse_active
-    else:
-        nparams_for_matmul = nparams_dense - nparams_embedding + nparams_sparse_active
-    # Only full attention layers contribute the quadratic O(L²) FLOPs
-    # term. Hybrid models mix full attention with linear attention
-    # layers whose block leaves ``attention=None``; standard decoders carry
-    # full attention on every layer, so this counts all of them.
-    num_full_attn = sum(
-        1 for layer in model_config.layers if getattr(layer, "attention", None) is not None
-    )
-    num_flops_per_token = (
-        6 * nparams_for_matmul + 6 * num_full_attn * n_heads * head_dims * seq_len
-    )
-
-    return nparams, num_flops_per_token
+    # Legacy hybrid decoders left attention unset on linear layers. Newer
+    # decoders expose a kernel contract even for sliding attention and GDN.
+    full_layers = 0
+    for layer in model_config.layers:
+        attention = getattr(layer, "attention", None)
+        if attention is None:
+            continue
+        inner = getattr(attention, "inner_attention", None)
+        if getattr(inner, "is_full_attention", True):
+            full_layers += 1
+    return nparams, parameter_flops + 6 * full_layers * n_heads * head_dims * seq_len
 
 
 def resolve_max_context_length(config) -> int:
-    """Resolve the value ``ModelSpec.max_context_length`` needs from a built
-    ``Decoder.Config`` (or family subclass).
-
-    upstream #5277 added ``max_context_length`` as a required ``ModelSpec``
-    field (previously absent); titaninfra's 7 family registries construct
-    ``ModelSpec`` without it. The RoPE cache length lives on
-    ``first_attention.rope`` for 6 of 7 families (gemma4 keeps its own
-    top-level ``max_seq_len`` since it carries two RoPE caches — sliding +
-    full — with no single ``Decoder.Config.rope`` field to delegate to).
-    """
-    top_level = getattr(config, "max_seq_len", None)
-    if top_level is not None:
-        return top_level
-    attn = config.first_attention
-    if attn is not None and getattr(attn, "rope", None) is not None:
-        return attn.rope.max_context_length
+    """Prefer the decoder's declared context over legacy per-layer RoPE bounds."""
+    for field in ("max_context_length", "max_seq_len"):
+        length = getattr(config, field, None)
+        if length is not None:
+            return length
+    for field in ("first_full_attention", "first_attention"):
+        rope = getattr(getattr(config, field, None), "rope", None)
+        if rope is not None:
+            return rope.max_context_length
     raise ValueError(
         f"Cannot resolve max_context_length for {type(config).__name__}: "
-        "no top-level max_seq_len and no layer carries attention.rope."
+        "no top-level context length and no layer carries attention.rope."
     )

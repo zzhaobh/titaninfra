@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from examples.rl.inkling2_mini_grpo import build_config
+from tests.conftest import make_test_model_config
 from tests.rl.public_config_fixtures import _train
 from tests.rl.test_trainer_service import (
     _barrier_state,
@@ -33,6 +34,7 @@ def _recipe(root, *, ep=8, refill=False):
         ep=ep,
         saturated=True,
         max_candidate_groups=48 if refill else None,
+        optimizer_name="DistMuon",
         dist_muon_compile_ns=False,
         muon_lr=5e-6,
     )
@@ -84,7 +86,7 @@ def test_monarch_preflights_explicit_mini_step_without_task_pair_or_mtp(monkeypa
 
 
 def test_legacy_bindings_need_no_model_or_placement():
-    train = _train(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    train = _train(data_loading="full_preload", optimizer={"name": "DistMuon", "dist_muon_ns_backend": "torchtitan"})
     identity = _optimization_identity(train)
     assert {key for key in identity if key.startswith("muon_")} == {
         "muon_lr",
@@ -100,12 +102,45 @@ def test_legacy_bindings_need_no_model_or_placement():
     assert _optimizer_bindings(SimpleNamespace()) == {}
 
 
+def test_native_k3_identity_replays_the_minimal_record_but_enhanced_k3_is_distinct():
+    model = make_test_model_config(name="kimi_k3/debugmodel")
+    train = _train(data_loading="full_preload", optimizer={"name": "DistMuon"})
+    native = train.model_copy(update={"optimizer": {"dist_muon_ns_backend": "torchtitan"}})
+    historical = _optimization_identity(native)
+    with pytest.raises(ValueError, match="requires the model"):
+        _optimization_identity(train)
+    eager = train.model_copy(update={"optimizer": {"dist_muon_compile_ns": False}})
+    assert _optimization_identity(native, model) == historical
+    enhanced = _optimization_identity(train, model)
+    assert _optimization_identity(eager, model) == enhanced
+    assert enhanced == {
+        **historical,
+        "dist_muon_layout": "mla_kda",
+        "dist_muon_ns_backend": "titaninfra",
+        "dist_muon_compile_ns": False,
+        "muon_ns_dtype": "bf16",
+        "steps": train.steps,
+    }
+
+
+def test_omitted_mini_controls_restore_the_original_explicit_eager_digest(tmp_path):
+    recipe = _recipe(tmp_path)
+    raw = recipe.model_dump(mode="json")
+    for key in ("dist_muon_compile_ns", "dist_muon_ns_backend", "muon_include_router", "muon_gather_mode"):
+        raw["train"]["optimizer"].pop(key, None)
+    implicit = RLConfig.model_validate(raw)
+    assert mini_dist_muon_digest(implicit) == mini_dist_muon_digest(recipe)
+    assert _optimization_identity(implicit.train, implicit.model) == _optimization_identity(recipe.train, recipe.model)
+    with pytest.raises(ValueError, match="requires the model"):
+        _optimizer_bindings(SimpleNamespace(train=implicit.train))
+
+
 def test_only_matching_mini_optimizer_and_layout_can_resume(tmp_path):
     recipe = _recipe(tmp_path)
     digest = mini_dist_muon_digest(recipe)
     assert len(digest) == 64
     assert digest == mini_dist_muon_digest(RLConfig.model_validate_json(recipe.model_dump_json()))
-    expected = _optimization_identity(recipe.train)
+    expected = _optimization_identity(recipe.train, recipe.model)
     assert expected["dist_muon_compile_ns"] is False
     assert expected["dist_muon_ns_backend"] == "titaninfra"
     assert expected["muon_ns_dtype"] == "bf16"
@@ -116,7 +151,7 @@ def test_only_matching_mini_optimizer_and_layout_can_resume(tmp_path):
     explicit = recipe.model_copy(
         update={"train": {"optimizer": {"dist_muon_ns_backend": "titaninfra", "max_nccl_ctas_for_comms": 4}}}
     )
-    assert _optimization_identity(explicit.train) == expected
+    assert _optimization_identity(explicit.train, explicit.model) == expected
     assert mini_dist_muon_digest(explicit) == digest
     assert mini_dist_muon_digest(recipe.model_copy(update={"model": {"dp_shard": -1}})) == digest
     assert mini_dist_muon_digest(_recipe(tmp_path, ep=4)) != digest
@@ -135,7 +170,7 @@ def test_only_matching_mini_optimizer_and_layout_can_resume(tmp_path):
     ):
         update = {key: value} if key == "steps" else {"optimizer": {key: value}}
         changed = recipe.model_copy(update={"train": update})
-        assert _optimization_identity(changed.train)[key] == value
+        assert _optimization_identity(changed.train, changed.model)[key] == value
         assert mini_dist_muon_digest(changed) != digest
         with pytest.raises(TrainerStateError, match=_KEY):
             _check_training_determinism(changed, {_KEY: digest}, {_KEY: digest})
@@ -146,7 +181,7 @@ def test_rule_order_and_kernel_controls_are_bound_before_canonical_json(tmp_path
     rules = {r"layers\.6\.": 0.5, r"layers\.7\.": 0.75}
     left = recipe.model_copy(update={"train": {"optimizer": {"layer_lr_overrides": rules}}})
     right = recipe.model_copy(update={"train": {"optimizer": {"layer_lr_overrides": dict(reversed(rules.items()))}}})
-    assert _optimization_identity(left.train)["layer_lr_order"] == list(rules)
+    assert _optimization_identity(left.train, left.model)["layer_lr_order"] == list(rules)
     assert mini_dist_muon_digest(left) != mini_dist_muon_digest(right)
     compiled = recipe.model_copy(update={"train": {"optimizer": {"dist_muon_compile_ns": True}}})
     fp32 = recipe.model_copy(update={"train": {"optimizer": {"muon_ns_dtype": "fp32"}}})
@@ -165,6 +200,62 @@ def test_absent_or_stale_mirror_and_switch_to_legacy_are_rejected(tmp_path):
             _check_training_determinism(recipe, bad, wire)
     with pytest.raises(TrainerStateError, match=_KEY):
         _check_training_determinism(build_config(tmp_path), wire, wire)
+
+
+def test_grain_matrix_identity_cannot_supply_an_rl_optimizer_binding(monkeypatch):
+    from functools import partial
+
+    from tests.conftest import make_test_train_config
+    from tests.test_dist_muon_resolution import _THRESHOLD
+    from titaninfra.config._dist_muon import resolve_dist_muon, saved_matrix_layout
+    from titaninfra.rl import task_pair
+
+    train = make_test_train_config(data_loading="streaming", optimizer={"name": "DistMuon", **_THRESHOLD})
+    model = make_test_model_config(name="qwen3/0.6B")
+    config = SimpleNamespace(model=model, train=train)
+    fresh = _optimization_identity(train, model)
+    assert fresh["dist_muon_layout"] == "qkv"
+    with pytest.raises(ValueError, match="qkv DistMuon layout is Grain-only"):
+        _optimizer_bindings(config)
+
+    # Exercise the same reader with a historical Grain resolution. RL must
+    # never read the Grain header itself or turn it into a Mini sidecar.
+    saved = saved_matrix_layout({"schedule": {"matrix_dist_muon": {"layout": "matrix"}}})
+    monkeypatch.setattr(task_pair, "resolve_dist_muon", partial(resolve_dist_muon, saved_matrix_layout=saved))
+    assert _optimization_identity(train, model) == {**fresh, "dist_muon_layout": "matrix"}
+    with pytest.raises(ValueError, match="matrix DistMuon layout is Grain-only"):
+        _optimizer_bindings(config)
+
+
+@pytest.mark.parametrize("layout", ["matrix", "qkv", "v4_hybrid"])
+def test_grain_matrix_header_cannot_override_mini_loop_layout(tmp_path, layout):
+    from titaninfra.config._dist_muon import resolve_dist_muon
+
+    recipe = _recipe(tmp_path)
+    with pytest.raises(ValueError, match="incompatible with the resolved DistMuon layout 'loop'"):
+        resolve_dist_muon(recipe.train, recipe.model, saved_matrix_layout=layout)
+
+
+def test_historical_muonadamw_cannot_resume_as_dist_muon_even_at_the_same_rate(tmp_path):
+    legacy = build_config(tmp_path, optimizer_name="MuonAdamW", saturated=True, muon_lr=5e-6)
+    manifest = legacy.train.model_dump(mode="json")
+    restored = type(legacy.train).from_manifest(manifest)
+    assert restored.optimizer.name == "MuonAdamW"
+    assert _optimization_identity(restored, legacy.model) == _optimization_identity(legacy.train, legacy.model)
+    assert not _optimizer_bindings(legacy)
+    matrix = _recipe(tmp_path)
+    assert restored.optimizer.muon_lr == matrix.train.optimizer.muon_lr
+    wire = _optimizer_bindings(matrix)
+    # A historical sidecar cannot be upgraded by changing the requested class.
+    with pytest.raises(TrainerStateError, match=_KEY):
+        _check_training_determinism(matrix, {}, {})
+    with pytest.raises(TrainerStateError, match=_KEY):
+        _check_training_determinism(legacy, wire, wire)
+    # The scheduler is part of the binding even when the physical groups match.
+    ratio = matrix.train.scheduler.min_lr_ratio
+    changed = matrix.model_copy(update={"train": {"scheduler": {"min_lr_ratio": 0.25 if ratio != 0.25 else 0.5}}})
+    with pytest.raises(TrainerStateError, match=_KEY):
+        _check_training_determinism(changed, wire, wire)
 
 
 def _service(monkeypatch, root, config, mirror=None):

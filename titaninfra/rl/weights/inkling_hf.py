@@ -1,12 +1,16 @@
-"""Stream native Mini HF action-policy tensors into the NVIDIA vLLM layout."""
+"""Stream native Mini HF policy tensors into the NVIDIA vLLM layout."""
 
 import hashlib
 import json
 import re
+from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from titaninfra.rl.weights.inkling import serving_tensors
 from titaninfra.rl.weights.inkling_readback import _index, _sha_file
+from titaninfra.utils.checkpoint_hash import tensor_digest as tensor_digest
 
 CONFIG_ENV = "TITANINFRA_INKLING2_ACTION_SERVER_CONFIG"
 SOURCE_ENV = "TITANINFRA_INKLING2_ACTION_SERVER_SOURCE"
@@ -60,21 +64,54 @@ def compact_digest(value):
     ).hexdigest()
 
 
-def tensor_digest(tensor):
-    import torch
+class VerifiedShardStream:
+    """Yield the exact controller-verified local views once, without hashing all shards per TP1 replica."""
 
-    flat = tensor.detach().contiguous().view(-1).view(torch.uint8)
-    digest = hashlib.sha256()
-    for chunk in flat.split(8 << 20):
-        digest.update(chunk.cpu().numpy())
-    return digest.hexdigest()
+    def __init__(self, root: Path, tensors: dict[str, dict]):
+        self.root = root
+        self.tensors = tensors
+        self.current = None
+
+    def __iter__(self) -> Iterator[tuple[str, Any]]:
+        from safetensors import safe_open
+
+        index, _ = _index(self.root)
+        if index.keys() != self.tensors.keys():
+            raise ValueError("Mini Base stream and verified inventory disagree")
+        groups = defaultdict(set)
+        for name, shard in index.items():
+            groups[shard].add(name)
+        for shard, expected in sorted(groups.items()):
+            with safe_open(self.root / shard, framework="pt", device="cpu") as file:
+                if set(file.keys()) != expected:
+                    raise ValueError(f"Unexpected Mini Base shard members in {shard}")
+                for key in sorted(expected):
+                    value = file.get_tensor(key)
+                    self.current = (key, value)
+                    try:
+                        yield self.current
+                    finally:
+                        self.current = None
+
+    def digest(self, name: str, value: Any) -> str:
+        item = self.tensors[name]
+        if (
+            self.current is None
+            or self.current[0] != name
+            or self.current[1] is not value
+            or str(value.dtype) != item["dtype"]
+            or list(value.shape) != item["shape"]
+        ):
+            raise ValueError(f"Unexpected Mini Base stream tensor {name}")
+        return item["sha256"]
 
 
 class InputAudit:
     """Bind the actual yielded tensor stream to a complete on-disk HF index."""
 
     def __init__(self, path):
-        self.index, self.index_sha256 = _index(path)
+        self.stream = path if isinstance(path, VerifiedShardStream) else None
+        self.index, self.index_sha256 = _index(self.stream.root if self.stream else path)
         self.tensors = {}
 
     def add(self, key, tensor):
@@ -84,7 +121,8 @@ class InputAudit:
             raise ValueError(f"unexpected or duplicate native Inkling startup tensor: {key}")
         if tensor.dtype not in {torch.bfloat16, torch.float32, torch.float16}:
             raise ValueError(f"unexpected dtype for native Inkling startup tensor {key}: {tensor.dtype}")
-        self.tensors[key] = [str(tensor.dtype), list(tensor.shape), tensor_digest(tensor)]
+        digest = self.stream.digest(key, tensor) if self.stream else tensor_digest(tensor)
+        self.tensors[key] = [str(tensor.dtype), list(tensor.shape), digest]
 
     def finish(self):
         if missing := self.index.keys() - self.tensors.keys():

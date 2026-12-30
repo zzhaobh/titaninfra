@@ -9,7 +9,7 @@ from tests.conftest import make_test_model_config
 from tests.rl.public_config_fixtures import _make_config
 from titaninfra.config import FusedSwiGLU, KernelConfig, RLConfig
 from titaninfra.rl.runtime.monarch import MonarchRuntime, _default_generator_server_spec
-from titaninfra.rl.services.trainer import TrainerService, _default_engine_factory
+from titaninfra.rl.services.trainer import RLTrainerService, _default_engine_factory
 from titaninfra.rl.trainer import RLTrainer
 
 
@@ -44,7 +44,7 @@ def test_edited_recipe_rejected_before_allocation_and_on_manifest_restore(monkey
 def test_trainer_rechecks_edits_before_custom_factory_or_checkpoint_read(tmp_path, restore):
     config = _dense()
     factory = Mock()
-    service = TrainerService(
+    service = RLTrainerService(
         config, str(tmp_path), engine_factory=None if restore else factory, checkpoint_step=1 if restore else None
     )
     config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
@@ -104,7 +104,7 @@ def test_trainer_rechecks_legacy_override_before_mesh_or_factory(tmp_path, monke
 
     config = _make_config()
     factory = Mock()
-    service = TrainerService(config, str(tmp_path), engine_factory=factory if custom else None)
+    service = RLTrainerService(config, str(tmp_path), engine_factory=factory if custom else None)
     config.train.torchtitan_overrides.append("torchtitan_recipes.overrides.fused_swiglu.fused_swiglu")
     monkeypatch.setattr(trainer, "validate_pipeline_batch", lambda *a, **kw: pytest.fail("mesh checked first"))
     with pytest.raises(ValueError, match="train.torchtitan_overrides"):

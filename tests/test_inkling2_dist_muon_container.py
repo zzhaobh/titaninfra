@@ -8,10 +8,13 @@ from dataclasses import asdict, replace
 import pytest
 import torch
 from torchtitan.components.optim import AdamW
+from torchtitan.components.optim.utils import get_flat_optim_state_dict, init_optim_state, load_flat_optim_state_dict
 
 from titaninfra.optimizers import inkling2_dist_muon_container as container
+from titaninfra.optimizers.dist_muon_container import DistMuonContainer
 from titaninfra.optimizers.inkling2_dist_muon_preflight import _language_inventory
 from titaninfra.optimizers.resume import LRSchedulersContainer
+from titaninfra.utils.optim_load_compat import install_preserve_state_dtype_on_load_compat
 
 _OUTSIDE = "layers.5.attention.wq.weight"
 _LOOP = "layers.6.attention.wq.weight"
@@ -46,15 +49,17 @@ class _CPUStubMuon(torch.optim.SGD):
         names, params = zip(*entries, strict=True)
         super().__init__([{"params": params, "param_names": names}], lr=lr, momentum=0.95)
         self.ep = ep
+        self.dist_muon_layout = "loop"
         self.ns_backend = kwargs["ns_backend"]
+        self.compile_ns = kwargs["compile_ns"]
         self.buckets = kwargs.get("bucket_configs")
 
     def fqn_state_dict(self):
-        container.init_optim_state(self)
-        return container.get_flat_optim_state_dict(self)
+        init_optim_state(self)
+        return get_flat_optim_state_dict(self)
 
     def load_fqn_state_dict(self, flat):
-        container.load_flat_optim_state_dict(self, flat)
+        load_flat_optim_state_dict(self, flat)
 
 
 @pytest.fixture
@@ -139,6 +144,130 @@ def test_scheduler_sees_exact_dist_muon_and_adamw_groups(mini):
     assert all(model.by_name[fqn].ne(1).any() for fqn in (_OUTSIDE, _LOOP, _EXPERT, _GATE))
 
 
+def test_repeated_loop_visits_have_one_physical_update_and_one_pair_of_model_hooks(mini):
+    model = mini()
+    optimizer = _config().build(model_parts=[model])
+    assert isinstance(optimizer, DistMuonContainer)
+    assert (optimizer.dist_muon_layout, optimizer.ns_backend, optimizer.compile_ns) == ("loop", "titaninfra", False)
+    events = []
+    optimizer.register_step_pre_hook(lambda *_: events.append("before"))
+    optimizer.optimizers[1].register_step_post_hook(lambda *_: events.append("loop"))
+    optimizer.register_step_post_hook(lambda *_: events.append("after"))
+    recurrent = model.by_name[_LOOP]
+    (recurrent.sum() + 2 * recurrent.sum()).backward()
+    optimizer.step()
+    assert events == ["before", "loop", "after"]
+    torch.testing.assert_close(recurrent, torch.full_like(recurrent, 1 - 3 * 2.5e-5))
+    torch.testing.assert_close(
+        optimizer.optimizers[1].state[recurrent]["momentum_buffer"], torch.full_like(recurrent, 3)
+    )
+
+
+@pytest.mark.parametrize("scheduler_first", [False, True])
+def test_all_rates_checked_before_resume_and_next_update_matches(mini, scheduler_first):
+    install_preserve_state_dtype_on_load_compat()
+    source, target = mini(), mini()
+    first = _config().build(model_parts=[source])
+    second = _config().build(model_parts=[target])
+    schedule = LRSchedulersContainer.Config(warmup_steps=0)
+    first_schedule = schedule.build(optimizers=first, training_steps=3)
+    second_schedule = schedule.build(optimizers=second, training_steps=3)
+    for param in source.parameters():
+        if param.requires_grad:
+            param.grad = torch.full_like(param, 0.7)
+    first.step()
+    first_schedule.step()
+    target.load_state_dict(source.state_dict())
+    if scheduler_first:
+        second_schedule.load_state_dict(first_schedule.state_dict())
+    second.load_state_dict(deepcopy(first.state_dict()))
+    if not scheduler_first:
+        second_schedule.load_state_dict(first_schedule.state_dict())
+    assert _rates(first) == _rates(second)
+    events = []
+    second.register_step_pre_hook(lambda *_: events.append("before"))
+    for leaf in second:
+        group = leaf.param_groups[0]
+        rate = group["lr"]
+        group["lr"] = rate / 2
+        with pytest.raises(ValueError, match="resumed scheduler"):
+            second.step()
+        assert not events
+        group["lr"] = rate
+    for model, optimizer in ((source, first), (target, second)):
+        for param in model.parameters():
+            if param.requires_grad:
+                param.grad = torch.full_like(param, -0.2)
+        optimizer.step()
+    assert events == ["before"]
+    torch.testing.assert_close(target.state_dict(), source.state_dict(), rtol=0, atol=0)
+    for live, restored in zip(first, second, strict=True):
+        torch.testing.assert_close(live.state_dict()["state"], restored.state_dict()["state"], rtol=0, atol=0)
+
+
+def test_bad_last_group_does_not_replace_first_momentum(mini):
+    optimizer = _config().build(model_parts=[mini()])
+    flat = deepcopy(optimizer.state_dict())
+    first = f"state.{_OUTSIDE}.momentum_buffer"
+    flat[first].fill_(5)
+    flat[f"state.{_GATE}.exp_avg_sq"] = torch.ones(2)
+    with pytest.raises(ValueError, match="changed field"):
+        optimizer.load_state_dict(flat)
+    assert torch.count_nonzero(optimizer.state_dict()[first]) == 0
+
+
+@pytest.fixture
+def fqn_optimizer(mini, monkeypatch):
+    """Use real Mini group validation and FQN save/load without CUDA storage or transport."""
+    from torchtitan.distributed.flex_shard import dist_muon
+
+    from titaninfra.optimizers import inkling2_dist_muon as backend
+
+    install_preserve_state_dtype_on_load_compat()
+    with monkeypatch.context() as patches:
+        patches.setattr(container, "Inkling2DistMuon", backend.Inkling2DistMuon)
+        patches.setattr(backend, "is_initialized", lambda: True)
+        patches.setattr(backend, "get_world_size", lambda: 8)
+        patches.setattr(backend, "_validate_storage", lambda *_: None)
+        patches.setattr(dist_muon, "_initialize_dist_muon", lambda *args, **kwargs: None)
+        return _config().build(model_parts=[mini()])
+
+
+@pytest.mark.parametrize("field", ["inkling2_dist_muon_recipe", "ns_coefficients"])
+def test_later_muon_group_requires_tuple_metadata_before_restoring_first(fqn_optimizer, field):
+    flat = deepcopy(fqn_optimizer.state_dict())
+    first = f"state.{_OUTSIDE}.momentum_buffer"
+    flat[first].fill_(5)
+    # Keep the digest, numeric values and all sibling FQNs consistent.
+    for name in (_LOOP, _EXPERT):
+        key = f"param_groups.{name}.{field}"
+        assert isinstance(flat[key], tuple)
+        flat[key] = list(flat[key])
+    with pytest.raises(ValueError, match=f"changed field.*{field}"):
+        fqn_optimizer.load_state_dict(flat)
+    assert torch.count_nonzero(fqn_optimizer.state_dict()[first]) == 0
+
+
+def test_mini_fqn_dcp_preserves_recipe_and_legacy_adamw_sequences(fqn_optimizer, tmp_path):
+    from torch.distributed.checkpoint import load, save
+
+    flat = deepcopy(fqn_optimizer.state_dict())
+    first = f"state.{_OUTSIDE}.momentum_buffer"
+    flat[first].fill_(5)
+    betas = f"param_groups.{_GATE}.betas"
+    flat[betas] = list(flat[betas])
+    checkpoint = tmp_path / "checkpoint"
+    save({"optimizer": flat}, checkpoint_id=checkpoint)
+    load({"optimizer": fqn_optimizer}, checkpoint_id=checkpoint)
+    restored = fqn_optimizer.state_dict()
+    assert torch.equal(restored[first], flat[first])
+    assert list(restored[betas]) == flat[betas]
+    for name in (_OUTSIDE, _LOOP, _EXPERT):
+        for field in ("inkling2_dist_muon_recipe", "ns_coefficients"):
+            key = f"param_groups.{name}.{field}"
+            assert restored[key] == flat[key]
+
+
 @pytest.mark.parametrize("ep", [4, 8])
 def test_dist_muon_preserves_torchtitan_adamw_moment_initialization(mini, ep):
     model = mini()
@@ -196,7 +325,7 @@ def test_checkpoint_validates_all_members_and_restores_scheduled_rates(mini):
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({_CORE_RULE: 0.5, r"^layers\.6\.attention\.": 0.5}, "conflicting"),
+        ({_CORE_RULE: 0.5, r"^layers\.6\.attention\.": 0.5}, "[Cc]onflicting"),
         ({r"^layers\.7\.": 0.2}, "no trainable"),
     ],
 )
@@ -246,11 +375,38 @@ def test_native_reference_preserves_rates_but_has_separate_checkpoint_identity(m
     reference.muon_ns_backend = "torchtitan"
     native = reference.build(model_parts=[mini()])
     assert _rates(native) == _rates(optimized)
+    assert (native.ns_backend, native.compile_ns) == ("torchtitan", False)
     assert [opt.ns_backend for opt in native if isinstance(opt, _CPUStubMuon)] == ["torchtitan"] * 2
     reference.build(model_parts=[mini()]).load_state_dict(deepcopy(native.state_dict()))
     for source, target in ((optimized, native), (native, optimized)):
         with pytest.raises(ValueError, match="identical"):
             target.load_state_dict(deepcopy(source.state_dict()))
+
+
+@pytest.mark.parametrize(
+    ("field", "wrong"), [("dist_muon_layout", "mla_kda"), ("ns_backend", "torchtitan"), ("compile_ns", True)]
+)
+def test_runtime_leaf_must_match_resolved_recipe(mini, monkeypatch, field, wrong):
+    class WrongLeaf(_CPUStubMuon):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            setattr(self, field, wrong)
+
+    monkeypatch.setattr(container, "Inkling2DistMuon", WrongLeaf)
+    with pytest.raises(ValueError, match="leaf layout or NS execution"):
+        _config().build(model_parts=[mini()])
+
+
+def test_snapshot_materializes_momentum_without_a_muon_step(mini):
+    optimizer = _config().build(model_parts=[mini()])
+    events = []
+    for leaf in optimizer:
+        if isinstance(leaf, _CPUStubMuon):
+            leaf.register_step_pre_hook(lambda *_: events.append("unexpected"))
+    flat = optimizer.state_dict()
+    assert not events
+    for name in (_OUTSIDE, _LOOP, _EXPERT):
+        assert torch.count_nonzero(flat[f"state.{name}.momentum_buffer"]) == 0
 
 
 def test_ep8_forwards_backend_topology_and_rejects_cross_ep_checkpoint(mini):

@@ -134,13 +134,15 @@ SUPERVISION_KINDS = {
 def training_segments(encoder, sample, loss_config):
     """Use the same final allow-list in both serial and split SFT assembly."""
     config = loss_config or {}
+    only = config.get("supervise_only")
+    if only is not None and not getattr(encoder, "supports_supervise_only", True):
+        raise ValueError(f"{encoder.name}: supervise_only would mask required targets in the selected message recipe")
     segments = encoder.encode_segments(sample, type_overrides=config.get("type_overrides"))
     has_action = any(seg.kind is SegKind.ACTION for seg in segments)
     if has_action:
         from titaninfra.recipes.action.protocol import check_action_tokens
 
         check_action_tokens(encoder.tokenizer, encoder.name)
-    only = config.get("supervise_only")
     if only is not None:
         segments = [
             replace(seg, scale_factor=0.0)

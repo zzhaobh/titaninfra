@@ -91,9 +91,7 @@ def test_decoder_sharding_matches_upstream_sequence_parallel_contract():
     assert cfg.layers[0].ffn_norm.sharding_config == expected_norm
 
 
-@pytest.mark.parametrize(
-    "flavor", ["debugmodel", "debugmodel-p3", "16B", "16B-csa"]
-)
+@pytest.mark.parametrize("flavor", ["debugmodel", "debugmodel-p3", "16B", "16B-csa"])
 def test_every_direct_state_has_a_declared_tp_ep_placement(flavor):
     """Regression: Module._parallelize rejects undeclared direct state under TP/EP."""
     import torch
@@ -153,3 +151,98 @@ def test_shared_experts_use_moe_partial_output_contract_without_sp():
     assert not isinstance(shared.w2, RowParallelLinear.Config)
     assert shared.sharding_config is not None
     assert shared.sharding_config.output_shardings == shared_experts_output_placement(enable_sp=False)
+
+
+@pytest.mark.parametrize(
+    "flavor,depth,experts,scale,index_topk,start",
+    [
+        ("Flash", 43, 256, 1.5, 512, (0, 0)),
+        ("Pro", 61, 384, 2.5, 1024, (128, 128)),
+    ],
+)
+def test_official_backbone_and_separate_prediction_entry(flavor, depth, experts, scale, index_topk, start):
+    from torchtitan.models.common.activation import LimitedSwiGLU, SqrtSoftplus
+    from torchtitan.models.common.moe import MoE
+
+    from titaninfra.models.deepseek_v4 import enable_mtp, model_registry
+    from titaninfra.models.deepseek_v4.attention import (
+        CompressedSparseAttention,
+        HeavilyCompressedAttention,
+        SlidingWindowAttention,
+    )
+
+    # The last released ratio is for the next-token predictor, not the trunk.
+    expected = (*start, *(4 if i % 2 == 0 else 128 for i in range(2, depth)), 0)
+    for name in (flavor, f"deepseek_v4_{flavor.lower()}"):
+        base = model_registry(name)
+        assert not base.mtp_layers
+        assert base.num_nextn_predict_layers == 1 and len(base.layers) == depth
+        cfg = enable_mtp(base)
+        (prediction,) = cfg.mtp_layers
+        for index, (block, ratio) in enumerate(zip([*cfg.layers, prediction], expected, strict=True)):
+            attention = block.attention
+            assert attention.compress_rate == ratio
+            assert attention.layer_id == index
+            assert attention.head_dim == 512 and attention.rope_head_dim == 64
+            assert attention.inner_attention.window_size == 128
+            assert attention.n_heads == (64 if flavor == "Flash" else 128)
+            assert attention.n_groups == (8 if flavor == "Flash" else 16)
+            assert attention.q_lora_rank == (1024 if flavor == "Flash" else 1536)
+            assert attention.o_lora_rank == 1024
+            assert (attention.compressor is not None) is (ratio == 4)
+            assert (attention.compressor_128 is not None) is (ratio == 128)
+            cls = {0: SlidingWindowAttention, 4: CompressedSparseAttention, 128: HeavilyCompressedAttention}[ratio]
+            assert isinstance(attention.inner_attention, cls.Config)
+            assert attention.rope.theta == (160000 if ratio else 10000)
+            assert (attention.rope.scaling is not None) is bool(ratio)
+            if ratio:
+                scaling = attention.rope.scaling
+                assert (scaling.factor, scaling.original_seq_len, scaling.beta_fast, scaling.beta_slow) == (
+                    16,
+                    65536,
+                    32,
+                    1,
+                )
+            assert (attention.indexer is not None) is (ratio == 4)
+            if ratio == 4:
+                assert attention.indexer.inner_indexer.topk == index_topk
+            ffn = block.feed_forward
+            assert isinstance(ffn, MoE.Config)
+            assert ffn.num_experts == ffn.router.num_experts == experts
+            assert ffn.router.top_k == 6 and ffn.router.ordered_topk
+            assert ffn.router.route_norm_epsilon == 0.0
+            assert ffn.router.n_hash_layers == 3 and ffn.router.layer_id == index
+            assert ffn.router.route_norm and ffn.router.route_scale == scale
+            assert isinstance(ffn.router.score_func, SqrtSoftplus.Config)
+            assert ffn.shared_experts.w13.out_features == ffn.routed_experts.w13.out_features
+            assert ffn.routed_experts.w13.out_features == (2048 if flavor == "Flash" else 3072)
+            for branch in (ffn.shared_experts, ffn.routed_experts):
+                assert isinstance(branch.activation_fn, LimitedSwiGLU.Config)
+                assert branch.activation_fn.limit == 10.0
+
+
+def test_debug_and_16b_identities_do_not_silently_change():
+    from torchtitan.models.common.moe import MoE
+
+    from titaninfra.models.deepseek_v4 import build_model_config, model_registry
+
+    for name, count in (("debugmodel", 6), ("16B", 27)):
+        cfg = model_registry(name)
+        assert len(cfg.layers) == count
+        assert not isinstance(cfg.layers[0].feed_forward, MoE.Config)
+        assert cfg.layers[1].feed_forward.router.layer_id == 0
+    assert len(model_registry("torchtitan_debugmodel").layers) == 4
+    assert len(build_model_config("debugmodel").layers) == 4
+    with pytest.raises((KeyError, ValueError)):
+        model_registry("unregistered_v4")
+
+
+def test_native_topology_restrictions():
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from titaninfra.models.deepseek_v4 import build_model_config
+
+    with pytest.raises(NotImplementedError, match="Context parallelism"):
+        build_model_config("debugmodel", parallelism=ParallelismConfig(context_parallel_degree=2))
+    with pytest.raises(ValueError, match="pipeline|Pipeline"):
+        build_model_config("debugmodel", n_mtp_layers=1, parallelism=ParallelismConfig(pipeline_parallel_degree=2))

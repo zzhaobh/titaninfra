@@ -146,7 +146,7 @@ def test_coordinator_prepares_once_and_workers_keep_selected_step(tmp_path, monk
     config = SimpleNamespace(train=train)
     factory = TrainerServiceFactory(config, str(tmp_path), checkpoint_step=chosen)
     monkeypatch.setattr("titaninfra.rl.runtime.monarch._generator_configs", lambda config: [])
-    monkeypatch.setattr(trainer, "TrainerService", lambda *args, **kwargs: kwargs["checkpoint_step"])
+    monkeypatch.setattr(trainer, "RLTrainerService", lambda *args, **kwargs: kwargs["checkpoint_step"])
     for _ in range(4):
         assert factory.build() == version
         assert trainer._checkpoint_root(config) == (target if writable else source)

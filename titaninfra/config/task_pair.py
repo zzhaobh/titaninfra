@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import ConfigDict, Field, field_validator
@@ -33,12 +34,47 @@ class ToolTaskPair(ConfigModel):
 
 
 GEOMETRY_DATASET_PATH = "titaninfra.rl.datasets.geometry3k:tasks"
+GEOMETRY_SPLIT_DATASET_PATH = "titaninfra.rl.datasets.geometry3k:split_tasks"
+GEOMETRY_BASE_DATASET_PATH = "titaninfra.rl.datasets.geometry3k_base:tasks"
+GEOMETRY_READERS = (GEOMETRY_DATASET_PATH, GEOMETRY_SPLIT_DATASET_PATH, GEOMETRY_BASE_DATASET_PATH)
 _GRID = "titaninfra.rl.gym:image_qa_dataset"
 _IMAGE_FACTORY = "titaninfra.rl.gym:make_image_qa_environment"
 _IMAGE_REWARDS = {
-    GEOMETRY_DATASET_PATH: "titaninfra.rl.rubrics.geometry3k:geometry3k_reward",
+    **dict.fromkeys(GEOMETRY_READERS, "titaninfra.rl.rubrics.geometry3k:geometry3k_reward"),
     _GRID: "titaninfra.rl.gym:image_qa_reward",
 }
+
+
+def screened_draw_ids(config: RLConfig) -> tuple[str, ...] | None:
+    """Check and return the finite draw order, or None for an update target.
+
+    The split reader can select the same train_ids without changing its update target.
+    Only readers that commit a prompt cursor through empty draws and resume from
+    that cursor can use the finite budget.
+    """
+    from titaninfra.config.rl import GRPOConfig, SyncConfig
+
+    env = config.environment
+    if env.dataset != GEOMETRY_BASE_DATASET_PATH:
+        return None
+    algorithm = config.algorithm
+    if (
+        not isinstance(config.schedule, SyncConfig)
+        or not isinstance(algorithm, GRPOConfig)
+        or env.dataset_mode != "stream"
+        or algorithm.max_candidate_groups is not None
+    ):
+        raise ValueError("Screened image GRPO requires a synchronous fixed draw budget")
+    ids = env.dataset_kwargs.get("train_ids")
+    if not isinstance(ids, (list, tuple)) or not ids or len(ids) != config.train.steps * algorithm.num_prompts_per_step:
+        raise ValueError("Screened train_ids must cover train.steps * algorithm.num_prompts_per_step exactly")
+    # Direct and restored configs retain the current Mini Base admission limit
+    # until exhaustion and cursor recovery pass on a longer ordered selection.
+    if len(ids) > 80:
+        raise ValueError("Mini Base training currently accepts at most 80 screened train_ids")
+    if config.schedule.max_consecutive_empty_steps < config.train.steps:
+        raise ValueError("max_consecutive_empty_steps must cover all screened draws, including an empty final draw")
+    return tuple(ids)
 
 
 def _validate_geometry(config: RLConfig) -> None:
@@ -46,17 +82,31 @@ def _validate_geometry(config: RLConfig) -> None:
     kwargs = env.dataset_kwargs
     path = kwargs.get("path")
     limit = kwargs.get("max_samples")
-    if (
-        not isinstance(path, str)
-        or not path.strip()
-        or kwargs.get("split") != "train"
-        or kwargs.keys() - {"path", "split", "max_samples"}
-        or ("max_samples" in kwargs and (type(limit) is not int or limit < 1))
+    if not isinstance(path, str) or not path.strip() or kwargs.get("split") != "train":
+        raise ValueError("Geometry3K task pair requires a local path and train split")
+    if env.dataset in (GEOMETRY_SPLIT_DATASET_PATH, GEOMETRY_BASE_DATASET_PATH):
+        ids = kwargs.get("train_ids")
+        if env.dataset == GEOMETRY_BASE_DATASET_PATH and (
+            config.model.name != "inkling2_loop/Mini" or not ids or config.evaluation is not None
+        ):
+            raise ValueError("Mini Base requires screened train_ids and independent held-out evaluation")
+        if kwargs.keys() - {"path", "split", "train_ids"} or (
+            "train_ids" in kwargs
+            and (
+                not isinstance(ids, (list, tuple))
+                or not ids
+                or any(not isinstance(s, str) or not re.fullmatch(r"geometry3k:train:(0|[1-9][0-9]*)", s) for s in ids)
+                or len(set(ids)) != len(ids)
+            )
+        ):
+            raise ValueError("Geometry3K split task pair accepts only an optional ordered list of unique train_ids")
+    elif kwargs.keys() - {"path", "split", "max_samples"} or (
+        "max_samples" in kwargs and (type(limit) is not int or limit < 1)
     ):
         raise ValueError("Geometry3K task pair requires a local path, train split and optional positive max_samples")
     evaluation = config.evaluation
     if evaluation and (
-        evaluation.dataset != GEOMETRY_DATASET_PATH
+        evaluation.dataset != env.dataset
         or evaluation.dataset_kwargs != {"path": path, "split": "validation"}
     ):
         raise ValueError("Geometry3K task pair requires validation from the training snapshot")
@@ -73,11 +123,11 @@ def validate_task_pair(config: RLConfig) -> None:
             pair
             or factory != _IMAGE_FACTORY
             or reward != _IMAGE_REWARDS[env.dataset]
-            or (env.dataset == GEOMETRY_DATASET_PATH and env.max_turns != 1)
+            or (env.dataset in GEOMETRY_READERS and env.max_turns != 1)
             or not config.generator.image_inputs
         ):
             raise ValueError("image task pair requires the matching factory, turn budget, input mode and rubric")
-        if env.dataset == GEOMETRY_DATASET_PATH:
+        if env.dataset in GEOMETRY_READERS:
             _validate_geometry(config)
         else:
             count = env.dataset_kwargs.get("count", 64)
@@ -106,17 +156,17 @@ def validate_task_pair(config: RLConfig) -> None:
 
 
 def uses_task_pair_binding(config: RLConfig) -> bool:
-    return config.environment.dataset in _IMAGE_REWARDS or config.task_pair is not None
+    return (
+        config.environment.dataset in _IMAGE_REWARDS
+        or config.task_pair is not None
+        or (config.mtp is not None and not config.mtp.detached)
+    )
 
 
 def uses_bound_checkpoint(config: RLConfig) -> bool:
     """Select the same committed step for logging, shard verification and worker startup."""
-    # False selects eager Mini DistMuon. Only None leaves this option unset.
     return (
         uses_task_pair_binding(config)
         or config.mtp is not None
-        or (
-            isinstance(config.train.optimizer, DistMuonConfig)
-            and config.train.optimizer.dist_muon_compile_ns is not None
-        )
+        or isinstance(config.train.optimizer, DistMuonConfig)
     )

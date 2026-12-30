@@ -6,6 +6,7 @@ from torch.distributed.tensor import Replicate, Shard
 from torchtitan.distributed.flex_shard import ComputeLayout, Owned
 
 from titaninfra.optimizers import inkling2_dist_muon_kernel as kernel
+from titaninfra.optimizers import muon
 from titaninfra.optimizers.muon import _batched_newton_schulz_impl, _newton_schulz_impl
 
 _DENSE = "layers.6.attention.wq.weight"
@@ -89,7 +90,7 @@ def test_compiled_packed_dispatch_preserves_separate_matrices_and_storage_dtype(
         observed.append((ns_input.shape, ns_input.dtype, steps))
         return ns_input.clone()
 
-    monkeypatch.setattr(kernel, "_batched_newton_schulz_compiled", batch)
+    monkeypatch.setattr(muon, "_batched_newton_schulz_compiled", batch)
     compute = torch.arange(60, dtype=torch.bfloat16).reshape(2, 2, 3, 5)
     original = compute.clone()
     kernel.inkling2_dist_muon_direction_(
@@ -103,7 +104,7 @@ def test_empty_dense_non_owner_skips_kernel(monkeypatch):
     def forbidden(*_args):
         pytest.fail("a declared non-owner must skip NS")
 
-    monkeypatch.setattr(kernel, "_newton_schulz_compiled", forbidden)
+    monkeypatch.setattr(muon, "_newton_schulz_compiled", forbidden)
     compute = torch.empty(0, 2304)
     kernel.inkling2_dist_muon_direction_(
         compute, steps=5, ns_dtype=torch.bfloat16, compile_ns=True, **_contract(_DENSE, (3072, 2304), owned=False)
@@ -130,8 +131,8 @@ def test_real_inventory_rejects_partial_or_empty_views_before_ns(fqn, global_sha
     def forbidden(*_args):
         pytest.fail("invalid shard reached NS")
 
-    monkeypatch.setattr(kernel, "_newton_schulz_impl", forbidden)
-    monkeypatch.setattr(kernel, "_batched_newton_schulz_impl", forbidden)
+    monkeypatch.setattr(muon, "_newton_schulz_impl", forbidden)
+    monkeypatch.setattr(muon, "_batched_newton_schulz_impl", forbidden)
     compute = torch.ones(()).expand(bad_shape)
     with pytest.raises(ValueError, match="complete logical matrices"):
         kernel.inkling2_dist_muon_direction_(
@@ -211,7 +212,7 @@ def test_explicit_inductor_mode_selects_only_the_full_matrix_kernel(shape, mode,
         calls.append((impl, deterministic))
         return lambda value, steps: value
 
-    monkeypatch.setattr(kernel, "_compile_ns_with_determinism", compile_stub)
+    monkeypatch.setattr(muon, "_compile_ns_with_determinism", compile_stub)
     with pytest.raises(ValueError, match="compile_ns=True"):
         kernel.inkling2_dist_muon_direction_(
             compute, steps=5, ns_dtype=torch.bfloat16, compile_ns=False, ns_inductor_deterministic=mode, **contract
@@ -230,7 +231,7 @@ def test_ep8_conv_kernel_uses_whole_matrix_or_skips_non_owner(owned, monkeypatch
         seen.append((tuple(matrix.shape), matrix.dtype, steps))
         return matrix
 
-    monkeypatch.setattr(kernel, "_newton_schulz_impl", ns)
+    monkeypatch.setattr(muon, "_newton_schulz_impl", ns)
     fqn = "layers.5.attention.k_conv_weight"
     compute = torch.zeros(4 if owned else 0, 1024, dtype=torch.bfloat16)
     kwargs = dict(
@@ -258,7 +259,7 @@ def test_ep8_w13_passes_32_independent_complete_matrices(monkeypatch):
         seen.append((tuple(matrices.shape), matrices.dtype, steps))
         return matrices
 
-    monkeypatch.setattr(kernel, "_batched_newton_schulz_impl", ns)
+    monkeypatch.setattr(muon, "_batched_newton_schulz_impl", ns)
     monkeypatch.setattr(kernel, "_matrix_inventory", lambda: {_W13: ((128, 2, 3, 5), kernel._NATIVE_EXPERT)})
     compute = torch.arange(16 * 2 * 3 * 5, dtype=torch.bfloat16).reshape(16, 2, 3, 5)
     kwargs = dict(

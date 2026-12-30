@@ -1488,6 +1488,9 @@ def test_v0_training_image_records_one_validated_worker_receipt(server, monkeypa
     [
         (True, "titaninfra.rl.datasets.geometry3k:tasks", 4),
         (False, "titaninfra.rl.datasets.geometry3k:tasks", 1),
+        (True, "titaninfra.rl.datasets.geometry3k:split_tasks", 4),
+        (False, "titaninfra.rl.datasets.geometry3k:split_tasks", 1),
+        (True, "titaninfra.rl.datasets.geometry3k:split_tasks_extra", 1),
         (True, "other:tasks", 1),
     ],
 )

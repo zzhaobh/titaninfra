@@ -6,17 +6,24 @@ import argparse
 import json
 import os
 import re
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from titaninfra.config import ClusterConfig, ModelConfig, RLConfig, TrainConfig
+from titaninfra.config._execution import resolve_execution
 
 from .elastic_agent import worker_membership
-from .inputs import RolloutCapacity
+from .inputs import RolloutCapacity, resolve_grain_training
 from .mesh import Mesh
 from .plan import VERSION, Candidate, build_plan, canonical, digest
 from .recovery import RecoveryPlan, plan_recovery
+
+if TYPE_CHECKING:
+    from titaninfra.checkpointing.grain import GrainPhases, Selection
+    from titaninfra.config import StreamConfig
+    from titaninfra.data.grain_loader import GrainLoader
+    from titaninfra.data.grain_prefetch import GrainStepPipeline
 
 
 def _counts(value: str) -> range:
@@ -122,6 +129,22 @@ def admit(path: Path, *, nodes: str, gpus_per_node: int, controller: bool = Fals
             _check_allocation(candidate, size * gpus_per_node, controller)
             inputs = candidate["inputs"]
             recovery = candidate["recovery"]
+            if recovery is not None and {"matrix_layout", "draft_target_sha256", "graph_mode"}.intersection(recovery):
+                saved = RecoveryPlan.from_report(recovery)
+                if "graph_mode" in recovery and (
+                    inputs["kind"] != "grain" or saved.graph_mode is None
+                    or not isinstance(candidate["execution"], dict)
+                    or saved.graph_mode != candidate["execution"].get("mode")
+                ):
+                    raise ValueError("Expected a matching saved Grain graph_mode in preflight report.")
+                if "matrix_layout" in recovery and (inputs["kind"] != "grain" or saved.matrix_layout is None):
+                    raise ValueError("Expected a saved Grain matrix_layout in preflight report.")
+                if "draft_target_sha256" in recovery and (
+                    inputs["kind"] != "grain"
+                    or saved.draft_target_sha256 is None
+                    or saved.saved_dp != candidate["mesh"]["dp"]
+                ):
+                    raise ValueError("Expected the original draft_only target and Grain mesh in preflight report.")
             if size in requested and inputs["kind"] == "in_memory":
                 rows = inputs.get("rows_per_step")
                 if type(rows) is not int or rows < 1:
@@ -168,9 +191,13 @@ def bind_launch(
     train: TrainConfig | None = None,
     rl: RLConfig | None = None,
     world_size: int | None = None,
+    streams: list[StreamConfig] | None = None,
+    graphs_supported: bool | None = None,
 ) -> Candidate | None:
     """Return the local candidate for a controller or an offline caller."""
-    binding = bind_report(model=model, train=train, rl=rl, world_size=world_size)
+    binding = bind_report(
+        model=model, train=train, rl=rl, world_size=world_size, streams=streams, graphs_supported=graphs_supported,
+    )
     return binding[0] if binding is not None else None
 
 
@@ -180,6 +207,8 @@ def bind_report(
     train: TrainConfig | None = None,
     rl: RLConfig | None = None,
     world_size: int | None = None,
+    streams: list[StreamConfig] | None = None,
+    graphs_supported: bool | None = None,
 ) -> tuple[Candidate, str] | None:
     """Keep the verified report digest alongside the candidate without reopening the file."""
     source = os.environ.get("TITANINFRA_PLAN")
@@ -218,20 +247,38 @@ def bind_report(
         next_step=None,
         analyze_shapes=expected["costs"] is not None,
         admitted_recovery=recovery,
+        streams=streams,
+        graphs_supported=graphs_supported,
     )
     if report.recipe_sha256 != payload["recipe_sha256"]:
         raise ValueError("The plan is stale. Regenerate it with the exact model, training settings and RL placement.")
     candidate = report.require_valid(nodes)
     # Preserve the type of every admission fact. Python equality alone
     # accepts integer zero in place of a false backlog flag.
-    actual = candidate._report()
+    approved = candidate
+    pending = isinstance(expected["execution"], dict) and expected["execution"].get("pending") is True
+    if (
+        train is not None and train.uses_grain and train.accelerator_graph == "auto"
+        and candidate.execution is not None and not candidate.execution.pending
+        and (recovery is None or recovery.graph_mode is None)
+        and (graphs_supported is not None or pending)
+    ):
+        # The original CPU plan can precede both stream and device binding.
+        # Validate its exact decision, including the reason, before returning
+        # the fully checked worker decision. Never trust a mode in the file.
+        static = resolve_execution(
+            resolve_grain_training(train, streams) if streams else train, model,
+            streams=None if pending else streams,
+        )
+        approved = replace(candidate, execution=static)
+    actual = approved._report()
     for key in ("allocation", "mesh", "execution", "inputs", "shapes", "costs"):
         if canonical(actual[key]) != canonical(expected[key]):
             raise ValueError(f"Worker {key} disagrees with the approved candidate. Regenerate the plan.")
     return candidate, payload["sha256"]
 
 
-def _is_rejoin(saved: RecoveryPlan, selection: Any) -> bool:
+def _is_rejoin(saved: RecoveryPlan, selection: Selection) -> bool:
     """Only a prior generation of this admitted training slot can advance the pinned step."""
     info = getattr(selection, "info", None) or {}
     writer = getattr(selection, "writer", None)
@@ -249,8 +296,10 @@ def _is_rejoin(saved: RecoveryPlan, selection: Any) -> bool:
     )
 
 
-def bind_grain_target(candidate: Candidate, model: ModelConfig, train: TrainConfig, selection: Any) -> int | None:
+def bind_grain_target(candidate: Candidate, model: ModelConfig, train: TrainConfig, selection: Selection) -> int | None:
     """Compare the admitted logical budget with the actual selected DCP before loading tensors."""
+    if candidate.inputs is None or candidate.mesh is None:
+        raise ValueError("Grain admission requires a resolved mesh and input plan.")
     target = candidate.inputs.token_target
     saved = candidate.recovery
     if selection.data is None:
@@ -278,6 +327,17 @@ def bind_grain_target(candidate: Candidate, model: ModelConfig, train: TrainConf
     if target is not None and actual.saved_target != target and candidate.inputs.target_source != "auto":
         raise ValueError(f"Grain checkpoint target={actual.saved_target} conflicts with planned token_target={target}.")
     if saved is not None:
+        if saved.graph_mode is not None and actual.graph_mode != saved.graph_mode:
+            raise ValueError("Grain graph_mode differs from the admitted checkpoint.")
+        if actual.draft_target_sha256 != saved.draft_target_sha256:
+            raise ValueError("Grain draft_target_sha256 differs from the admitted frozen target.")
+        # Even a verified descendant must retain the admitted optimizer boundaries.
+        # An automatic selection has no pinned header until plan_recovery validates it.
+        if saved.matrix_layout is not None and actual.matrix_layout != saved.matrix_layout:
+            raise ValueError(
+                f"Grain checkpoint matrix_layout={actual.matrix_layout!r} differs from the "
+                f"admitted matrix_layout={saved.matrix_layout!r}."
+            )
         if saved.plan_key is not None and actual.plan_key != saved.plan_key:
             raise ValueError("Grain planner identity differs from the admitted checkpoint.")
         if saved.run_hash is not None and actual.run_hash != saved.run_hash:
@@ -295,27 +355,42 @@ def bind_grain_target(candidate: Candidate, model: ModelConfig, train: TrainConf
     return actual.saved_target
 
 
-def verify_grain_step(candidate: Candidate | None, selection: Any, dataloader: Any) -> None:
+def _owns_step(
+    loader: GrainLoader | GrainStepPipeline | GrainPhases | None,
+) -> TypeGuard[GrainLoader | GrainStepPipeline]:
+    """The phase container tracks the global index. Only its active loader owns a step."""
+    return loader is not None and hasattr(loader, "pending") and hasattr(loader, "info")
+
+
+def verify_grain_step(
+    candidate: Candidate | None,
+    selection: Selection | None,
+    dataloader: GrainLoader | GrainStepPipeline | GrainPhases | None,
+) -> None:
     """Inspect the step already prepared by Grain peek() after binding the selected checkpoint.
 
     The checkpoint's realized tensor hash is checked by peek()'s caller.
     Only the original admitted step owns this optional row placement.
     """
-    saved = candidate.recovery if candidate is not None else None
+    if candidate is None:
+        return
+    saved = candidate.recovery
     if saved is None or (saved.next_step_digest is None and saved.row_indices is None):
         return
-    if dataloader.index != selection.info["step"]:
+    if (
+        selection is None or selection.info is None or dataloader is None
+        or dataloader.index != selection.info["step"]
+    ):
         raise ValueError("Grain loader index differs from the selected checkpoint step.")
     if saved.step is not None and dataloader.index != saved.step:
         if _is_rejoin(saved, selection):
             return
         raise ValueError("Grain loader index differs from the admitted step.")
     loader = dataloader.next_loader(dataloader.index) if hasattr(dataloader, "next_loader") else dataloader
-    plan = getattr(loader, "pending", None)
-    update = getattr(loader, "info", None)
     if (
-        plan is None
-        or update is None
+        not _owns_step(loader)
+        or (plan := loader.pending) is None
+        or (update := loader.info) is None
         or plan.step != loader.index
         or update.step != plan.step
         or plan.digest != update.plan_digest
@@ -326,14 +401,27 @@ def verify_grain_step(candidate: Candidate | None, selection: Any, dataloader: A
         )
     if saved.row_indices is None:
         return
-    from titaninfra.data.elastic_plan import place_rows
+    if candidate.inputs is None or candidate.mesh is None:
+        raise ValueError("Grain placement verification requires a resolved mesh and input plan.")
+    from .inputs import place_grain_rows
 
     if (
         loader.dp_size != candidate.mesh.dp
         or loader.m * loader.size != candidate.inputs.tokens_per_microbatch_per_dp_rank
     ):
         raise ValueError("Grain DP degree or local token capacity differs from the admitted candidate.")
-    grid = place_rows(plan, dp=loader.dp_size, local_batch_size=loader.m)
+    if getattr(loader, "record_batch_size", None) is not None:
+        # The same records can have identical rank totals and different
+        # document order. Check the placement that produced the actual draw.
+        grid = loader.record_placement
+        if grid is None:
+            raise ValueError("Grain record placement is missing from the prepared update.")
+    else:
+        grid = place_grain_rows(
+            plan, dp=loader.dp_size, local_batch_size=loader.m,
+            pipeline_microbatches=getattr(loader, "pipeline_width", 1),
+            packed_trace=getattr(loader, "packed_trace", None),
+        )
     if grid != saved.row_indices or len(grid[0]) != update.gas:
         raise ValueError("Grain next_step placement differs from the admitted DP grid.")
     for field, observed in (("input_tokens", update.rank_inputs), ("loss_tokens", update.rank_losses)):

@@ -1,8 +1,8 @@
-"""MuonAdamW post-step clipping using a per-head weight-norm proxy.
+"""Optional post-step clipping using the legacy per-head weight-norm proxy.
 
 The threshold applies to ||Wq||_F * ||Wk||_F / sqrt(width). This does
-not measure attention scores. The Kimi K2 report motivates separate
-scales for the shared and head-specific components of MLA.
+not measure attention scores. Native max-logit clipping belongs to the
+attention implementation and must never be combined with this hook.
 """
 
 import logging
@@ -58,7 +58,8 @@ def _mla_heads(q_rows, kv_rows, width, *, heads=None, rope=None, value=None):
 def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_Pair]:
     """Bind to the owning module, even when multiple towers reuse a layer number."""
     pairs = []
-    seen = set()
+    seen: dict[tuple[int, int], tuple[str, int, int, int]] = {}
+    projections: set[int] = set()
     for part in model_parts:
         for path, module in part.named_modules():
             if not re.search(r"(?:^|\.)layers\.\d+(?:\.|$)", path):
@@ -75,6 +76,14 @@ def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_
                     continue
                 k_key = "wkv_b" if hasattr(module, "wkv_b") else "inner_attention.wkv_b"
                 mode = "mla"
+            elif hasattr(module, "wq_b") and hasattr(module, "wkv"):
+                # A shared KV projection has no separate per-head key rows.
+                # Another valid layer must not hide this unsupported layout.
+                _require(
+                    not any(p.requires_grad for m in (module.wq_b, module.wkv) for p in m.parameters()),
+                    f"no supported trainable Q/K pairs at {path} with a shared KV projection",
+                )
+                continue
             else:
                 continue
             q = getattr(module.get_submodule(q_key), "weight", None)
@@ -82,13 +91,10 @@ def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_
             _require(isinstance(q, nn.Parameter) and isinstance(k, nn.Parameter), f"missing weights at {path}")
             if not q.requires_grad and not k.requires_grad:
                 continue
-            # Compiled wrappers can expose both their own and the wrapped module's weights.
-            key = (id(q), id(k))
-            if key in seen:
-                continue
-            seen.add(key)
             _require(q.requires_grad and k.requires_grad, f"partially frozen Q/K pair at {path}")
             _require(q.ndim == k.ndim == 2 and min(*q.shape, *k.shape) > 0, f"invalid projection at {path}")
+            _require(q.device == k.device, f"Q/K device mismatch at {path}")
+            _require(mode == "fused" or q is not k, f"aliased Q/K weights at {path}")
             for weight in (q, k):
                 if isinstance(weight, DTensor):
                     _require(
@@ -102,6 +108,8 @@ def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_
             if mode == "mla":
                 width = getattr(module, "qk_nope_head_dim", getattr(spec, "qk_nope_head_dim", head_dim))
             _require(type(width) is int and width > 0, f"invalid head width at {path}")
+            for count in (heads, kv_heads):
+                _require(count is None or (type(count) is int and count > 0), f"invalid head count at {path}")
             if mode == "mla":
                 heads = kv_heads = _mla_heads(
                     q.shape[0],
@@ -116,7 +124,14 @@ def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_
                 _require(type(ratio) is int and ratio > 0, f"unknown fused QKV packing at {path}")
                 stride = width * (ratio + 2)
                 _require(q.shape[0] % stride == 0, f"invalid grouped QKV width at {path}")
-                kv_heads = q.shape[0] // stride
+                groups = q.shape[0] // stride
+                _require(
+                    getattr(module, "r_dim", ratio + 2) == ratio + 2
+                    and heads in (None, ratio * groups)
+                    and kv_heads in (None, groups),
+                    f"conflicting fused QKV packing at {path}",
+                )
+                kv_heads = groups
                 heads = ratio * kv_heads
             else:
                 if heads is None:
@@ -135,7 +150,16 @@ def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_
                     mode = "gated"
                 elif getattr(module, "wv", True) is None:
                     mode = "shared_kv"
-            pairs.append(_Pair(f"{path}.{q_key}.weight", q, f"{path}.{k_key}.weight", k, mode, width, heads, kv_heads))
+            key = (id(q), id(k))
+            layout = (mode, width, heads, kv_heads)
+            if key in seen:
+                # Wrappers and recurrent layers may expose one physical pair twice.
+                _require(seen[key] == layout, f"conflicting Q/K layouts for shared weights at {path}")
+                continue
+            _require(projections.isdisjoint(key), f"overlapping Q/K pairs at {path}")
+            projections.update(key)
+            seen[key] = layout
+            pairs.append(_Pair(f"{path}.{q_key}.weight", q, f"{path}.{k_key}.weight", k, *layout))
     return pairs
 
 
@@ -214,8 +238,19 @@ def _qk_clip_step(qk_pairs: list[_Pair], tau: float, head_dim: int, *, collect_m
 
 
 def _local_pairs(optimizer, model_parts, tau, head_dim):
-    _require(math.isfinite(tau) and tau > 0, "expected a finite positive threshold")
-    _require(not hasattr(optimizer, "_qk_clip_state"), "QK-Clip hook already registered")
+    _require(type(tau) in (int, float) and math.isfinite(tau) and tau > 0, "expected a finite positive threshold")
+    _require(
+        not any(hasattr(owner, "_qk_clip_state") for owner in (optimizer, *getattr(optimizer, "optimizers", ()))),
+        "QK-Clip hook already registered",
+    )
+    # Check the bound attention before inspecting the projection shapes. The
+    # model's own hook consumes these scores even if its list is still empty.
+    for part in model_parts:
+        for module in part.modules():
+            if hasattr(module, "max_attention_logits_H"):
+                from titaninfra.models.kimi_k2_7.qk_clip import QKClipFlexInnerAttention
+
+                _require(not isinstance(module, QKClipFlexInnerAttention), "would duplicate native max-logit QK-Clip")
     pairs = _find_qk_params(model_parts, head_dim)
     owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
     for pair in pairs:
@@ -233,7 +268,11 @@ def register_qk_clip_hook(
     collect_metrics: bool = True,
     report_to_plugin: bool = True,
 ) -> None:
-    """Validate the whole pipeline once, then clip only the projections owned by this rank."""
+    """Bind once to the outer optimizer after validating all pipeline stages.
+
+    Only completed container steps run this hook. DCP can initialize individual
+    leaves with zero-LR steps, which must never modify projection weights.
+    """
     if parallelism_context is not None and parallelism_context.pp_enabled:
         import torch.distributed as dist
 
@@ -274,4 +313,7 @@ def register_qk_clip_hook(
 
     optimizer.register_step_post_hook(_clip_hook)
     optimizer._qk_clip_state = state
+    for leaf in getattr(optimizer, "optimizers", ()):
+        # Reserve the leaves against a second installation without adding hooks.
+        leaf._qk_clip_state = None
     logger.info("QK-Clip hook registered for %d Q/K pairs (tau=%s)", len(pairs), tau)

@@ -16,20 +16,23 @@ _PATHS = tuple(f"layers.{i}.feed_forward.activation_fn" for i in range(36))
 _CLUSTER = ClusterConfig(gpus_per_node=2)
 
 
-def _recipe(**model):
+def _recipe(*, train=None, **model):
     return dict(
         model=make_test_model_config(name="qwen3/8B", **model),
-        train=make_test_train_config(data_loading="full_preload"),
+        train=make_test_train_config() if train is None else train,
     )
 
 
-def _requested(**model):
-    return _recipe(kernels=KernelConfig(overrides=(FusedSwiGLU(),)), **model)
+def _requested(**options):
+    return _recipe(kernels=KernelConfig(overrides=(FusedSwiGLU(),)), **options)
 
 
 @pytest.mark.parametrize("name", ["qwen3/0.6B", "qwen2_5/7B-Instruct", "llama3/8B"])
 def test_legacy_swiglu_bypasses_explicit_dense_activation_region(name):
     model = make_test_model_config(name=name, compile=True, local_compile_regions=["rope", "fused_binary_activation"])
+    grain_model = model.model_copy(update={"attn_mask_type": "block_causal"})
+    preflight(model=grain_model, train=make_test_train_config(), cluster=_CLUSTER).require_valid()
+    # Grain rejects arbitrary legacy factories before checking region conflicts.
     train = make_test_train_config(data_loading="full_preload")
     preflight(model=model, train=train, cluster=_CLUSTER).require_valid()
     train.torchtitan_overrides.append(_LEGACY_FACTORY)
@@ -42,7 +45,8 @@ def test_legacy_swiglu_bypasses_explicit_dense_activation_region(name):
     [(_LEGACY_FACTORY, None), (_LEGACY_FACTORY, ["rope"]), ("vendor.fused_swiglu", ["fused_binary_activation"])],
 )
 def test_legacy_override_without_a_known_region_conflict(factory, regions):
-    recipe = _recipe(compile=True, local_compile_regions=regions)
+    train = make_test_train_config(data_loading="full_preload")
+    recipe = _recipe(train=train, compile=True, local_compile_regions=regions)
     recipe["train"].torchtitan_overrides.append(factory)
     preflight(**recipe, cluster=_CLUSTER).require_valid()
 
@@ -149,7 +153,12 @@ def test_reject_inconsistent_worker_evidence(bad):
 
 
 def test_pipeline_rank_cannot_verify_the_whole_tree():
+    # Verify the Grain restriction separately from the earlier PP receipts.
     recipe = _requested(pp=2, num_pp_microbatches=2)
+    with pytest.raises(ValueError, match="Grain FusedSwiGLU.*TP=PP=CP=EP=1"):
+        preflight(**recipe, cluster=_CLUSTER).require_valid()
+    train = make_test_train_config(data_loading="full_preload")
+    recipe = _requested(train=train, pp=2, num_pp_microbatches=2)
     plan = preflight(**recipe, cluster=_CLUSTER)
     for paths in ((), _PATHS[18:]):
         actual = RuntimeReceipt(rank=1, kernel_overrides=_receipt(paths))
@@ -159,8 +168,9 @@ def test_pipeline_rank_cannot_verify_the_whole_tree():
 
 
 def test_same_world_size_does_not_make_a_data_parallel_receipt_pipeline_evidence():
-    dp = _requested()
-    pp = _requested(pp=2, num_pp_microbatches=2)
+    train = make_test_train_config(data_loading="full_preload")
+    dp = _requested(train=train)
+    pp = _requested(train=train, pp=2, num_pp_microbatches=2)
     dp_plan = preflight(**dp, cluster=_CLUSTER)
     pp_plan = preflight(**pp, cluster=_CLUSTER)
     actual = RuntimeReceipt(rank=1, world_size=2, kernel_overrides=_receipt())

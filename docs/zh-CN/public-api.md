@@ -11,9 +11,9 @@
 | [检查旧版模板格式](#templates) | — | `titaninfra` · `list_templates`、`get_template`、`register_template` |
 | [配置角色和内容块的边界](#templateconfig) | `TemplateConfig`、`RoleTag`、`BlockTag` | `titaninfra.data.template_registry` · `get_template`、`register_template` |
 | [准备和打包数据](#records) | `StreamConfig`、`PackStrategy` | `titaninfra.data.grain_records` · `read`、`write`、`convert`、`inspect` |
-| [执行并检查训练](#training) | `ModelConfig`、`TrainConfig` | `titaninfra` · `Trainer`、`TrainResult` |
+| [执行并检查训练](#training) | `ModelConfig`、`TrainConfig` | `titaninfra` · `OfflineTrainer`、`TrainResult` |
 | [监测训练与调节路由](#monitoring) | `LoggingConfig`、`PeriodicDiagnosticsConfig`、`ProfilingConfig`、`RLDiagnosticsConfig`、`BlockMetricsConfig`、`MoEBiasSchedule` | `titaninfra` · `MoEHealthPlugin` |
-| [训练策略](rl.md) | `RLConfig`、`GRPOConfig`、`PPOConfig`、`RolloutConfig` | `titaninfra.rl` · `RLTrainer`、`RLResult` |
+| [训练策略](rl.md) | `RLConfig`、`GRPOConfig`、`PPOConfig`、`RolloutConfig` | `titaninfra` · `RLTrainer`、`titaninfra.rl` · `RLResult` |
 | [转换权重](#conversion) | — | `titaninfra` · `to_hf`、`from_hf` |
 | [比较曲线与评测回答](#evaluation) | [`EvalConfig`](#evalconfig) | `titaninfra` · `compare_losses` 和 `titaninfra.eval` · `Evaluator`、`run_eval` |
 
@@ -34,7 +34,7 @@ Kimi-VL 纯文本请使用[消息转换示例](api.md#message-格式转换-api)�
 
 1. `titaninfra.data.sft.message_converter.normalize_to_hf_messages(messages, system=None)` 返回 HF 消息及逐条对齐的权重，两者都要保留。`to_ir_messages(messages, family="kimi_vl")` 构造原生消息块，编码前把权重写回每条消息。
 2. `titaninfra.data.schema.decode_sample` 接受 JSON 字节或字符串。小文件可用 `decode_jsonl(path)` 和 `decode_json_array(path)` 一次读出带类型的样本列表。结构合法的样本也可能没有可训练的回答。
-3. 将原始字典传给 `titaninfra.data.sft.dispatch.tokenize_sample(sample, tokenizer, family="kimi_vl")`。省略 `max_length` 查看完整长度。打包前和下一词元移位后都要检查有多少标签不等于 `-100`。`full_preload` 要求所有受监督词元的有效权重均为 1。
+3. 将原始字典传给 `titaninfra.data.sft.dispatch.tokenize_sample(sample, tokenizer, family="kimi_vl")`。省略 `max_length` 查看完整长度。打包前和下一词元移位后都要检查有多少标签不等于 `-100`。本例使用二值监督。
 
 要保留前文且只监督最后一次回答，在消息流上设置 `StreamConfig.message_mask`。此举会选择手动掩码模式。省略显式的 `sft_mask_mode="auto"` 和 `thinking_scale`。切换前检查原始消息权重。此 Kimi-VL 示例只使用权重为 1 的纯文本块，省略工具和推理字段，保持文本倍率为 1。
 
@@ -140,15 +140,15 @@ assert count == len(rows)
 
 做[往返检查](api.md#grain-cli-and-recordv1-api)时，将完整视图传给 `write(records, dst, format=...)`，也可用 `convert(src, dst, src_format=..., dst_format=...)` 直接转换路径。选择新目标。`inspect(dst, baseline=rows, stats=True)` 会核对顺序与身份。若 `same_content` 成立但 `same_identity` 失败，先查 `ordinal` 和 `field`，再决定能否复用保存的游标。
 
-在 `StreamConfig` 中，连续文本用 `PackStrategy.HARD_TRUNCATE`，完整对话用 `PackStrategy.FULL_SAMPLE`。SFT 会整条丢弃移位前超过 `seq_len + 1` 个 token 的对话。`full_preload` 用 `proportion` 控制打包后的行采样权重。修改打包方法或序列长度后，重新核对实际监督词元比例。
+在 `StreamConfig` 中，连续文本用 `PackStrategy.HARD_TRUNCATE`，完整对话用 `PackStrategy.FULL_SAMPLE`。SFT 会整条丢弃移位前超过 `seq_len + 1` 个 token 的对话。新开多流训练时，各流都用 `proportion` 则默认按非填充输入位置配比。修改打包方法或序列长度后，重新核对实际监督词元比例。
 
 <a id="training"></a>
 
 ## 执行训练并核验结果
 
-[五段训练代码](api.md)组成一个脚本。`ModelConfig` 选择模型和并行布局。[Kimi-VL](kimi-vl-5d.md) 示例用 `kimi_k2_7/Kimi-VL-A3B`，四个进程，`dp_shard=4`、`ep=4`。EP 复用进程，保持 `dp_replicate=tp=cp=pp=1`。`TrainConfig` 控制优化器、批量、调度和输出。选择 `data_loading="full_preload"`，用 `proportion` 或 `choose` 时显式给出 `steps`。需要推导步数时单独使用 `repeat`。
+[五段训练代码](api.md)组成一个脚本。`ModelConfig` 选择模型和并行布局。[Kimi-VL](kimi-vl-5d.md) 示例用 `kimi_k2_7/Kimi-VL-A3B`，四个进程，`dp_shard=4`、`ep=4`。EP 复用进程，保持 `dp_replicate=tp=cp=pp=1`。`TrainConfig` 控制优化器、批量、调度和输出。省略 `data_loading` 使用 Grain。混合文本与完整对话时，本例使用 `grain_budget_policy="cumulative"`，按 `proportion` 混合时显式给出 `steps`。用 `choose` 或 `repeat` 指定[有限配额](data.md#混合与调度)时省略 `steps`。
 
-`Trainer(model, train, streams, hf_ckpt_path=..., task_name=...)` 立即执行并返回 `TrainResult`。文本和消息混合时进入 CPT。`task_name` 会影响输出目录。下面的函数按示例中的默认路径检查 1,000 步训练。在 `Trainer` 返回后传入 `result` 调用。
+从 `titaninfra` 导入 `OfflineTrainer` 和 `RLTrainer`。两者都在构造时记录请求，调用 `.run()` 才开始训练。例如，`result = OfflineTrainer(model=model, train=train, streams=streams, hf_ckpt_path=hf).run()` 返回 `TrainResult`。混合文本流和消息流时进入 CPT。传入 `task_name` 会影响输出目录。将 `result` 传给下面的函数，可检查使用默认路径的 1,000 步示例。
 
 ```python
 from pathlib import Path
@@ -184,7 +184,7 @@ def check_cpt(result: TrainResult) -> None:
 
 在四进程示例中，按[独立日志调度](config.md)让专家负载采样频率低于训练损失。局部采样显示单个进程上的偏斜。组内归约会增加通信，可以识别其他进程是否弥补这种偏斜。参与的进程应使用一致的周期。定时探针要求 `pp=1`。
 
-- 在 `TrainConfig.logging` 设置 `LoggingConfig`，分别用 `logging.diagnostics.resources`、`logging.profiling` 和 `logging.rl` 管理资源监测、性能分析和可选采样记录。仅在支持的 Grain 训练中把 `BlockMetricsConfig(enabled=True, loss=True, token_counts=True)` 传给 `logging.diagnostics.block_metrics`。损失和计数至少选一个。Kimi-VL `full_preload` 示例保持关闭。
+- 在 `TrainConfig.logging` 设置 `LoggingConfig`，分别用 `logging.diagnostics.resources`、`logging.profiling` 和 `logging.rl` 管理资源监测、性能分析和可选采样记录。仅在支持的 Grain 训练中把 `BlockMetricsConfig(enabled=True, loss=True, token_counts=True)` 传给 `logging.diagnostics.block_metrics`。损失和计数至少选一个。Kimi-VL 示例保持关闭。
 - 自定义循环用 `MoEHealthPlugin(model_parts, parallel_dims=..., mode="sample")` 观测到期的更新，`mode="window"` 则跨更新累计。在一轮微批次开始前调用一次 `begin_update(step, moe_health=..., ep_reduce=...)`，更新后调用一次 `finish_update(committed=...)`。需要组内归约时，构造插件时传入正的 `ep_reduce_interval` 和带 loss 网格的并行维度。回滚时传 `committed=False`，结束时用 `remove_hooks()` 移除钩子。旧版 `collect(step, trainer)` 接口要求 `mode=None`。
 - `titaninfra.monitoring.SVEntropyPlugin` 对权重矩阵采样。降低 `max_layers`、增大 `interval` 可减少 CPU 开销。异步模式需限定 `max_pending` 和 `max_snapshot_bytes`，轮询结果并在退出时调用 `close(step)`。
 - 在可调专家偏置的模型上，`TrainConfig.moe_bias_schedule` 会改变路由。`MoEBiasSchedule(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None)` 不启用校准，也不冻结偏置。校准步数为正时，校准期内学习率为零，按倍率调整偏置更新速率。设置 `freeze_after=100` 时，第 100 步仍更新偏置，第 101 步开始冻结。使用 `freeze_expert_bias=True` 时，只能单独设置 `calibration_steps` 做零学习率校准。自定义倍率要求校准步数为正，且偏置参与更新。测量监测开销时保持这些设置一致。

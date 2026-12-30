@@ -4,6 +4,7 @@ PackedStream supports hard truncation, sentence boundaries, full samples, and
 no-pack operation. positions resets to zero at document starts and -1 denotes
 padding; these positions drive FlexAttention document masks."""
 
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
@@ -225,7 +226,7 @@ class StreamingPacker:
         self._doc_boundaries: list[int] = []
         self._image_buffer: list[tuple[int, Any, list[tuple[int, int, int]]]] = []
         self._total_tokens_seen: int = 0
-        self._no_pack_ready: list[PackedSample] = []
+        self._no_pack_ready: deque[PackedSample] = deque()
 
     def reset(self) -> None:
         """Reset."""
@@ -234,7 +235,7 @@ class StreamingPacker:
         self._position_buffer = []
         self._doc_boundaries = []
         self._image_buffer = []
-        self._no_pack_ready = []
+        self._no_pack_ready.clear()
 
     @staticmethod
     def _renumber_positions(positions: list[int]) -> list[int]:
@@ -290,6 +291,9 @@ class StreamingPacker:
         images: "tuple[Any, list[tuple[int, int, int]]] | None" = None,
     ) -> None:
         """Add document."""
+        if self.mode == PackMode.NONE:
+            self._add_document_no_pack(tokens, images)
+            return
         if not tokens:
             return
 
@@ -308,9 +312,7 @@ class StreamingPacker:
                 0.0 if lbl == -100 else 1.0 for _, lbl in tokens
             )
 
-        if self.mode == PackMode.NONE:
-            self._add_document_no_pack(tokens)
-        elif self.mode == PackMode.SFT:
+        if self.mode == PackMode.SFT:
             self._add_document_sft(tokens)
         else:
             self._buffer.extend(tokens)
@@ -324,21 +326,73 @@ class StreamingPacker:
             if pixel_values is not None:
                 self._image_buffer.append((len(self._buffer), pixel_values, grid_thw))
 
-    def _add_document_no_pack(self, tokens: list[tuple[int, int]]) -> None:
-        """Add document no pack."""
-        self._total_tokens_seen += len(tokens)
-        truncated = tokens[: self.seq_len + 1]
-        input_ids = [t for t, _ in truncated]
-        labels = [lbl for _, lbl in truncated]
-        positions = list(range(len(truncated)))
-        weights = None
-        if self._weight_buffer is not None:
-            weights = self._weight_buffer[-len(truncated):]
-            self._weight_buffer = self._weight_buffer[:-len(tokens)]
-        self._no_pack_ready.append(PackedSample(
-            input_ids=input_ids, labels=labels, positions=positions,
+    def _add_document_no_pack(
+        self,
+        tokens: list[tuple[int, int]] | list[tuple[int, int, float]],
+        images: tuple[Any, list[tuple[int, int, int]]] | None,
+    ) -> None:
+        """Queue a whole record without using the cross-document buffers."""
+        pixels, grids = self._no_pack_media(images)
+        limit = self.seq_len + 1
+        if pixels is not None:
+            # A causal training row needs an input and a final shift target.
+            # Cutting a media row could orphan pixels or split a placeholder.
+            if len(tokens) < 2:
+                raise ValueError("image document needs at least two tokens")
+            if len(tokens) > limit:
+                raise ValueError(f"oversized image document: length={len(tokens)}, limit={limit}")
+        if not tokens:
+            return
+
+        input_ids, labels = [], []
+        weights = [] if len(tokens[0]) == 3 else None
+        for token in tokens[:limit]:
+            if weights is None:
+                token_id, label = token
+            else:
+                token_id, label, weight = token
+                weights.append(weight)
+            input_ids.append(token_id)
+            labels.append(label)
+        sample = PackedSample(
+            input_ids=input_ids,
+            labels=labels,
+            positions=list(range(len(input_ids))),
             loss_weights=weights,
-        ))
+            pixel_values=pixels,
+            grid_thw=grids,
+        )
+        self._no_pack_ready.append(sample)
+        self._total_tokens_seen += len(tokens)
+
+    @staticmethod
+    def _no_pack_media(
+        images: tuple[Any, list[tuple[int, int, int]]] | None,
+    ) -> tuple[Any, list[tuple[int, int, int]] | None]:
+        """Check patch ownership before mutating the ready queue or counters."""
+        if images is None:
+            return None, None
+        if not isinstance(images, tuple) or len(images) != 2:
+            raise ValueError("pixel_values and grid_thw must be supplied together")
+        pixels, grids = images
+        if pixels is None and (grids is None or (isinstance(grids, (tuple, list)) and not grids)):
+            return None, None
+        if pixels is None or not isinstance(grids, (tuple, list)) or not grids:
+            raise ValueError("pixel_values and grid_thw must be supplied together")
+
+        import torch
+
+        patches = 0
+        ordered = []
+        for grid in grids:
+            if not isinstance(grid, (tuple, list)) or len(grid) != 3 or any(type(n) is not int or n <= 0 for n in grid):
+                raise ValueError("invalid image grid")
+            t, h, w = grid
+            patches += t * h * w
+            ordered.append((t, h, w))
+        if not isinstance(pixels, torch.Tensor) or not pixels.ndim or not pixels.numel() or len(pixels) != patches:
+            raise ValueError("image patch count mismatch")
+        return pixels, ordered
 
     def _add_document_sft(self, tokens: list[tuple[int, int]]) -> None:
         """Add document sft."""
@@ -351,8 +405,8 @@ class StreamingPacker:
     def flush_ready(self) -> Iterator[PackedSample]:
         """Flush ready."""
         if self.mode == PackMode.NONE:
-            yield from self._no_pack_ready
-            self._no_pack_ready.clear()
+            while self._no_pack_ready:
+                yield self._no_pack_ready.popleft()
         elif self.mode == PackMode.PRETRAIN:
             yield from self._flush_pretrain()
         elif self.mode == PackMode.SFT:

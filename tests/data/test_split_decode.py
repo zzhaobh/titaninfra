@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import base64
+import gc
 import io
 import json
 import math
+import weakref
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +31,15 @@ from titaninfra.data.sft.dispatch import tokenize_sample
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "tokenizers"
 INKLING2_ROOT = FIXTURE_ROOT / "inkling2_loop"
+
+
+@pytest.fixture
+def room_for_both_pools(monkeypatch):
+    # Exercise dispatch independently of the host running these tests.
+    # test_worker_scheduling covers inline fallback under memory pressure.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setattr(grain_workers, "_available_host_bytes", lambda: 1 << 40)
 
 
 def _vision_tokenizer():
@@ -269,18 +283,11 @@ def test_dispatch_prepare_finish_matches_tokenize_sample():
     assert torch.equal(actual.pixel_values, expected.pixel_values)
 
 
-class _SyncFuture:
-    def __init__(self, value=None, exc=None):
-        self._value = value
-        self._exc = exc
-
-    def result(self):
-        if self._exc is not None:
-            raise self._exc
-        return self._value
-
-    def cancel(self):
-        return False
+def _window_images(local, job, windows, cache=None):
+    images = grain_workers._SplitImages(local[job[0]], job, windows, cache)
+    for task, results in images.tasks:
+        results.append(grain_workers._split_image_run(local, task))
+    return images.result()
 
 
 class _SyncExecutor:
@@ -301,13 +308,14 @@ class _SyncExecutor:
         self.submitted.append((fn.__name__, args[1]))
         previous = self.__class__.active
         self.__class__.active = self
+        future = Future()
         try:
-            value = fn(*args)
+            future.set_result(fn(*args))
         except BaseException as exc:
-            return _SyncFuture(exc=exc)
+            future.set_exception(exc)
         finally:
             self.__class__.active = previous
-        return _SyncFuture(value=value)
+        return future
 
     def shutdown(self, cancel_futures=False):
         self.closed = True
@@ -381,7 +389,333 @@ def _materialize_job(stream, occurrence, seq_len):
     return ref
 
 
-def test_workers_split_routes_image_decode_to_multimodal_pool(tmp_path, monkeypatch):
+def _image_windows(tmp_path, monkeypatch, counts, *, depth=1, image_block=_binary_image_block):
+    from tests.test_grain_qwen35_image_budget import _stream, _turn
+
+    sizes = ((64, 32), (32, 64), (64, 64), (32, 32))
+    rows = []
+    for row, count in enumerate(counts):
+        images = [
+            image_block(_jpeg((i * 4, row * 17, 255 - i * 4), sizes[i % len(sizes)]))
+            for i in range(count)
+        ]
+        rows.append(_turn(*images))
+    stream, request = _stream(tmp_path, *rows)
+    local = {stream.sid: stream}
+    monkeypatch.setattr(grain_workers, "_local", local, raising=False)
+    monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _SyncExecutor)
+    _SyncExecutor.instances.clear()
+    cfg = SimpleNamespace(
+        num_workers=None, prefetch=depth, max_bytes=8 << 20, max_pixels=1 << 20,
+        pinned=(), multimodal_worker_cpu_ratio=1.0,
+    )
+    return stream, request, Workers(local, cfg, list(range(4)))
+
+
+@pytest.mark.parametrize(
+    "backend,count",
+    [(backend, n) for n in (1, 4, 16, 64) for backend in ("local", "shared")] + [("failed", 4)],
+)
+def test_one_window_refills_free_image_slots_before_slow_first_image(
+    tmp_path, monkeypatch, room_for_both_pools, backend, count,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [count])
+    width = 2048
+    submitted = []
+    first = Future()
+    submit_local = workers.submit_local
+    wait = grain_workers.wait
+
+    def bounded_wait(active, **kwargs):
+        assert 1 <= len(active) <= 2
+        done, pending = wait(active, timeout=2, **kwargs)
+        assert done, "waiting for image 0 blocked a free decode slot"
+        return done, pending
+
+    def submit(task):
+        submitted.append(task)
+        if count > 1 and task.index == 0:
+            return first
+        if backend == "failed":
+            failed = Future()
+            failed.set_exception(RuntimeError("decode worker exited"))
+            return failed
+        result = submit_local(task)
+        if task.index == 2:
+            first.set_result(submit_local(submitted[0]).result())
+        return result
+
+    monkeypatch.setattr(grain_workers, "wait", bounded_wait)
+    try:
+        assert workers.worker_counts["multimodal"] == 2
+        if backend == "shared":
+            def close_shared():
+                assert not workers.multimodal_pool.closed
+
+            workers.shared_decode = SimpleNamespace(
+                capacity=2, submit=submit, close=close_shared, stats=lambda: {"requests": len(submitted)},
+            )
+        else:
+            monkeypatch.setattr(workers, "submit_local", submit)
+        jobs = [(stream.sid, request, width, None)]
+        if backend == "failed":
+            with pytest.raises(RuntimeError, match="decode worker exited"):
+                list(workers.ordered(jobs))
+            assert first.cancelled() and [task.index for task in submitted] == [0, 2]
+            assert workers.stats()["prefetch"]["pending"] == 0
+            return
+
+        (probe,) = stream.probe(request, width)
+        assert probe.reason is None and probe.patches > 0
+        assert list(workers.ordered(jobs)) == [(probe,)]
+        # Oldest image is protected. The others cost 4K, 2K, 2K or
+        # 1K pixels, with equal-cost tasks retaining their original order.
+        order = [0] + sorted(range(1, count), key=lambda i: -(2, 2, 4, 1)[i % 4])
+        assert [(task.occurrence, task.index) for task in submitted] == [(request[0], i) for i in order]
+        assert workers.stats()["prefetch"]["peak_pending"] == 1
+        ref = stream.reference(
+            0, (Span(probe.occurrence, probe.digest, 0, probe.length),), width, probe.labels - probe.first, probe.patches
+        )
+        expected = stream.materialize(ref, width, pad_id=0, sealed=True)
+        (actual,) = workers.ordered([(stream.sid, ref, width, 0)])
+        assert len(submitted) == count  # Owner served the admitted probe's private copies.
+        assert workers.stats()["cache"][stream.sid]["hits"] == 1
+        assert len(actual[0]["grid_thw"]) == count
+        assert actual[2] == expected[2]
+        torch.testing.assert_close(actual[:2], expected[:2], atol=0, rtol=0)
+        if backend == "shared":
+            assert workers.stats()["shared_decode"] == {"requests": count}
+    finally:
+        workers.close()
+
+
+def test_delayed_worker_futures_release_shared_tensors_without_gc(tmp_path, monkeypatch, room_for_both_pools):
+    _, request, workers = _image_windows(tmp_path, monkeypatch, [1])
+    pending = []
+
+    def delay(*args):
+        pending.append(Future())
+        return pending[-1]
+
+    def consume(submit):
+        # Complete after callback registration, as a process-pool worker would.
+        handle = submit()
+        future = pending.pop()
+        assert not future.done()
+        pixels = torch.empty((4, 32), device="cpu").share_memory_()
+        future.set_result(pixels)
+        assert handle.result() is pixels
+        return weakref.ref(future), weakref.ref(pixels)
+
+    with closing(workers):
+        monkeypatch.setattr(workers.multimodal_pool, "submit", delay)
+        monkeypatch.setattr(workers.pool, "submit", delay)
+        task = grain_documents.ImageTask(request[0], 0, _jpeg("red"))
+
+        def decode():
+            # The shared broker gets the raw Future, without the wrapper.
+            return workers.submit_local(task)
+
+        def finish():
+            return workers._submit(grain_workers.TASK_TOKENIZE, grain_workers._split_finish_run)
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for submit in (decode, finish):
+                future, pixels = consume(submit)
+                assert future() is None and pixels() is None
+                failed = submit()
+                pending.pop().set_exception(RuntimeError("worker failed"))
+                assert failed.cancel() is False
+                cancelled = submit()
+                assert cancelled.cancel() and pending.pop().cancelled()
+        finally:
+            if enabled:
+                gc.enable()
+
+        stats = workers.stats()
+        for kind in ("decode", "tokenize"):
+            counts = stats["tasks"][kind]
+            assert counts["submitted"] == 3 and counts["in_flight"] == 0
+            assert counts["completed"] == counts["failed"] == counts["cancelled"] == 1
+        assert stats["rejections"] == {"RuntimeError: worker failed": 2}
+
+
+@pytest.mark.parametrize("image_block", [_binary_image_block, _image_block], ids=["binary", "base64"])
+def test_ready_text_delivery_reclaims_decode_slots_with_stable_media_costs(
+    tmp_path, monkeypatch, room_for_both_pools, image_block,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [0, 0, 4], depth=3, image_block=image_block)
+    jobs = [(stream.sid, (occ,), 1024, None) for occ in request]
+    expected = [stream.probe((occ,), 1024) for occ in request]
+    with closing(workers), closing(workers.ordered(jobs)) as deliveries:
+        assert workers.worker_counts["multimodal"] == 2
+        assert next(deliveries) == expected[0]
+        # Both decode slots finished synchronously. The next two images
+        # should already be dispatched before the first text row is yielded.
+        assert [task.index for _, task in workers.multimodal_pool.submitted] == [0, 2, 1, 3]
+        assert list(deliveries) == expected[1:]
+
+
+def test_unknown_image_cost_keeps_fifo_without_reading_headers_twice(
+    tmp_path, monkeypatch, room_for_both_pools,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [4])
+    dimensions = grain_workers.image_dimensions
+    charged = []
+
+    def omit_one_estimate(raw):
+        charged.append(raw)
+        if len(charged) == 2:
+            raise grain_workers.DocumentRejected("invalid_image")
+        return dimensions(raw)
+
+    expected = stream.probe(request, 1024)
+    with closing(workers):
+        monkeypatch.setattr(grain_workers, "image_dimensions", omit_one_estimate)
+        assert list(workers.ordered([(stream.sid, request, 1024, None)])) == [expected]
+        assert len(charged) == 4
+        assert [task.index for _, task in workers.multimodal_pool.submitted] == list(range(4))
+
+
+@pytest.mark.parametrize("blocked", ["_split_text_run", "_split_finish_run"])
+def test_decode_refills_across_streams_while_first_text_stage_is_blocked(
+    tmp_path, monkeypatch, room_for_both_pools, blocked,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [1, 1, 1, 3, 1], depth=5)
+    other = replace(stream, config=stream.config.model_copy(update={"stream_id": "other"}))
+    workers.local[other.sid] = other
+    workers.split_streams = frozenset(workers.local)
+    jobs = []
+    expected = []
+    for index, occurrence in enumerate(request):
+        owner = other if index == 3 else stream
+        group = (occurrence._replace(stream_id=owner.sid),)
+        jobs.append((owner.sid, group, 1024, None))
+        expected.append(owner.probe(group, 1024))
+
+    # A scheduling regression should fail promptly instead of hanging CI.
+    class Gate(Future):
+        def result(self, timeout=2):
+            return super().result(timeout=timeout)
+
+    gate = Gate()
+    held = []
+    text_submit = workers.pool.submit
+    submit = workers.submit_local
+    dispatched = []
+
+    def hold_first(fn, *args):
+        result = text_submit(fn, *args)
+        if fn.__name__ == blocked and not held:
+            held.append(result.result())
+            return gate
+        return result
+
+    def release_after_refill(task):
+        dispatched.append((task.occurrence, task.index))
+        result = submit(task)
+        if len(dispatched) == 7:
+            gate.set_result(held[0])
+        return result
+
+    monkeypatch.setattr(workers.pool, "submit", hold_first)
+    monkeypatch.setattr(workers, "submit_local", release_after_refill)
+    with closing(workers):
+        deliveries = workers.ordered(jobs)
+        try:
+            assert next(deliveries) == expected[0]
+            assert gate.done()
+            assert list(deliveries) == expected[1:]
+        finally:
+            deliveries.close()
+        order = ((0, 0), (1, 0), (2, 0), (3, 0), (3, 2), (3, 1), (4, 0))
+        assert dispatched == [(jobs[row][1][0], i) for row, i in order]
+        assert workers.stats()["prefetch"] == {"depth": 5, "pending": 0, "peak_pending": 5}
+
+
+@pytest.mark.parametrize("depth", [1, 2, 5])
+def test_decode_prefetch_bounds_windows_and_global_image_slots(
+    tmp_path, monkeypatch, room_for_both_pools, depth,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [1] * 7, depth=depth)
+    active_counts = []
+    wait = grain_workers.wait
+
+    def record(active, **kwargs):
+        active_counts.append(len(active))
+        return wait(active, **kwargs)
+
+    monkeypatch.setattr(grain_workers, "wait", record)
+    with closing(workers):
+        jobs = [(stream.sid, (occ,), 512, None) for occ in request]
+        expected = [stream.probe((occ,), 512) for occ in request]
+        assert list(workers.ordered(jobs)) == expected
+        assert workers.worker_counts["multimodal"] == 2
+        assert min(active_counts) > 0 and max(active_counts) == min(depth, 2)
+        stats = workers.stats()
+        assert stats["prefetch"] == {"depth": depth, "pending": 0, "peak_pending": depth}
+        assert stats["budget"]["jobs_admitted"] == len(jobs)
+        assert stats["tasks"]["decode"]["completed"] == len(jobs)
+        assert stats["tasks"]["decode"]["in_flight"] == 0
+        assert [task.occurrence for _, task in workers.multimodal_pool.submitted] == list(request)
+
+
+def test_repeated_image_probe_rechecks_source_and_counts_only_worker_failures(
+    tmp_path, monkeypatch, room_for_both_pools,
+):
+    stream, request, workers = _image_windows(tmp_path, monkeypatch, [1], depth=2)
+    reads = []
+    damaged = False
+    take = stream.source.take
+
+    def observed(indices, **kwargs):
+        rows = take(indices, **kwargs)
+        reads.append(tuple(indices))
+        if damaged:
+            rows[0].data["messages"][0]["blocks"][0]["source"]["data"] = b"broken jpeg"
+        return rows
+
+    with closing(workers):
+        expected = stream.probe(request, 512)
+        ref = _materialize_job(stream, request[0], 512)
+        sealed = stream.materialize(ref, 512, pad_id=0, sealed=True)
+        monkeypatch.setattr(stream.source, "take", observed)
+        job = stream.sid, request, 512, None
+        # Two outstanding probes can finish before either one is consumed.
+        assert list(workers.ordered([job, job])) == [expected, expected]
+        before = workers.stats()["cache"][stream.sid]
+        assert reads == [(0,), (0,)]
+        assert before["records"] == 1 and before["resident_bytes"] > 0
+        damaged = True
+        ((bad,),) = workers.ordered([job])
+        assert bad.occurrence == request[0] and bad.reason == "invalid_image"
+        stats = workers.stats()
+        assert stats["tasks"]["decode"]["completed"] == 3
+        assert stats["tasks"]["decode"]["failed"] == 0 and not stats["rejections"]
+        assert stats["cache"][stream.sid]["resident_bytes"] == before["resident_bytes"]
+        damaged = False
+        (actual,) = workers.ordered([(stream.sid, ref, 512, 0)])
+        assert reads == [(0,)] * 4 and actual[2] == sealed[2]
+        cache = workers.stats()["cache"][stream.sid]
+        assert cache["hits"] == 1 and cache["records"] == cache["resident_bytes"] == 0
+        assert workers.stats()["tasks"]["decode"]["submitted"] == 3
+
+        def fail_decode(local, task):
+            raise RuntimeError("decode worker exited")
+
+        monkeypatch.setattr(grain_workers, "_split_image_run", fail_decode)
+        with pytest.raises(RuntimeError, match="decode worker exited"):
+            list(workers.ordered([job]))
+        stats = workers.stats()
+        assert reads == [(0,)] * 5
+        assert stats["rejections"] == {"RuntimeError: decode worker exited": 1}
+        assert stats["tasks"]["decode"]["failed"] == 1
+        assert stats["tasks"]["decode"]["in_flight"] == stats["prefetch"]["pending"] == 0
+
+
+def test_workers_split_routes_image_decode_to_multimodal_pool(tmp_path, monkeypatch, room_for_both_pools):
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _SyncExecutor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
     _SyncExecutor.instances.clear()
@@ -462,7 +796,7 @@ def test_workers_split_routes_image_decode_to_multimodal_pool(tmp_path, monkeypa
     assert all(pool.closed for pool in _SyncExecutor.instances)
 
 
-def test_workers_unsplit_paths_keep_legacy_multimodal_pool(monkeypatch):
+def test_workers_unsplit_paths_keep_legacy_multimodal_pool(monkeypatch, room_for_both_pools):
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _SyncExecutor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
     _SyncExecutor.instances.clear()
@@ -534,7 +868,7 @@ def test_admission_rejects_before_image_decode(monkeypatch):
 
 
 @pytest.mark.skipif(len(available_cpus()) < 2, reason="needs two CPUs for split domains")
-def test_real_worker_pools_split_matches_serial(tmp_path):
+def test_real_worker_pools_split_matches_serial(tmp_path, room_for_both_pools):
     tok = _inkling_tokenizer()
     config = _inkling_rows(tmp_path / "rows.parquet")
     source = IndexedSource.from_stream(config)
@@ -611,7 +945,7 @@ class _TextTokenizer:
         return list(map(ord, text))
 
 
-def test_mixed_text_and_vlm_streams_route_tasks_by_kind(tmp_path, monkeypatch):
+def test_mixed_text_and_vlm_streams_route_tasks_by_kind(tmp_path, monkeypatch, room_for_both_pools):
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _SyncExecutor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
     _SyncExecutor.instances.clear()
@@ -684,7 +1018,7 @@ def test_mixed_text_and_vlm_streams_route_tasks_by_kind(tmp_path, monkeypatch):
         multimodal_pool = next(p for p in _SyncExecutor.instances if p.initargs[1] == workers.multimodal_cpus)
         assert normal_pool is not multimodal_pool
         text_tasks = [(name, job[0]) for name, job in normal_pool.submitted]
-        decode_tasks = [(name, job[0]) for name, job in multimodal_pool.submitted]
+        decode_tasks = [(name, task.occurrence.stream_id) for name, task in multimodal_pool.submitted]
         assert ("_run", "text") in text_tasks
         assert ("_split_text_run", "mm") in text_tasks
         assert ("_split_finish_run", "mm") in text_tasks
@@ -694,7 +1028,7 @@ def test_mixed_text_and_vlm_streams_route_tasks_by_kind(tmp_path, monkeypatch):
         workers.close()
     assert all(pool.closed for pool in _SyncExecutor.instances)
 
-def test_workers_dispatch_by_task_kind_not_by_stream(monkeypatch):
+def test_workers_dispatch_by_task_kind_not_by_stream(monkeypatch, room_for_both_pools):
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _SyncExecutor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
     _SyncExecutor.instances.clear()
@@ -722,16 +1056,12 @@ def test_workers_dispatch_by_task_kind_not_by_stream(monkeypatch):
     def _split_text_run(local, job, windows):
         return ("text_side", job[0])
 
-    def _split_image_run(local, job, windows):
-        return ("decode_side", job[0])
-
     def _split_finish_run(local, job, text_result, image_result):
         return ("join", text_result, image_result)
 
     for name, fn in {
         "_run": _run,
         "_split_text_run": _split_text_run,
-        "_split_image_run": _split_image_run,
         "_split_finish_run": _split_finish_run,
     }.items():
         monkeypatch.setattr(grain_workers, name, fn)
@@ -758,7 +1088,7 @@ def test_workers_dispatch_by_task_kind_not_by_stream(monkeypatch):
         )
         assert results == [
             ("tokenize", "text"),
-            ("join", ("text_side", "mm"), ("decode_side", "mm")),
+            ("join", ("text_side", "mm"), [[]]),
         ]
         # The parent reads the multimodal window once; both stages share it.
         assert len(reads) == 1, reads
@@ -770,8 +1100,7 @@ def test_workers_dispatch_by_task_kind_not_by_stream(monkeypatch):
             "_split_finish_run",
         ]
         assert [job[0] for _name, job in normal_pool.submitted] == ["text", "mm", "mm"]
-        assert [name for name, _job in multimodal_pool.submitted] == ["_split_image_run"]
-        assert multimodal_pool.submitted[0][1][0] == "mm"
+        assert multimodal_pool.submitted == []  # Empty windows have no image task.
     finally:
         workers.close()
     assert all(pool.closed for pool in _SyncExecutor.instances)
@@ -827,7 +1156,7 @@ def test_encoded_media_rejects_one_sample_without_aborting_the_step():
 
     job = ("stream", (occurrence, good_occurrence), 512, None, (1, 1), (1 << 20, 1 << 20))
     text_results = grain_workers._split_text_run({"stream": stream}, job, windows)
-    image_results = grain_workers._split_image_run({"stream": stream}, job, windows)
+    image_results = _window_images({"stream": stream}, job, windows)
     outcomes = grain_documents.split_finish_window(
         config, _vision_tokenizer(), [(occurrence, good_occurrence)], text_results, image_results, 512
     )
@@ -857,7 +1186,7 @@ def test_split_reads_each_window_once_for_both_stages():
     job = ("stream", (occurrence,), 512, None, (1, 1), (1 << 20, 1 << 20))
     windows = grain_workers._prepare_split_windows(stream, ((occurrence,),), (1 << 20, 1 << 20), 512)
     grain_workers._split_text_run({"stream": stream}, job, windows)
-    grain_workers._split_image_run({"stream": stream}, job, windows)
+    _window_images({"stream": stream}, job, windows)
     assert len(reads) == 1, reads
 
 

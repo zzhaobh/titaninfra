@@ -6,25 +6,9 @@
 
 """Sharding configs for Qwen3.5 hybrid attention model.
 
-Declarations only: ``__init__.py`` sets these on each sub-config as it builds
-it (construction-time, inline ``sharding_config=``), and ``model.parallelize()``
-applies them through the Module protocol. Same pattern as
-``deepseek_v3/sharding.py`` and upstream's own
-``torchtitan/models/qwen3_5/sharding.py`` (this file is a near-verbatim port
-of that upstream module).
-
-2026-11-19: rewritten from scratch. The previous version of this file used a
-"construct bare Config, then mutate ``cfg.sharding_config = ...`` after the
-fact via ``set_qwen35_sharding_config()``" pattern, imported from a module
-path (``torchtitan.protocols.sharding``) that no longer exists, and had zero
-callers anywhere in the repo (confirmed via repo-wide grep before deletion).
-``__init__.py`` never called any of it — the entire qwen3.5 family (text and
-vision) had zero ``sharding_config`` wiring, which only surfaces as a crash
-the first time a real ``Trainer()`` actually tries to construct+FSDP-wrap a
-qwen3_5 model (``ValueError: When dp_mesh_dims is provided, all parameters
-must be DTensors...``) — real GPU VLM pretrain cases (case_37/38) never got
-this far before (blocked by earlier, since-fixed bugs: missing lance fixture,
-missing ``build_flops_estimator``, wrong ``local_compile`` region name).
+``flavors.py`` sets these ``ShardingConfig`` values where it builds each
+sub-config, so that ``model.parallelize()`` applies TP via the Module
+protocol.
 
 Full-attention layers: TP on wq/wk/wv/wo with local SPMD inner attention;
 each layer's MRoPE ``cache`` buffer is sharded Replicate.
@@ -57,16 +41,6 @@ def transformer_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     return ShardingConfig(
         input_shardings={"x_TD": layer_layout},
         output_shardings=layer_layout,
-    )
-
-
-def decoder_norm_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Pre-attention norm: Replicate weight, residual-layout activations."""
-    activation_layout = residual_activation_placement(enable_sp=enable_sp)
-    return ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-        input_shardings={"input": activation_layout},
-        output_shardings=activation_layout,
     )
 
 

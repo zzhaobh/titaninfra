@@ -40,36 +40,18 @@ from torch.distributed.checkpoint.state_dict import (
 from torchtitan.components.optim import AdamW as AdamWConfigurable
 from torchtitan.components.optim import OptimizersContainer
 
-from titaninfra.optimizers.muon import Muon
+from titaninfra.optimizers import _muon_selector
+from titaninfra.optimizers.muon import Muon, _validate_expert_matrices
+
+# Keep legacy imports working while inventory tools depend only on the selector.
+_EXPERT_PARAM_PATTERNS = _muon_selector._EXPERT_PARAM_PATTERNS
+_MUON_EXCLUDE_PATTERNS = _muon_selector._MUON_EXCLUDE_PATTERNS
+_ROUTER_PATTERN = _muon_selector._ROUTER_PATTERN
+_is_expert_param = _muon_selector._is_expert_param
+_muon_exclude_patterns = _muon_selector._muon_exclude_patterns
+_uses_muon = _muon_selector._uses_muon
 
 logger = logging.getLogger(__name__)
-
-
-# Embedding, lm_head (output), and MoE gate are 2D but should NOT use Muon:
-# - Embedding/lm_head: lookup tables, not linear transformations
-# - MoE gate: low-dim router, orthogonalization may disrupt softmax routing
-#   (KellerJordan small-model finding). BUT Moonlight (arXiv 2502.16982) shows
-#   router-under-Muon has higher SVD-entropy → benefits MoE at 16B+ scale.
-#   Controlled by the `muon_include_router` flag — when True, "gate" is dropped
-#   from the exclude set so the router goes to Muon.
-_MUON_EXCLUDE_PATTERNS = ("tok_embeddings", "embed_tokens", "output", "lm_head", "gate")
-_ROUTER_PATTERN = "gate"
-
-
-def _muon_exclude_patterns(include_router: bool) -> tuple[str, ...]:
-    """Exclude patterns for Muon, optionally letting the MoE router through."""
-    if include_router:
-        return tuple(p for p in _MUON_EXCLUDE_PATTERNS if p != _ROUTER_PATTERN)
-    return _MUON_EXCLUDE_PATTERNS
-
-
-# 3D MoE expert weight patterns eligible for batched Muon Newton-Schulz.
-_EXPERT_PARAM_PATTERNS = ("experts.w1", "experts.w2", "experts.w3")
-
-
-def _is_expert_param(name: str) -> bool:
-    """Check if param name matches a 3D MoE expert weight pattern."""
-    return any(pat in name for pat in _EXPERT_PARAM_PATTERNS)
 
 
 def _classify_params(
@@ -109,17 +91,24 @@ def _classify_params(
     return muon_params, adamw_params
 
 
-def _uses_muon(name, param, min_ndim_size, exclude_patterns):
-    if param.ndim == 2:
-        return param.numel() >= min_ndim_size and not any(pattern in name for pattern in exclude_patterns)
-    if param.ndim == 3:
-        return param.numel() >= min_ndim_size and _is_expert_param(name)
-    return (
-        param.ndim == 4
-        and name.endswith("routed_experts.w13.weight")
-        and param.shape[1] == 2
-        and param.numel() >= min_ndim_size
-    )
+def _check_matrix_layout(name: str, parameter: nn.Parameter, *, gather: bool) -> None:
+    """Check the actual ND placements before Muon allocates momentum."""
+    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+
+    for axis, placement in enumerate(getattr(parameter, "placements", ())):
+        if placement.is_replicate():
+            continue
+        if not isinstance(placement, (Shard, _StridedShard)):
+            raise ValueError(f"MuonAdamW requires reduced parameters, got {placement!r} for {name}")
+        if parameter.ndim == 2 and not gather and parameter.device_mesh.size(axis) > 1:
+            raise ValueError(
+                f"MuonAdamW requires the complete matrix for {name} with {placement!r}. "
+                "Set train.optimizer.muon_gather_mode=True."
+            )
+    try:
+        _validate_expert_matrices(parameter)
+    except ValueError as error:
+        raise ValueError(f"MuonAdamW cannot update {name}: {error}") from error
 
 
 def _layer_lr_groups(model_parts, overrides, min_ndim_size, include_router):
@@ -278,6 +267,9 @@ class MixedOptimizersContainer(OptimizersContainer):
         muon_gather_mode: bool = False
         """Gather sharded 2D weights for NS. Local expert projections must remain complete in this mode."""
 
+        require_full_matrices: bool = False
+        """Require an active Muon group with complete logical matrices after parameter transforms."""
+
     _muon_optimizers: list[Muon | None]
     _adamw_optimizers: list[torch.optim.AdamW | None]
 
@@ -340,6 +332,18 @@ class MixedOptimizersContainer(OptimizersContainer):
                     include_router=config.muon_include_router,
                 )
                 groups.append(({None: muon} if muon else {}, {None: adamw} if adamw else {}))
+
+        if config.require_full_matrices:
+            if not any(muon for muon, _ in groups):
+                raise ValueError(
+                    "MuonAdamW selected no trainable Muon matrices after the LoRA transform. "
+                    "Check model.lora targets and train.optimizer.muon_min_ndim_size."
+                )
+            names = {id(p): name for model in model_parts for name, p in model.named_parameters()}
+            for muon, _ in groups:
+                for parameters in muon.values():
+                    for parameter in parameters:
+                        _check_matrix_layout(names[id(parameter)], parameter, gather=config.muon_gather_mode)
 
         for muon_groups, adamw_groups in groups:
             muon_param_groups = _scaled_optimizer_groups(muon_groups, muon_kwargs, overrides or {})

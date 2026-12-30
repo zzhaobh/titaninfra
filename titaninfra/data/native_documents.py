@@ -32,8 +32,12 @@ def _encode_text_to_pairs(
 ) -> list[tuple[int, int]]:
     """Encode text to pairs."""
     tokens = tokenizer.encode(text, add_bos=add_bos_eos, add_eos=add_bos_eos)
-    if 200054 in tokens and tokenizer.token_to_id("<|unused_200054|>") == 200054:
-        raise InvalidSampleError("reserved image ID 200054 in pretrain text")
+    if 200054 in tokens:
+        # TorchTitan exposes point lookup directly. Grain text processors
+        # keep it on the encoder, where this ID can also be ordinary text.
+        lookup = getattr(tokenizer, "token_to_id", None) or tokenizer.encoder.token_to_id
+        if lookup("<|unused_200054|>") == 200054:
+            raise InvalidSampleError("reserved image ID 200054 in pretrain text")
     return [(t, t) for t in tokens]
 
 
@@ -53,9 +57,16 @@ class MessagesSettings:
     image_budget: ImageBudgetConfig | None
     spatial_merge_size: int | None
     mini: bool
-    full_sample_limit: int
+    seq_len: int | None
     history_policy: object | None
     strict: bool
+
+    @property
+    def full_sample_limit(self) -> int:
+        if self.seq_len is None:
+            raise ValueError("Image admission has no sequence length for message encoding")
+        # The final rendered token is a prediction target only, for every SFT family.
+        return self.seq_len + 1
 
     def rejection_reason(self, encoded, *, replay: bool = False) -> str | None:
         """Check complete SFT samples before either worker path packs them."""
@@ -72,7 +83,7 @@ class MessagesSettings:
         return None
 
 
-def _messages_settings(stream_cfg: StreamConfig, seq_len: int, *, strict: bool) -> MessagesSettings:
+def _messages_settings(stream_cfg: StreamConfig, seq_len: int | None, *, strict: bool) -> MessagesSettings:
     mask = getattr(stream_cfg, "message_mask", None)
     messages_key = stream_cfg.messages_key
     max_turns = getattr(stream_cfg, "max_turns", None)
@@ -107,8 +118,7 @@ def _messages_settings(stream_cfg: StreamConfig, seq_len: int, *, strict: bool) 
         image_budget=image_budget,
         spatial_merge_size=spatial_merge_size,
         mini=family == "inkling2_loop",
-        # The final rendered token is a prediction target only, for every SFT family.
-        full_sample_limit=seq_len + 1,
+        seq_len=seq_len,
         history_policy=history_policy,
         strict=strict,
     )

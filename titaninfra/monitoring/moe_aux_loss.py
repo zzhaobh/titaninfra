@@ -25,6 +25,58 @@ from titaninfra.monitoring._moe_aux_compute import (
 logger = logging.getLogger(__name__)
 
 
+def verify_grain_aux(model, train, spec, *, check_router) -> None:
+    """Check the transformed decoder against the per-layer hook and checkpoint layouts."""
+    from torchtitan.models.common.attention import FlexInnerAttention, MLAAttention
+    from torchtitan.models.common.moe import MoE
+
+    from titaninfra.config._execution import validate_grain_aux
+    from titaninfra.config._pipeline import routed_tokens_per_rank
+    from titaninfra.models._tt_compat import validate_expert_dispatchers
+
+    validate_grain_aux(model, train)
+    if getattr(spec, "mtp_layers", None) or getattr(spec, "num_mtp_layers", 0):
+        raise ValueError("Grain model.moe_aux_loss_coeff requires a decoder without MTP")
+    validate_expert_dispatchers(
+        spec, model.ep_backend, ep=model.ep, tp=model.tp,
+        capacity=routed_tokens_per_rank(train.local_batch_size * train.seq_len, cp=model.cp, tp=model.tp),
+    )
+    routers = set()
+    hash_routing = False
+    for index, layer in enumerate(spec.layers):
+        ff = layer.feed_forward
+        if not isinstance(ff, MoE.Config):
+            if hasattr(ff, "router"):
+                raise ValueError(f"Unverified router at layers.{index}.feed_forward")
+            continue
+        router = ff.router
+        if router.aux_loss is not None:
+            raise ValueError("model.moe_aux_loss_coeff would duplicate the native router auxiliary loss")
+        if getattr(router, "n_hash_layers", 0):
+            hash_routing = True
+        if not 0 < router.top_k <= ff.num_experts:
+            raise ValueError(f"Invalid top_k at layers.{index}.feed_forward.router")
+        check_router(f"layers.{index}.feed_forward", ff, ff.num_experts, router.top_k)
+        routers.add(id(router))
+    # Each hook holds one observation until CE consumes it. Extra branches
+    # or a shared router could silently drop one document's routing graph.
+    if not routers or len(routers) != sum(1 for _ in spec.traverse(MoE.Config)):
+        raise ValueError("Grain model.moe_aux_loss_coeff requires distinct decoder-layer MoE routers")
+    if hash_routing:
+        # AdamW binds the physical tid2eid buffers during checkpoint setup.
+        # Only the native decoder can consume those IDs with packed positions.
+        from titaninfra.models.deepseek_v4._grain import verify_hash_decoder
+
+        verify_hash_decoder(model, train, spec)
+        return
+    # The position resets used by the loss must still delimit attention
+    # after model transforms. The native MLA wrapper delegates to Flex.
+    for layer in spec.layers:
+        inner = layer.attention.inner_attention
+        if not isinstance(inner, MLAAttention.Config) or type(inner.inner_attention) is not FlexInnerAttention.Config:
+            raise ValueError("Grain per-document routing requires document-causal MLA with native Flex")
+
+
 class MoEAuxLossPlugin:
     def __init__(
         self,

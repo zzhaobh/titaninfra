@@ -9,8 +9,14 @@
 from dataclasses import dataclass
 
 import torch
+from torchtitan.models.common.activation import SiTUGLU
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.tools.utils import set_default_dtype
+
+
+def expert_activation() -> SiTUGLU.Config:
+    """Create an independent activation spec for each physical projection."""
+    return SiTUGLU.Config(beta=4.0, linear_beta=25.0)
 
 
 class Inkling2RouterGate(HiMidLoLinear):

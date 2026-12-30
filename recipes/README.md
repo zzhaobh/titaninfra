@@ -5,19 +5,21 @@ allocation. Each recipe ends with a direct call to the trainer under a main
 guard. You can also import the objects to inspect them on CPU after
 [installation](../README.md#installation).
 
-Import all configuration types from `titaninfra.config`. Your IDE can show the available fields and jump to their definitions. Use `Trainer` from `titaninfra` for stream training and `RLTrainer` from `titaninfra.rl` for GRPO.
+Import configuration types from `titaninfra.config` and trainers from `titaninfra`. Use `OfflineTrainer(model=model, train=train, streams=streams).run()` for offline training and `RLTrainer(config, ...).run()` for GRPO. Your IDE can show the available fields and jump to their definitions.
 
 | Stage | Python entry point | Configuration |
 | --- | --- | --- |
-| Continued pretraining | [pretrain.py](inkling2_mini/pretrain.py) | Text streams, exact budgets and AdamW |
-| Text and image SFT | [sft.py](inkling2_mini/sft.py) | Complete conversations, cumulative budgets and frozen vision encoder |
-| Math GRPO | [grpo.py](inkling2_mini/grpo.py) | Policy, sampling, reward, colocated vLLM and diagnostics |
+| Mini pretraining and CPT | [pretrain.py](inkling2_mini/pretrain.py) | DistMuon on eight GPUs, JSONL text and exact budgets |
+| Mini text and image SFT | [sft.py](inkling2_mini/sft.py) | DistMuon on eight GPUs, Parquet conversations, cumulative budgets and frozen vision |
+| Mini text GRPO | [grpo.py](inkling2_mini/grpo.py) | DistMuon on eight GPUs, ordered expert replay and colocated vLLM |
+| Kimi-VL image SFT | [sft_dist_muon.py](kimi_vl/sft_dist_muon.py) | Four training ranks, standard EP2, frozen MoonViT and one pass over Parquet messages |
+| Kimi-VL image GRPO | [kimi_geometry3k_dist_muon.py](../examples/rl/kimi_geometry3k_dist_muon.py) | Four trainers and four generation GPUs, synchronous single-turn updates |
 | Vector GRPO template | [grpo.py](vector_environment/grpo.py) | [Position control](vector_environment/README.md), synchronous text actions and dedicated environment devices |
 
 ```python
 from recipes.inkling2_mini.sft import model, streams, train
 
-print(model.name, streams[0].local, train.optimizer.lr, train.ckpt_interval)
+print(model.name, streams[0].local, train.optimizer.muon_lr, train.optimizer.lr, train.ckpt_interval)
 ```
 
 Read [Inkling-2-Mini](inkling2_mini/README.md) or the

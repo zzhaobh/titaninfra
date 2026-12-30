@@ -78,6 +78,7 @@ from titaninfra.rl.types import (
     TokenProvenance,
     WeightVerification,
 )
+from titaninfra.rl.vision import RenderedImage, placeholder_ranges, prepare_images
 
 __all__ = [
     "ControllerStateError",
@@ -128,9 +129,11 @@ class StepResult:
     carries groups, including failed commits, and ``None`` when the rollout
     phase produced nothing (a failure before/within rollouts).
     ``rollout_groups`` additionally retains the raw frozen groups and is
-    attached only when the caller opted in with ``include_groups=True`` (off
-    by default: the raw records are heavy and the metrics alone are usually
-    enough). Both fields are trailing backward-compatible defaults.
+    attached on request or when Lance recording needs the resolved rows.
+    With Lance enabled, ``lance_admitted`` holds the final trainer selection
+    (empty tuple for an empty selection, None before classification).
+    ``lance_rejections`` follows raw group and sibling order, with None in
+    admitted slots. Neither field implies the optimizer update committed.
 
     ``training_metrics`` is the JSON-safe manifest of the optimizer step the
     trainer actually ran — filled on the COMMITTED result and, when the
@@ -173,6 +176,9 @@ class StepResult:
     checkpoint_saved: bool | None = field(default=None, kw_only=True)
     trained_version: int | None = field(default=None, kw_only=True)
     published_version: int | None = field(default=None, kw_only=True)
+    lance_admitted: tuple[RolloutGroup, ...] | None = field(default=None, kw_only=True, repr=False)
+    lance_columns: tuple[dict, ...] | None = field(default=None, kw_only=True, repr=False)
+    lance_rejections: tuple[tuple[str | None, ...], ...] | None = field(default=None, kw_only=True, repr=False)
     rollout_metrics: dict | None = None
     rollout_groups: tuple[RolloutGroup, ...] | None = None
     training_metrics: dict | None = None
@@ -202,6 +208,15 @@ class _BatchSelection:
     excluded: int
     excluded_by_reason: dict[str, int]
     length_metrics: dict[str, int | float] = field(default_factory=dict)
+    lance_rejections: tuple[tuple[str | None, ...], ...] | None = None
+
+    def attach(self, result: StepResult, groups: Sequence[RolloutGroup], *, include_groups: bool) -> StepResult:
+        return _attach_rollout_evidence(
+            result, groups, include_groups=include_groups,
+            excluded_by_reason=self.excluded_by_reason, length_metrics=self.length_metrics,
+            lance_admitted=self.admitted if self.lance_rejections is not None else None,
+            lance_rejections=self.lance_rejections,
+        )
 
 
 def _environment_seconds(intervals: Sequence[tuple[float, float]]) -> float:
@@ -237,6 +252,37 @@ def _is_gae_arm(algorithm: Any) -> bool:
         isinstance(algorithm, PPOConfig)
         and algorithm.advantage_estimator == "gae"
     )
+
+
+def _has_rollout_images(group: RolloutGroup) -> bool:
+    return any(turn.images for rollout in group.rollouts for turn in rollout.turns)
+
+
+def _validate_stream_images(group: RolloutGroup, source: tuple[RenderedImage, ...]) -> None:
+    """Bind each single-turn image reply to the original prompt before dispatch."""
+    if not source:
+        if _has_rollout_images(group):
+            raise ValueError("stream returned images without source images")
+        return
+    prompt = None
+    for rollout in group.rollouts:
+        if not rollout.turns and (rollout.is_truncated or not rollout.status.is_trainable):
+            continue  # A rejected prompt or failed request can have no response.
+        if len(rollout.turns) != 1:
+            raise ValueError("streamed image replies require a single turn")
+        (turn,) = rollout.turns
+        if turn.images != source:
+            raise ValueError("streamed reply differs from the source image bytes, grid or order")
+        if turn.completion.routed_experts is not None:
+            raise ValueError("Kimi image streaming does not support routed experts")
+        if prompt is None:
+            prompt = turn.prompt_token_ids
+            try:
+                placeholder_ranges(prompt, source)
+            except ValueError as exc:
+                raise ValueError(f"invalid image placeholders for streamed group {group.group_id!r}") from exc
+        elif turn.prompt_token_ids != prompt:
+            raise ValueError("streamed image sibling prompts differ")
 
 
 def _validate_evaluation_samples(samples: Sequence[Sample], count: int) -> list[Sample]:
@@ -315,6 +361,8 @@ def _attach_rollout_evidence(
     include_groups: bool,
     excluded_by_reason: dict[str, int],
     length_metrics: dict[str, int | float] | None = None,
+    lance_admitted: tuple[RolloutGroup, ...] | None = None,
+    lance_rejections: tuple[tuple[str | None, ...], ...] | None = None,
 ) -> StepResult:
     """Attach the diagnostics evidence of already-resolved groups.
 
@@ -331,7 +379,9 @@ def _attach_rollout_evidence(
     return replace(
         result,
         rollout_metrics=metrics,
-        rollout_groups=tuple(groups) if include_groups else None,
+        rollout_groups=tuple(groups) if include_groups or lance_rejections is not None else None,
+        lance_admitted=lance_admitted,
+        lance_rejections=lance_rejections,
     )
 
 
@@ -485,6 +535,7 @@ class SyncController:
         self._algorithm = algorithm
         self._stream_training = stream_training
         self._publication_check = publication_check
+        self._lance_admission = False
         self._version = _initial_int(state, "policy_version")
         self._dispatch_cost: DispatchCost | None = None
         self._early_dispatch = self._new_early_dispatch()
@@ -505,6 +556,10 @@ class SyncController:
         # lookahead rollout incrementing _step_serial cannot leak into the
         # committing batch's durable barrier.
         self._committing_batch_serial: int | None = None
+
+    def enable_lance_admission(self) -> None:
+        """Retain resolved groups and exact admission decisions from the first draw."""
+        self._lance_admission = True
 
     def _new_early_dispatch(self) -> EarlyDispatch | None:
         config = self._stream_training
@@ -719,7 +774,7 @@ class SyncController:
         except Exception as exc:
             logger.exception("freeze-policy probe failed; failing diagnostic")
             self._failed = True
-            return _attach_rollout_evidence(
+            return selection.attach(
                 StepResult(
                     RunState.FAILED,
                     self._version,
@@ -732,10 +787,8 @@ class SyncController:
                 ),
                 groups,
                 include_groups=include_groups,
-                excluded_by_reason=selection.excluded_by_reason,
-                length_metrics=selection.length_metrics,
             )
-        return _attach_rollout_evidence(
+        return selection.attach(
             StepResult(
                 RunState.COMMITTED,
                 self._version,
@@ -748,8 +801,6 @@ class SyncController:
             ),
             groups,
             include_groups=include_groups,
-            excluded_by_reason=selection.excluded_by_reason,
-            length_metrics=selection.length_metrics,
         )
 
     async def commit_saved_groups(self, groups: Sequence[RolloutGroup]) -> StepResult:
@@ -775,6 +826,9 @@ class SyncController:
                     "saved groups must be RolloutGroup records, "
                     f"got {type(group).__name__}"
                 )
+            if self._stream_training is not None and _has_rollout_images(group):
+                self._failed = True
+                raise ValueError("streamed image replay requires source samples through run_step")
         self._sync_step_active = True
         try:
             return await self._commit_groups(saved)
@@ -816,6 +870,11 @@ class SyncController:
         # failure aborts the rollout phase immediately so no sample is
         # silently dropped or retried.
         options = {} if request_seed is None else {"request_seed": request_seed}
+        source_images = None
+        if self._stream_training is not None and not self._evaluation_active:
+            # Snapshot before handing the sample's mutable message blocks to
+            # the rollout service. Use the same normalization as KimiVLRenderer.
+            source_images = prepare_images([dict(message) for message in sample.messages])
         try:
             group = await self._rollout_service.run_group(sample, group_id, group_size, version, **options)
         except RolloutPolicyError as exc:
@@ -851,6 +910,8 @@ class SyncController:
                 f"rollout group {group.group_id!r}, sample {sample.sample_id!r}: "
                 f"received {len(group.rollouts)}, expected group_size={group_size}"
             )
+        if source_images is not None:
+            _validate_stream_images(group, source_images)
         return group
 
     async def _rollout_groups(
@@ -987,6 +1048,7 @@ class SyncController:
         )
         self._failed = True
         logger.error("%s", error)
+        reason = "all_infra_failure" if failed == total else "infra_abort"
         return _attach_rollout_evidence(
             StepResult(
                 RunState.FAILED, self._version, 0, total, 0, False, error,
@@ -994,7 +1056,8 @@ class SyncController:
             ),
             groups,
             include_groups=include_groups,
-            excluded_by_reason={"all_infra_failure" if failed == total else "infra_abort": total},
+            excluded_by_reason={reason: total},
+            lance_rejections=tuple((reason,) * len(g.rollouts) for g in groups) if self._lance_admission else None,
         )
 
     def _classify(self, groups: Sequence[RolloutGroup]) -> _BatchSelection:
@@ -1020,16 +1083,29 @@ class SyncController:
         }
         trainable: list[RolloutGroup] = []
         views: list[RolloutGroup] = []
+        # Record decisions at their actual gates. Replaying the estimator on a
+        # subset would lose PPO batch context and can change its decision.
+        rows: list[list[str | None]] | None = [] if self._lance_admission else None
+        estimator_rows: list[list[str | None]] | None = [] if self._lance_admission else None
         for group in groups:
             indices = group.candidate_indices
             candidate_set = set(indices)
+            row: list[str | None] | None = None
+            if rows is not None:
+                row = [None] * len(group.rollouts)
+                rows.append(row)
             for index, rollout in enumerate(group.rollouts):
                 if rollout.has_length_finish:
-                    reasons["length"] += 1
+                    reason = "length"
                 elif rollout.status.is_truncated or rollout.status is RolloutStatus.FIRST_PROMPT_TOO_LONG:
-                    reasons["budget_cutoff"] += 1
+                    reason = "budget_cutoff"
                 elif index not in candidate_set:
-                    reasons["group_status"] += 1
+                    reason = "group_status"
+                else:
+                    continue
+                reasons[reason] += 1
+                if row is not None:
+                    row[index] = reason
             has_group_fault = any(
                 not rollout.status.is_trainable
                 and rollout.status
@@ -1039,18 +1115,24 @@ class SyncController:
                 }
                 for rollout in group.rollouts
             )
-            if not indices or has_group_fault:
-                reasons["group_status"] += len(indices)
-                continue
-            candidates = tuple(group.rollouts[i] for i in indices)
-            if any(r.reward is None for r in candidates):
-                reasons["group_missing_reward"] += len(indices)
-                continue
-            if gae_arm and not all(_has_behavior_tokens(r) for r in candidates):
-                reasons["group_missing_behavior"] += len(indices)
+            candidates = () if has_group_fault else tuple(group.rollouts[i] for i in indices)
+            group_reason = None
+            if not candidates:
+                group_reason = "group_status"
+            elif any(r.reward is None for r in candidates):
+                group_reason = "group_missing_reward"
+            elif gae_arm and not all(_has_behavior_tokens(r) for r in candidates):
+                group_reason = "group_missing_behavior"
+            if group_reason is not None:
+                reasons[group_reason] += len(indices)
+                if row is not None:
+                    for index in indices:
+                        row[index] = group_reason
                 continue
             trainable.append(group)
             if not gae_arm:
+                if estimator_rows is not None and row is not None:
+                    estimator_rows.append(row)
                 # This compact view never crosses the trainer boundary.
                 views.append(
                     group if len(indices) == len(group.rollouts)
@@ -1063,12 +1145,16 @@ class SyncController:
         else:
             admitted = []
             estimates = advantages_for_groups(views, self._algorithm, length_metrics=length_metrics) if views else ()
-            for group, values in zip(trainable, estimates, strict=True):
+            for position, (group, values) in enumerate(zip(trainable, estimates, strict=True)):
                 if values is None:
                     # PPO may use batch-wide centering. Attribute a flat group
                     # only if the estimator really excluded it.
                     scores = {group.rollouts[i].reward.reward for i in group.candidate_indices}
-                    reasons["zero_variance" if len(scores) == 1 else "no_advantage"] += len(group.candidate_indices)
+                    reason = "zero_variance" if len(scores) == 1 else "no_advantage"
+                    reasons[reason] += len(group.candidate_indices)
+                    if estimator_rows is not None:
+                        for index in group.candidate_indices:
+                            estimator_rows[position][index] = reason
                     continue
                 aligned: list[float | None] = [None] * len(group.rollouts)
                 for index, advantage in zip(group.candidate_indices, values, strict=True):
@@ -1076,7 +1162,10 @@ class SyncController:
                 admitted.append(replace(group, advantages=tuple(aligned)))
 
         accepted = sum(len(group.candidate_indices) for group in admitted)
-        return _BatchSelection(tuple(admitted), accepted, slots - accepted, reasons, length_metrics)
+        return _BatchSelection(
+            tuple(admitted), accepted, slots - accepted, reasons, length_metrics,
+            lance_rejections=tuple(map(tuple, rows)) if rows is not None else None,
+        )
 
     def _barrier_step_serial(self) -> int:
         """The step serial stamped into the committed-barrier snapshot.
@@ -1142,7 +1231,7 @@ class SyncController:
 
     async def _train_admitted(
         self, admitted: Sequence[RolloutGroup]
-    ) -> tuple[int, dict[str, Any] | None]:
+    ) -> tuple[int, dict[str, Any] | None, tuple[dict, ...] | None]:
         """Run the admitted batch through the trainer seam, structurally.
 
         Prefers ``train_with_metrics`` and validates the returned record
@@ -1184,9 +1273,9 @@ class SyncController:
         expected = self._version + 1
         if type(policy_version) is not int or policy_version != expected:
             raise RuntimeError(f"trainer train expected policy_version {expected}, got {policy_version!r}")
-        return policy_version, None
+        return policy_version, None, None
 
-    def _training_receipt(self, result: Any, method: str) -> tuple[int, dict[str, Any] | None]:
+    def _training_receipt(self, result: Any, method: str) -> tuple[int, dict[str, Any] | None, tuple[dict, ...] | None]:
         policy_version = getattr(result, "policy_version", None)
         manifest = getattr(result, "metrics", None)
         expected = self._version + 1
@@ -1197,7 +1286,8 @@ class SyncController:
                 "trainer train_with_metrics metrics must be a mapping or None, "
                 f"got {type(manifest).__name__}"
             )
-        return policy_version, (dict(manifest) if manifest is not None else None)
+        columns = getattr(result, "lance_columns", None) if self._lance_admission else None
+        return policy_version, (dict(manifest) if manifest is not None else None), columns
 
     async def _commit_groups(
         self,
@@ -1243,6 +1333,7 @@ class SyncController:
                     data_cursor=candidate_cursor,
                     totals=candidate_totals,
                     optimizer_updated=False,
+                    force_checkpoint=force_checkpoint,
                 )
             except asyncio.CancelledError:
                 self._failed = True
@@ -1250,7 +1341,7 @@ class SyncController:
             except Exception as exc:
                 logger.exception("empty-step checkpoint failed; failing step")
                 self._failed = True
-                return _attach_rollout_evidence(
+                return selection.attach(
                     StepResult(
                         RunState.FAILED,
                         self._version,
@@ -1263,15 +1354,13 @@ class SyncController:
                     ),
                     groups,
                     include_groups=include_groups,
-                    excluded_by_reason=selection.excluded_by_reason,
-                    length_metrics=selection.length_metrics,
                 )
             self._data_cursor = candidate_cursor
             self._totals = candidate_totals
             if isinstance(self._early_dispatch, AdaptiveDispatch) and not self._early_dispatch.task:
                 # Empty draws have no timing sample. Clear their readiness progress.
                 self._early_dispatch = self._new_early_dispatch()
-            return _attach_rollout_evidence(
+            return selection.attach(
                 StepResult(
                     RunState.COMMITTED,
                     self._version,
@@ -1286,8 +1375,6 @@ class SyncController:
                 ),
                 groups,
                 include_groups=include_groups,
-                excluded_by_reason=selection.excluded_by_reason,
-                length_metrics=selection.length_metrics,
             )
         # The manifest is captured by the first train call; every later
         # failure path (pause/publish/verify/probe/checkpoint, or a train
@@ -1297,6 +1384,7 @@ class SyncController:
         # (verify/probe/checkpoint) still carries it; a death before the
         # receipt leaves it None.
         training_metrics: dict[str, Any] | None = None
+        columns = None
         weight_ulp_metrics: dict[str, Any] | None = None
         try:
             # The phase interpreter executes this schedule's weight-swap
@@ -1315,7 +1403,7 @@ class SyncController:
                 phase_start = time.monotonic()
                 if phase == "train":
                     dispatch = self._early_dispatch
-                    new_version, training_metrics = await self._train_admitted(selection.admitted)
+                    new_version, training_metrics, columns = await self._train_admitted(selection.admitted)
                     if isinstance(dispatch, AdaptiveDispatch):
                         training_metrics = {
                             **(training_metrics or {}),
@@ -1402,7 +1490,7 @@ class SyncController:
             # The resolved groups — the training manifest the optimizer step
             # really produced, and the publish ULP evidence when a receipt
             # already existed — stay observable on the FAILED result.
-            return _attach_rollout_evidence(
+            return selection.attach(
                 StepResult(
                     RunState.FAILED,
                     self._version,
@@ -1419,8 +1507,6 @@ class SyncController:
                 ),
                 groups,
                 include_groups=include_groups,
-                excluded_by_reason=selection.excluded_by_reason,
-                length_metrics=selection.length_metrics,
             )
         self._version = new_version
         if self._stream_training is not None and self._stream_training.dispatch == "adaptive":
@@ -1430,7 +1516,7 @@ class SyncController:
             self._early_dispatch = self._new_early_dispatch()
         self._data_cursor = candidate_cursor
         self._totals = candidate_totals
-        return _attach_rollout_evidence(
+        return selection.attach(
             StepResult(
                 RunState.COMMITTED,
                 self._version,
@@ -1447,10 +1533,9 @@ class SyncController:
                 published_version=published_version,
                 checkpoint_saved=saved,
                 training_metrics=training_metrics,
+                lance_columns=columns,
                 weight_ulp_metrics=weight_ulp_metrics,
             ),
             groups,
             include_groups=include_groups,
-            excluded_by_reason=selection.excluded_by_reason,
-            length_metrics=selection.length_metrics,
         )

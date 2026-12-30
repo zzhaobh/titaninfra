@@ -26,10 +26,10 @@ from torchtitan.models.common.nn_modules import LayerNorm
 
 # TODO: move InnerIndexer, SparseIndexerLoss and their metadata to models/common/
 # after #5863 lands; Kimi K3.1 is their second user.
-from torchtitan.models.deepseek_v4.attention import (
+from titaninfra.models.deepseek_v4.attention import (
     DeepSeekV4CompressedSparseAttentionMetadata,
 )
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
+from titaninfra.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 
 from .attention import KimiMLAAttention
 
@@ -367,6 +367,5 @@ class KimiDSAAttention(KimiMLAAttention):
         )
         gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
-        out_TD = out_THV.flatten(-2)
-        out_TD = out_TD * torch.sigmoid(gate_TD)
+        out_TD = self._apply_output_gate(out_THV, gate_TD)
         return self.wo(out_TD)

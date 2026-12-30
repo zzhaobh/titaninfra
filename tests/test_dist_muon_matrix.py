@@ -12,12 +12,232 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan.distributed.flex_shard import BlockShard, ComputeLayout, DistMuon, Owned
 from torchtitan.distributed.flex_shard import dist_muon as native
 from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import _TensorRegion
+from torchtitan.models.common.linear import GroupedLinear, Linear
 
 from tests.test_dist_muon_config import _k3_config_and_spec
+from titaninfra.models.gpt_oss.moe import GptOssGroupedLinear
 from titaninfra.optimizers import dist_muon as k3
 from titaninfra.optimizers import inkling2_dist_muon as mini
 from titaninfra.optimizers import inkling2_dist_muon_kernel as kernel
-from titaninfra.optimizers._dist_muon_matrix import ep_edp_expert_layout
+from titaninfra.optimizers._dist_muon_matrix import MatrixSpec, build_matrix_plan, ep_edp_expert_layout
+
+
+class _TextDecoder(torch.nn.Module):
+    def __init__(self, projection=torch.nn.Linear):
+        super().__init__()
+        self.tok_embeddings = torch.nn.Embedding(12, 3)
+        self.lm_head = projection(3, 12, bias=False)
+        self.enable_weight_tying = True
+        self.lm_head.weight = self.tok_embeddings.weight
+        self.norm = torch.nn.LayerNorm(3)
+        self.norm.bias.requires_grad_(False)
+        # An internal projection containing both legacy exclusion substrings.
+        self.output_gate = projection(3, 4, bias=False)
+        self.recurrent = self.output_gate
+        self.dense = torch.nn.Module()
+        self.dense.w13 = Linear.Config(in_features=3, out_features=5, num_linears=2).build()
+        self.dense.w2 = projection(5, 3, bias=False)
+        self.router = torch.nn.Module()
+        self.router.num_experts = 2
+        self.router.gate = projection(3, 2)
+        self.routed_experts = torch.nn.Module()
+        self.routed_experts.w13 = GptOssGroupedLinear.Config(
+            group_size=2, in_features=3, out_features=7, num_linears=2
+        ).build()
+        self.routed_experts.w2 = GroupedLinear.Config(group_size=2, in_features=7, out_features=3).build()
+
+
+def test_equivalent_renamed_projections_preserve_one_owner_per_parameter():
+    class RenamedProjection(torch.nn.Linear):
+        pass
+
+    class EquivalentDecoder(_TextDecoder):
+        pass
+
+    rates = {r"^(output_gate|recurrent)\.": 0.5, r"^router\.": 0.25}
+    signatures = []
+    for decoder, projection, device in (
+        (_TextDecoder, torch.nn.Linear, "meta"),
+        (EquivalentDecoder, RenamedProjection, "cpu"),
+    ):
+        with torch.device(device):
+            model = decoder(projection)
+        plan = build_matrix_plan(model, rates, muon_min_ndim_size=1)
+        assert plan.frozen == ("norm.bias",)
+        assert plan.aliases == {"lm_head.weight": "tok_embeddings.weight", "recurrent.weight": "output_gate.weight"}
+        assert plan.matrices == {
+            "output_gate.weight": MatrixSpec((4, 3), (4, 3)),
+            "dense.w13.weight": MatrixSpec((2, 5, 3), (5, 3), gate_up=True),
+            "dense.w2.weight": MatrixSpec((3, 5), (3, 5)),
+            "routed_experts.w13.weight": MatrixSpec((2, 2, 7, 3), (7, 3), expert=True, gate_up=True),
+            "routed_experts.w2.weight": MatrixSpec((2, 3, 7), (3, 7), expert=True),
+        }
+        assert {key: [name for name, _ in entries] for key, entries in plan.groups.items()} == {
+            ("muon", 0.5): ["output_gate.weight"],
+            ("muon", 1.0): [
+                "dense.w13.weight",
+                "dense.w2.weight",
+                "routed_experts.w13.weight",
+                "routed_experts.w2.weight",
+            ],
+            ("adamw", 0.25): ["router.gate.bias", "router.gate.weight"],
+            ("adamw", 1.0): ["norm.weight", "routed_experts.w13.bias", "tok_embeddings.weight"],
+        }
+        assigned = [id(p) for entries in plan.groups.values() for _, p in entries]
+        assert sorted(assigned) == sorted(id(p) for p in model.parameters() if p.requires_grad)
+        signatures.append(plan.signature())
+    assert signatures[0] == signatures[1]
+
+
+def test_matrix_signature_distinguishes_ties_freeze_rates_and_global_shapes():
+    model = _TextDecoder()
+
+    def signature(**rates):
+        return build_matrix_plan(model, rates, muon_min_ndim_size=1).signature()
+
+    expected = signature()
+    assert signature(router=0.5) != expected
+    model.recurrent = torch.nn.Linear(3, 4, bias=False)
+    assert signature() != expected
+    model.recurrent = model.output_gate
+    assert signature() == expected
+    model.norm.bias = torch.nn.Parameter(torch.empty(6), requires_grad=False)
+    assert signature() != expected
+    model.norm.bias = torch.nn.Parameter(torch.empty(3))
+    assert signature() != expected
+    model.norm.bias.requires_grad_(False)
+    assert signature() == expected
+    model.dense.w2 = torch.nn.Linear(6, 3)
+    with pytest.raises(ValueError, match="projection axes disagree"):
+        signature()
+
+
+@pytest.mark.parametrize("scope", ["dense", "routed_experts"])
+def test_flattening_gate_up_before_binding_is_rejected_even_below_threshold(scope):
+    model = _TextDecoder()
+    up = getattr(model, scope).w13
+    up.weight = torch.nn.Parameter(up.weight.flatten(-3, -2))
+    with pytest.raises(ValueError, match=rf"matrix split.*{scope}\.w13"):
+        build_matrix_plan(model)
+
+
+def test_global_threshold_preserves_expert_and_gate_up_axes():
+    model = _TextDecoder()
+    plan = build_matrix_plan(model, muon_min_ndim_size=42)
+    assert set(plan.matrices) == {"routed_experts.w13.weight", "routed_experts.w2.weight"}
+    assert plan.matrices["routed_experts.w2.weight"].matrix_shape == (3, 7)
+    assert not build_matrix_plan(model, muon_min_ndim_size=85).matrices
+
+
+def test_legacy_selector_and_preflight_keep_the_original_gate_up_ownership():
+    from titaninfra.optimizers import _muon_selector, inkling2_dist_muon_preflight, mixed_optimizer
+
+    assert mixed_optimizer._uses_muon is inkling2_dist_muon_preflight._uses_muon is _muon_selector._uses_muon
+    model = _TextDecoder()
+    legacy, _ = mixed_optimizer._classify_params(model, min_ndim_size=1)
+    legacy_ids = {id(parameter) for parameter in legacy}
+    assert id(model.dense.w13.weight) not in legacy_ids
+    assert id(model.output_gate.weight) not in legacy_ids
+    assert id(model.routed_experts.w13.weight) in legacy_ids
+    assert id(model.router.gate.weight) not in legacy_ids
+    current = build_matrix_plan(model, muon_min_ndim_size=1)
+    assert {"dense.w13.weight", "output_gate.weight", "routed_experts.w13.weight"} <= current.matrices.keys()
+    assert "router.gate.weight" not in current.matrices
+
+
+def test_ambiguous_duplicate_and_missing_ownership_are_rejected():
+    model = _TextDecoder()
+    with pytest.raises(ValueError, match="Conflicting DistMuon LR for shared parameter"):
+        build_matrix_plan(model, {"recurrent": 0.5})
+    with pytest.raises(ValueError, match="matched no trainable"):
+        build_matrix_plan(model, {r"norm\.bias": 0.5})
+    model.linear = torch.nn.Linear(3, 12, bias=False)
+    model.linear.weight = model.lm_head.weight
+    with pytest.raises(ValueError, match="Conflicting DistMuon ownership"):
+        build_matrix_plan(model)
+    del model.linear
+    model._checkpoint_wrapped_module = torch.nn.Module()
+    model._checkpoint_wrapped_module.norm = torch.nn.LayerNorm(3)
+    with pytest.raises(ValueError, match="Duplicate DistMuon parameter FQN"):
+        build_matrix_plan(model)
+    del model._checkpoint_wrapped_module
+    model.unclaimed = torch.nn.Parameter(torch.empty(3, 3))
+    with pytest.raises(ValueError, match="Missing DistMuon ownership.*unclaimed"):
+        build_matrix_plan(model)
+    model.unclaimed.requires_grad_(False)
+    assert "unclaimed" in build_matrix_plan(model).frozen
+
+
+def test_text_plan_rejects_changed_tie_or_router_and_specialized_attention():
+    model = _TextDecoder()
+    model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
+    with pytest.raises(ValueError, match="tied"):
+        build_matrix_plan(model)
+    model.lm_head.weight = model.tok_embeddings.weight
+    model.router.num_experts = 3
+    with pytest.raises(ValueError, match="router"):
+        build_matrix_plan(model)
+    _, spec = _k3_config_and_spec()
+    with torch.device("meta"):
+        for index in (0, 3):
+            attention = spec.layers[index].attention.build()
+            with pytest.raises(ValueError, match="MLA/KDA"):
+                build_matrix_plan(attention)
+
+
+def test_tap_fusion_and_lookup_are_not_matrix_updates_even_without_a_size_cutoff():
+    from tests.test_mtp_matrix import _decoder
+
+    model = _decoder()
+    plan = build_matrix_plan(model, muon_min_ndim_size=1)
+    expected = {
+        "markov_head.rnn_proj.weight": (192, 256),
+        "markov_head.hidden_out.weight": (64, 64),
+    }
+    for index in range(3):
+        for field, shape in (
+            ("self_attn.q_proj", (128, 64)),
+            ("self_attn.o_proj", (64, 128)),
+            ("self_attn.k_proj", (64, 64)),
+            ("self_attn.v_proj", (64, 64)),
+            ("self_attn.k_proj_ctx", (64, 64)),
+            ("self_attn.v_proj_ctx", (64, 64)),
+            ("mlp.gate_proj", (80, 64)),
+            ("mlp.up_proj", (80, 64)),
+            ("mlp.down_proj", (64, 80)),
+        ):
+            expected[f"layers.{index}.{field}.weight"] = shape
+    assert plan.matrices == {name: MatrixSpec(shape, shape) for name, shape in expected.items()}
+    auxiliary = dict(plan.groups["adamw", 1.0])
+    assert auxiliary.keys() == dict(model.named_parameters()).keys() - expected.keys()
+    assert auxiliary["fuse_weight"] is model.fuse_weight
+    assert auxiliary["markov_head.markov_w1.weight"] is model.markov_head.markov_w1.weight
+    assert auxiliary["markov_head.rnn_proj.bias"] is model.markov_head.rnn_proj.bias
+    assert auxiliary["norm.weight"] is model.norm.weight
+
+
+@pytest.mark.parametrize("broken", ["rnn_proj", "hidden_out", "lookup", "fusion"])
+def test_tap_fusion_rejects_inconsistent_recurrent_roles_before_threshold(broken):
+    from tests.test_mtp_matrix import _decoder
+
+    model = _decoder()
+    if broken == "rnn_proj":
+        model.markov_head.rnn_proj = torch.nn.Linear(256, 128)
+    elif broken == "hidden_out":
+        model.markov_head.hidden_out = torch.nn.Linear(63, 64)
+    elif broken == "lookup":
+        model.markov_head.markov_w1 = torch.nn.Embedding(96, 32)
+    else:
+        model.fuse_weight = torch.nn.Parameter(torch.zeros(4, 3))
+    with pytest.raises(ValueError, match=broken):
+        build_matrix_plan(model, muon_min_ndim_size=10**7)
+
+
+def test_unrelated_fuse_weight_is_still_unclassified():
+    model = torch.nn.Module()
+    model.fuse_weight = torch.nn.Parameter(torch.ones(3, 4))
+    with pytest.raises(ValueError, match="Missing DistMuon ownership.*fuse_weight"):
+        build_matrix_plan(model)
 
 
 def test_expert_partition_order_and_model_specific_axes():
@@ -120,6 +340,20 @@ def ep_mesh():
         dist.destroy_process_group()
 
 
+def test_replicated_admission_cannot_bypass_the_storage_mesh(ep_mesh):
+    from titaninfra.optimizers._matrix_update import matrix_factory
+
+    model = torch.nn.Linear(64, 64)
+    plan = build_matrix_plan(model)
+    with pytest.raises(ValueError, match="DP shard mesh"):
+        matrix_factory(plan, None)
+    with pytest.raises(ValueError, match="gradient group"):
+        matrix_factory(plan, SimpleNamespace(ep=1), replicated_group=dist.group.WORLD)
+    model.weight = torch.nn.Parameter(DTensor.from_local(torch.randn(16, 64), ep_mesh, [Shard(0)]))
+    with pytest.raises(ValueError, match="complete dense FP32"):
+        matrix_factory(build_matrix_plan(model), None, replicated_group=dist.group.WORLD)
+
+
 @pytest.mark.parametrize(("kind", "shape"), [("w2", (2, 7, 3)), ("w13", (2, 2, 5, 7))])
 @pytest.mark.parametrize("nesterov", [True, False])
 @torch.no_grad()
@@ -168,12 +402,11 @@ def test_native_full_matrix_writeback(ep_mesh, kind, shape, nesterov, monkeypatc
             )
         ]
         opt._direction_row_scale_by_fqn = {}
-        if cls is DistMuon:
-            opt._ns_device = None
-            opt._matrix_views_by_fqn = {
-                fqn: native._matrix_batch_views_for_regions(Shard(0), (_TensorRegion((0,) * len(shape), shape),))
-            }
-        else:
+        opt._ns_device = None
+        opt._matrix_views_by_fqn = {
+            fqn: native._matrix_batch_views_for_regions(Shard(0), (_TensorRegion((0,) * len(shape), shape),))
+        }
+        if cls is mini.Inkling2DistMuon:
             opt._contracts = {fqn: contract}
             opt._owns_dense_matrix = {}
             opt._ns_backend = "torchtitan"

@@ -406,7 +406,7 @@ def _grpo_loss_metrics_worker(rank, rendezvous):
     from titaninfra.rl.diagnostics.metrics_projection import train_scalars
     from titaninfra.rl.runtime.monarch import _TrainerServiceAdapter
     from titaninfra.rl.services.old_policy import run_tis_correction_writeback
-    from titaninfra.rl.services.trainer import TrainerService, TrainStepResult, _default_loss_config
+    from titaninfra.rl.services.trainer import RLTrainerService, TrainStepResult, _default_loss_config
 
     # Rows hold (current, old, behavior) label probabilities, advantage and original mask.
     # Rank 0 has one eligible action, rank 1 has three across two microbatches, and
@@ -488,7 +488,7 @@ def _grpo_loss_metrics_worker(rank, rendezvous):
         metrics, nonfinite, per_microbatch = combine_microbatch_scalars(microbatch_metrics)
         assert nonfinite == per_microbatch == []
         metrics[PRENORMALIZED_KEYS_METRIC] = sorted(metrics)
-        TrainerService._extract_batch_metrics(None, corrected, metrics, nonfinite)
+        RLTrainerService._extract_batch_metrics(None, corrected, metrics, nonfinite)
         assert metrics["loss/mean"] == pytest.approx(sum(expected_terms[rank]) / 4, abs=1e-6)
 
         rank_results = [None] * world_size

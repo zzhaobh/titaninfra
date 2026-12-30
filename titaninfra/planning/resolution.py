@@ -1,14 +1,14 @@
 """On-demand inspection of one preflight candidate and one worker's existing receipts.
 
 No monitoring hooks, engine imports or asset reads. A Grain target counts
-logical input tokens, even if the actual packed update rounds to a whole row.
+logical input tokens. Packed updates may round to whole rows or groups.
 Group rates are optimizer rates before any matrix-dependent Muon scaling.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -20,16 +20,30 @@ from .kernel_overrides import (
 )
 
 if TYPE_CHECKING:
-    from titaninfra.config import CompileCacheConfig, ModelConfig, RLConfig, TrainConfig
-    from titaninfra.config._execution import Execution
+    from titaninfra.config import CompileCacheConfig, ModelConfig, RLConfig, StreamConfig, TrainConfig
+    from titaninfra.config._decoder import DistMuonLayout
+    from titaninfra.config._dist_muon import ResolvedDistMuon
+    from titaninfra.config._execution import Execution, GraphMode
     from titaninfra.config._rl_numerics import ResolvedNumerics
+    from titaninfra.config.optimizer import DistMuonBackend
 
+    from .inputs import RLUpdateTarget, RolloutCapacity
     from .plan import Candidate
 
 type InputMode = Literal["streaming", "full_preload", "rollout"]
 type BatchUnit = Literal["input_tokens", "rows", "rollout_slots"]
-type GroupRole = Literal["standard", "value_head", "freeze", "vision_backbone", "vision_connector"]
+type GroupRole = Literal["standard", "prediction", "value_head", "freeze", "vision_backbone", "vision_connector"]
 type Leaf = Literal["AdamW", "Muon", "DistMuon", "KimiVLDistMuon", "Inkling2DistMuon", "_ForeachInkling2DistMuon"]
+
+_LEGACY_DIST_MUON_LAYOUTS = {
+    "KimiVLDistMuon": "kimi_vl",
+    "Inkling2DistMuon": "loop",
+    "_ForeachInkling2DistMuon": "loop",
+}
+_VISION_GROUPS: tuple[tuple[GroupRole, Literal["backbone", "connector"]], ...] = (
+    ("vision_backbone", "backbone"),
+    ("vision_connector", "connector"),
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -37,12 +51,15 @@ class OptimizerGroupReceipt:
     """One leaf group identified by optimizer and group index on the observed rank.
 
     Record ownership explicitly. Standard groups use their matched layer
-    rule or None for the base rate. Use value_head with rule=None for the
-    dedicated PPO critic group, and freeze with the original freeze_params
+    rule or None for the base rate. Use prediction with the same rule
+    convention for private built-in heads with an explicit MTP rate.
+    Use value_head with rule=None for the dedicated PPO critic group,
+    and freeze with the original freeze_params
     regex for a zero-rate in-memory group. Vision SFT groups use the
     declared backbone or connector role with rule=None. The pre-step audit derives
     lr/initial_lr from the group itself. Supply scheduler_lr only from a
-    separate scheduler reading.
+    separate scheduler reading. DistMuon uses one stable optimizer_type.
+    Record kernel settings only when observed on the bound optimizer.
     """
 
     optimizer_type: Leaf
@@ -54,6 +71,10 @@ class OptimizerGroupReceipt:
     actual_step_lr: float | None = None
     scheduler_lr: float | None = None
     role: GroupRole = "standard"
+    dist_muon_layout: DistMuonLayout | None = None
+    ns_backend: DistMuonBackend | None = None
+    compile_ns: bool | None = None
+    ns_dtype: Literal["bf16", "fp32"] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -91,13 +112,27 @@ class RuntimeReceipt:
     dp_shard: int | None = None
     ep: int | None = None
     data_loading: InputMode | None = None
+    # Historical manifests stored a configured cap here. Only the bound
+    # physical.worker_pools vector attests to actual Grain process counts.
     num_workers: int | None = None
+    grain_pools: Sequence[Mapping[str, Mapping[str, object]]] | None = None
+    # One rank's loader.worker_stats["cache"], kept outside the wire plan.
+    grain_cache: Mapping[str, Mapping[str, object]] | None = None
     token_target: int | None = None
     rows_per_step: int | None = None
     rollout_slots: int | None = None
     effective_loss_tokens: int | None = None
     update_step: int | None = None
     optimizer_groups: tuple[OptimizerGroupReceipt, ...] = ()
+    # Unique global parameter counts after alias, optimizer and clipping checks.
+    trainable_parameters: int | None = None
+    frozen_parameters: int | None = None
+    # Detached decoder metrics are independent of the scheduled backbone groups.
+    # Read mtp/optimizer/{adamw/lr,muon/base_lr} or the AdamW-only mtp/optimizer/lr.
+    # Only a separate check of optimizer ownership can attest independent state.
+    draft_lr: float | None = None
+    draft_muon_lr: float | None = None
+    draft_independent_state: bool | None = None
     local_compile_regions: tuple[str, ...] | None = None
     kernel_overrides: Mapping[str, object] | None = None
     compile_cost: CompileCostReceipt | None = None
@@ -126,6 +161,47 @@ class Resolution[T]:
 
 
 @dataclass(frozen=True, slots=True)
+class GrainPoolResolution:
+    """The producer's bound pool, including inline and inactive tasks."""
+
+    name: str
+    workers: int
+    cpus: tuple[int, ...]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class GrainCacheResolution:
+    """Current binding and cumulative worker counters on one rank.
+
+    Only row_hits counts delivery from the resident row pool. Offline reads
+    can populate that pool before the first row reaches the loader.
+    """
+
+    stream_id: str
+    materialization: str | None
+    materialization_reason: str | None
+    prepared_rows: int | None
+    prepared_bytes: int | None
+    row_hits: int | None
+    row_deliveries: int | None
+    row_evictions: int | None
+    hits: int | None
+    misses: int | None
+    offline_records: int | None
+    offline_rows: int | None
+    offline_media_checks: int | None
+
+    @property
+    def delivery(self) -> Literal["pending", "preload", "streaming", "mixed"]:
+        if not self.row_deliveries or self.row_hits is None:
+            return "pending"
+        if self.row_hits == 0:
+            return "streaming"
+        return "preload" if self.row_hits == self.row_deliveries else "mixed"
+
+
+@dataclass(frozen=True, slots=True)
 class GroupRate:
     """A configured rate rule, bound to a concrete group only when observed."""
 
@@ -136,6 +212,16 @@ class GroupRate:
     step_lr: Resolution[float]
     receipt: OptimizerGroupReceipt | None
     role: GroupRole = "standard"
+
+
+@dataclass(frozen=True, slots=True)
+class DraftOptimizerResolution:
+    """Private rates before matrix scaling. Rates alone cannot identify restored optimizer state."""
+
+    optimizer_type: Resolution[str]
+    lr: Resolution[float]
+    muon_lr: Resolution[float] | None
+    independent_state: Resolution[bool]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -152,9 +238,30 @@ class RLBatchResolution:
     max_candidate_groups: int | None
     local_batch_size: int
     tokens_per_microbatch_per_dp_rank: int
-    update_target: Literal["fixed_draw", "bounded_refill", "eligible_groups"]
-    optimizer_steps: int
+    update_target: RLUpdateTarget
+    optimizer_steps: int | None
     effective_loss_tokens: int | None
+    draw_limit: int | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RLExecutionResolution:
+    """Static settings for packed updates. See compilation for widths, caps and graph decisions.
+
+    Recipe sources describe the supplied config, including values set by a recipe factory.
+    The denominator spans ranks and accumulation. Only constant reduction has a known
+    numeric budget before sampling. Observed action counts belong to rl_batch.
+    """
+
+    rollout_capacity: RolloutCapacity
+    nonempty_update_groups: int | None
+    attn_mask_type: str
+    balance_packed_rows: bool
+    max_num_documents_source: Literal["default", "recipe"]
+    trim_alignment_source: Literal["default", "recipe"]
+    requested_graph: GraphMode
+    loss_reduction: Literal["token_mean", "sequence_mean", "constant"]
+    denominator: Literal["global_eligible_action_tokens", "global_nonempty_sequences"] | int
 
 
 def compile_break_even(
@@ -219,6 +326,7 @@ class CompilationResolution:
     local_compile_regions: Resolution[tuple[str, ...]]
     requested_attention_backend: str
     flex_attention_autotune: bool | None
+    requested_graph: GraphMode
     trainer_graph: Execution
     generator_enforce_eager: bool | None
     token_capacity: int
@@ -250,6 +358,19 @@ class RLNumericsResolution:
 
 
 @dataclass(frozen=True, slots=True)
+class SpeculativeResolution:
+    """Training assets and proposal source are independent of live worker support."""
+
+    training: Literal["mtp", "dspark"] | None
+    owner: Literal["target", "draft"] | None
+    raw_model_path: str | None
+    warm_start_manifest_sha256: str | None
+    generation: Literal["dspark"] | None
+    source: Literal["static", "online"] | None
+    worker_support: Resolution[bool] | None
+
+
+@dataclass(frozen=True, slots=True)
 class PlanResolution:
     nodes: int
     rank: int | None
@@ -264,19 +385,172 @@ class PlanResolution:
     ep: Resolution[int]
     learning_rates: tuple[GroupRate, ...]
     compilation: CompilationResolution
+    dist_muon: ResolvedDistMuon | None = None
     rl_batch: RLBatchResolution | None = None
     rl_numerics: RLNumericsResolution | None = None
+    rl_execution: RLExecutionResolution | None = None
+    draft_optimizer: DraftOptimizerResolution | None = None
+    speculative: SpeculativeResolution | None = None
+    trainable_parameters: Resolution[int] | None = None
+    frozen_parameters: Resolution[int] | None = None
+    grain_cache: tuple[GrainCacheResolution, ...] = ()
+    grain_pools: tuple[GrainPoolResolution, ...] = ()
+
+
+def _grain_pools(actual: RuntimeReceipt, world_size: int) -> tuple[GrainPoolResolution, ...]:
+    """Read one complete rank snapshot. The loader owns allocation and CPU placement."""
+    snapshots = actual.grain_pools
+    if snapshots is None:
+        return ()
+    if not isinstance(snapshots, (list, tuple)) or len(snapshots) != world_size:
+        raise ValueError("grain_pools requires physical.worker_pools for every trainer rank in rank order.")
+    pools = snapshots[actual.rank]
+    if not isinstance(pools, Mapping) or set(pools) != {"tokenize", "multimodal"}:
+        raise ValueError("grain_pools requires this rank's tokenize and multimodal pool receipts.")
+    result = []
+    for name in ("tokenize", "multimodal"):
+        stats = pools[name]
+        if not isinstance(stats, Mapping):
+            raise ValueError(f"grain_pools[{name!r}] requires a worker pool receipt.")
+        count = stats.get("workers")
+        cpus, reason = stats.get("cpus"), stats.get("reason")
+        if (
+            type(count) is not int or count < 0
+            or not isinstance(cpus, (list, tuple)) or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+            or count > len(cpus) or len(set(cpus)) != len(cpus)
+            or not isinstance(reason, str) or not reason.strip()
+        ):
+            raise ValueError(f"grain_pools[{name!r}] has invalid workers, cpus or reason.")
+        result.append(GrainPoolResolution(name, count, tuple(cpus), reason))
+    return tuple(result)
+
+
+def _grain_cache(
+    streams: list[StreamConfig] | None, cache: Mapping[str, Mapping[str, object]] | None,
+) -> tuple[GrainCacheResolution, ...]:
+    """Explain only explicit or observed IDs. A bundle can supply an ID at binding."""
+    if cache is None:
+        cache = {}
+    if not isinstance(cache, Mapping):
+        raise ValueError("grain_cache requires a mapping of stream IDs to worker statistics.")
+    ids = dict.fromkeys(s.stream_id for s in streams or () if s.stream_id)
+    for sid, values in cache.items():
+        if not isinstance(sid, str) or not sid.strip() or not isinstance(values, Mapping):
+            raise ValueError("grain_cache requires nonempty stream IDs and per-stream worker statistics.")
+        ids[sid] = None
+    if streams is not None and len(ids) > len(streams):
+        raise ValueError("grain_cache contains a stream ID outside the supplied training streams.")
+    return tuple(_grain_stream(sid, cache.get(sid, {})) for sid in ids)
+
+
+def _grain_stream(sid: str, stats: Mapping[str, object]) -> GrainCacheResolution:
+    def count(key: str) -> int | None:
+        value = stats.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"grain_cache[{sid!r}].{key} must be a nonnegative integer.")
+        return value
+
+    mode = stats.get("materialization")
+    reason = stats.get("materialization_reason")
+    if mode is not None and (not isinstance(mode, str) or mode not in ("preload", "streaming")):
+        raise ValueError(f"grain_cache[{sid!r}] has an invalid materialization.")
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise ValueError(f"grain_cache[{sid!r}] has an invalid materialization_reason.")
+    rows, size = count("prepared_rows"), count("prepared_bytes")
+    resident = [value > 0 for value in (rows, size) if value is not None]
+    if mode is not None:
+        resident.append(mode == "preload")
+    if any(resident) and not all(resident):
+        raise ValueError(f"grain_cache[{sid!r}] has inconsistent materialization and prepared_rows/bytes.")
+    hits, deliveries = count("row_hits"), count("row_deliveries")
+    if hits is not None and deliveries is not None and hits > deliveries:
+        raise ValueError(f"grain_cache[{sid!r}].row_hits exceeds row_deliveries.")
+    return GrainCacheResolution(
+        stream_id=sid, materialization=mode, materialization_reason=reason,
+        prepared_rows=rows, prepared_bytes=size, row_hits=hits, row_deliveries=deliveries,
+        row_evictions=count("row_evictions"), hits=count("hits"), misses=count("misses"),
+        offline_records=count("offline_records"), offline_rows=count("offline_rows"),
+        offline_media_checks=count("offline_media_checks"),
+    )
+
+
+def _training_path(train: TrainConfig, rl: RLConfig | None) -> str:
+    recipe = rl if rl is not None else train
+    prefix = "rl" if rl is not None else "train"
+    return f"{prefix}.mtp" if "mtp" in recipe.model_fields_set else f"{prefix}.speculative"
+
+
+def _speculative(train: TrainConfig, rl: RLConfig | None) -> SpeculativeResolution | None:
+    request = (rl if rl is not None else train).speculative
+    # Both spellings have already passed the same RL generator qualification.
+    serving = rl.generator.inkling2_dspark if rl is not None else None
+    if request is None and serving is None:
+        return None
+    return SpeculativeResolution(
+        training=None if request is None else "dspark" if request.detached else "mtp",
+        owner=None if request is None else "draft" if request.detached else "target",
+        raw_model_path=request.raw_model_path if request else None,
+        warm_start_manifest_sha256=request.warm_start_manifest_sha256 if request else None,
+        generation="dspark" if serving else None,
+        source=None if serving is None else "static" if serving == "factory" else "online",
+        worker_support=Resolution(True, None, "Requires a live DSpark worker receipt", None) if serving else None,
+    )
 
 
 def _compare[T](name: str, requested: T | None, resolved: T | None, source: str, observed: T | None) -> Resolution[T]:
     if observed is not None and resolved is not None:
         if isinstance(resolved, float):
-            matches = type(observed) in (float, int) and math.isclose(observed, resolved, rel_tol=1e-6)
+            matches = (type(observed) is float or type(observed) is int) and math.isclose(
+                observed, resolved, rel_tol=1e-6
+            )
         else:
             matches = type(observed) is type(resolved) and observed == resolved
         if not matches:
             raise ValueError(f"{name} observed={observed!r} differs from {resolved!r} derived from {source}.")
     return Resolution(requested, resolved, source, observed)
+
+
+def _draft_optimizer(
+    candidate: Candidate, train: TrainConfig, rl: RLConfig | None, actual: RuntimeReceipt
+) -> DraftOptimizerResolution | None:
+    mtp = (rl if rl is not None else train).speculative
+    policy = candidate.draft_optimizer
+    measured = any(
+        value is not None for value in (actual.draft_lr, actual.draft_muon_lr, actual.draft_independent_state)
+    )
+    if mtp is None or not mtp.detached:
+        if policy is not None or measured:
+            raise ValueError("Private optimizer evidence requires a detached MTP draft.")
+        return None
+    if policy is None:
+        raise ValueError("The selected candidate is missing its detached draft optimizer.")
+    if measured and actual.update_step is None:
+        raise ValueError("Draft optimizer evidence requires a one-based update_step.")
+    if measured and rl is not None and actual.recipe_sha256 is None:
+        raise ValueError("RL draft optimizer evidence requires the matching preflight recipe_sha256.")
+
+    path = _training_path(train, rl)
+    requested = mtp.lr if "lr" in mtp.model_fields_set else None
+    source = f"{path}.lr" if requested is not None else "DSparkConfig.lr default"
+    matrix = None
+    if policy.name == "DistMuon":
+        matrix = _compare("draft_muon_lr", requested, policy.muon_lr, source, actual.draft_muon_lr)
+    elif actual.draft_muon_lr is not None:
+        raise ValueError("draft_muon_lr requires a matrix optimizer for the detached draft.")
+    # A schema-1 checkpoint can retain AdamW even under a new DistMuon recipe.
+    # Only bind_draft_optimizer sees that identity. Never infer it from backbone groups.
+    origin = (
+        f"train.optimizer.name={train.optimizer.name} for fresh training. "
+        "On resume, bind_draft_optimizer must check the saved checkpoint identity."
+    )
+    return DraftOptimizerResolution(
+        optimizer_type=Resolution(None, policy.name, origin, None),
+        lr=_compare("draft_lr", requested, policy.lr, source, actual.draft_lr),
+        muon_lr=matrix,
+        independent_state=_compare(
+            "draft_independent_state", None, True, f"{path}.raw_model_path", actual.draft_independent_state
+        ),
+    )
 
 
 def _compilation(
@@ -287,6 +561,7 @@ def _compilation(
     capacity: int,
     receipt: RuntimeReceipt,
     compile_cache: CompileCacheConfig | None,
+    dist_muon: ResolvedDistMuon | None,
 ) -> CompilationResolution:
     from titaninfra.config import CompileCacheConfig
     from titaninfra.config._regions import planned_compile_regions
@@ -323,7 +598,7 @@ def _compilation(
     regions = list(expected if expected is not None else observed or ())
     if tune:
         regions.append("flex_attention_autotune")
-    if train.optimizer.name == "DistMuon" and train.optimizer.dist_muon_compile_ns:
+    if dist_muon is not None and dist_muon.compile_ns:
         regions.append("dist_muon_compile_ns")
     cost = receipt.compile_cost
     worthwhile = None
@@ -366,6 +641,7 @@ def _compilation(
         local_compile_regions=local_regions,
         requested_attention_backend=model.attn_backend,
         flex_attention_autotune=tune,
+        requested_graph=train.accelerator_graph,
         trainer_graph=execution,
         generator_enforce_eager=rl.generator.enforce_eager if rl is not None else None,
         token_capacity=capacity,
@@ -376,19 +652,27 @@ def _compilation(
 
 
 def _rates(
-    train: TrainConfig, groups: tuple[OptimizerGroupReceipt, ...], *, value_head_multiplier: float | None,
-    model: ModelConfig | None = None,
+    train: TrainConfig,
+    groups: tuple[OptimizerGroupReceipt, ...],
+    *,
+    value_head_multiplier: float | None,
+    dist_muon: ResolvedDistMuon | None,
+    rl: RLConfig | None = None,
 ) -> tuple[GroupRate, ...]:
     """Expose rate rules without guessing parameter ownership from optimizer order."""
+    from titaninfra.config.mtp import prediction_lr
+
     optimizer = train.optimizer
-    bases: list[tuple[Leaf, float, str]] = [("AdamW", optimizer.lr, "train.optimizer.lr")]
+    bases: list[tuple[Leaf, GroupRole, float, str]] = [("AdamW", "standard", optimizer.lr, "train.optimizer.lr")]
     if optimizer.name == "MuonAdamW":
-        bases.append(("Muon", optimizer.muon_lr, "train.optimizer.muon_lr"))
+        bases.append(("Muon", "standard", optimizer.muon_lr, "train.optimizer.muon_lr"))
     elif optimizer.name == "DistMuon":
-        leaf: Leaf = "DistMuon"
-        if optimizer.dist_muon_compile_ns is not None:
-            leaf = "KimiVLDistMuon" if getattr(model, "name", None) == "kimi_k2_7/Kimi-VL-A3B" else "Inkling2DistMuon"
-        bases.append((leaf, optimizer.muon_lr, "train.optimizer.muon_lr"))
+        if dist_muon is None:
+            raise ValueError("DistMuon rate inspection requires a resolved layout.")
+        optimizer = optimizer._for_layout(dist_muon.layout)
+        bases.append(("DistMuon", "standard", optimizer.muon_lr, "train.optimizer.muon_lr"))
+    elif (rate := prediction_lr((rl if rl is not None else train).speculative)) is not None:
+        bases.append(("AdamW", "prediction", rate, f"{_training_path(train, rl)}.lr"))
 
     seen = set()
     owners: dict[int, Leaf] = {}
@@ -407,29 +691,44 @@ def _rates(
                 raise ValueError(f"Invalid learning rate for optimizer group {key}.")
         if group.lr is not None and group.actual_step_lr is not None and group.lr != group.actual_step_lr:
             raise ValueError(f"Optimizer group {key} actual_step_lr differs from its pre-step lr.")
-        kind: Leaf = "Inkling2DistMuon" if group.optimizer_type == "_ForeachInkling2DistMuon" else group.optimizer_type
+        kind = group.optimizer_type
+        if legacy := _LEGACY_DIST_MUON_LAYOUTS.get(kind):
+            if dist_muon is None or dist_muon.layout != legacy:
+                raise ValueError(f"Optimizer group {key} optimizer_type={kind!r} requires layout={legacy!r}.")
+            kind = "DistMuon"
+        if kind == "DistMuon" and dist_muon is not None and optimizer.name == "DistMuon":
+            for field, expected in (
+                ("dist_muon_layout", dist_muon.layout),
+                ("ns_backend", dist_muon.ns_backend),
+                ("compile_ns", dist_muon.compile_ns),
+                ("ns_dtype", optimizer.muon_ns_dtype),
+            ):
+                _compare(f"DistMuon{key}.{field}", None, expected, "DistMuon recipe", getattr(group, field))
+        elif any(x is not None for x in (group.dist_muon_layout, group.ns_backend, group.compile_ns, group.ns_dtype)):
+            raise ValueError(f"Optimizer group {key} has DistMuon settings on a different optimizer type.")
         matched.setdefault((kind, group.role, group.rule), []).append(group)
 
     rates = []
-    for leaf, base, source in bases:
+    single_matrix_rate = dist_muon is not None and dist_muon.layout == "mla_kda"
+    for leaf, owner, base, source in bases:
         # K3's matrix optimizer owns a single LR. Layer overrides go to AdamW.
-        overrides = {} if leaf == "DistMuon" else optimizer.layer_lr_overrides or {}
-        rules: dict[tuple[GroupRole, str | None], tuple[float, str]] = {("standard", None): (1.0, source)}
+        overrides = {} if leaf == "DistMuon" and single_matrix_rate else optimizer.layer_lr_overrides or {}
+        rules: dict[tuple[GroupRole, str | None], tuple[float, str]] = {(owner, None): (1.0, source)}
         for pattern, scale in overrides.items():
-            rules["standard", pattern] = scale, f"{source} * train.optimizer.layer_lr_overrides[{pattern!r}]"
+            rules[owner, pattern] = scale, f"{source} * train.optimizer.layer_lr_overrides[{pattern!r}]"
         # Only plain AdamW and K3's AdamW side accept specific optimizer entries.
-        if leaf == "AdamW" and (
-            optimizer.name == "AdamW" or (optimizer.name == "DistMuon" and optimizer.dist_muon_compile_ns is None)
-        ):
+        if owner == "standard" and leaf == "AdamW" and (optimizer.name == "AdamW" or single_matrix_rate):
             if value_head_multiplier is not None:
                 rules["value_head", None] = value_head_multiplier, f"{source} * rl.algorithm.critic.lr_multiplier"
             if optimizer.name == "AdamW" and train.uses_grain and train.vision_training is not None:
-                for role, name in (("vision_backbone", "backbone"), ("vision_connector", "connector")):
+                for role, name in _VISION_GROUPS:
                     scale = train.vision_training.lr_multiplier_for(name, frozen_by_default=False)
                     if scale is not None:
                         rules[role, None] = scale, f"{source} * train.vision_training.{name}.lr_multiplier"
             # Grain and RL disable gradients before constructing optimizers.
-            if not train.receives_rollouts and train.data_loading == "full_preload":
+            if not train.receives_rollouts and train.data_loading == "full_preload" and any(
+                group.role == "freeze" for group in groups
+            ):
                 for pattern in train.freeze_params or ():
                     rules["freeze", pattern] = 0.0, f"train.freeze_params (pattern={pattern!r})"
         for (role, rule), (multiplier, origin) in rules.items():
@@ -522,11 +821,14 @@ def explain_candidate(
     observed: RuntimeReceipt | None,
     *,
     rl: RLConfig | None = None,
+    streams: list[StreamConfig] | None = None,
     value_head_multiplier: float | None = None,
     compile_cache: CompileCacheConfig | None = None,
     rl_numerics: ResolvedNumerics | None = None,
 ) -> PlanResolution:
     """Use the already selected grid and budget. Never re-plan on a worker's current allocation."""
+    from titaninfra.config._dist_muon import resolve_dist_muon
+
     mesh, inputs = candidate.mesh, candidate.inputs
     if mesh is None or inputs is None or candidate.execution is None:
         raise ValueError("A complete preflight candidate is required.")
@@ -541,6 +843,9 @@ def explain_candidate(
     recovery = candidate.recovery
     if recovery and recovery.receipt and actual.checkpoint_receipt not in (None, recovery.receipt):
         raise ValueError("Observed checkpoint_receipt differs from the selected Grain checkpoint.")
+    draft_only = rl is None and getattr(train.speculative, "draft_only", False)
+    if draft_only and actual.optimizer_groups:
+        raise ValueError("draft_only has no target optimizer_groups. Report private draft rates separately.")
     if actual.optimizer_groups and actual.update_step is None:
         raise ValueError("Optimizer groups require a one-based update_step.")
     if actual.update_step is not None:
@@ -552,8 +857,11 @@ def explain_candidate(
     mode: InputMode
     unit: BatchUnit
     rl_batch = None
+    rl_execution = None
     requested: int | None = train.global_batch_size
     tokens = actual.effective_loss_tokens
+    if actual.grain_cache is not None and inputs.kind != "grain":
+        raise ValueError("grain_cache requires a Grain loader.")
     if tokens is not None and (inputs.kind != "rl" or type(tokens) is not int or tokens < 0):
         raise ValueError("effective_loss_tokens requires a nonnegative integer from an RL batch.")
     if inputs.kind == "grain":
@@ -564,10 +872,37 @@ def explain_candidate(
             reason = "shared elastic Grain token target"
         elif inputs.target_source == "auto":
             reason = "trainer DP * train.local_batch_size * train.seq_len"
+            if model.num_pp_microbatches > 1:
+                reason += " * model.num_pp_microbatches"
         elif inputs.target_source == "explicit":
             reason = "train.global_batch_size * train.seq_len"
         else:
             reason = "pending saved Grain token target"
+        if inputs.budget_policy == "cumulative":
+            from titaninfra.config.data import supports_cumulative_rows
+
+            from .inputs import complete_group_layout
+
+            if train.grain_phased:
+                reason += ", calibration and main phases keep whole-row rounding"
+            elif recovery is not None or inputs.target_source == "saved":
+                reason += ", rounding follows the saved Grain cursor"
+            elif train.grain_end_policy == "strict":
+                if (
+                    streams and all(s.pack_strategy == "full_sample" for s in streams)
+                    and mesh.dp * train.local_batch_size * model.num_pp_microbatches > 1
+                ):
+                    reason += ", complete groups pending measured packed rows and finite horizon"
+            elif streams and target is not None and supports_cumulative_rows(streams, "infinite"):
+                layout = (mesh.dp, train.local_batch_size, model.num_pp_microbatches)
+                groups = complete_group_layout(
+                    layout, seq_len=train.seq_len, target=target, mode=train.grain_end_policy,
+                    budget_policy=inputs.budget_policy, record_batch_size=None,
+                )
+                if groups:
+                    reason += f", nearest complete group of {math.prod(groups)} rows with cumulative carry"
+                elif math.prod(layout) > 1:
+                    reason += ", whole rows because a full group can exceed the nominal budget"
     elif inputs.kind == "in_memory":
         mode, unit, target, measured = "full_preload", "rows", inputs.rows_per_step, actual.rows_per_step
         reason = (
@@ -576,30 +911,52 @@ def explain_candidate(
             else "train.global_batch_size"
         )
     else:
-        from titaninfra.config import AsyncConfig
+        from titaninfra.config import DrGRPOConfig
 
         from .inputs import RLInputPlan
 
-        if rl is None or not isinstance(inputs, RLInputPlan) or inputs.rollout_slots is None:
+        if (
+            rl is None
+            or not isinstance(inputs, RLInputPlan)
+            or inputs.rollout_slots is None
+            or inputs.prompt_groups is None
+            or inputs.group_size is None
+        ):
             raise ValueError("RL inspection requires the admitted rollout plan and recipe.")
         mode, unit, target, measured = "rollout", "rollout_slots", inputs.rollout_slots, actual.rollout_slots
         reason = "rl.algorithm.num_prompts_per_step * rl.algorithm.group_size"
-        if "global_batch_size" not in train.model_fields_set:
+        if "global_batch_size" in train.model_fields_set:
+            reason = f"train.global_batch_size checked against {reason}"
+        else:
             requested = None
-        group_mode = isinstance(rl.schedule, AsyncConfig) and rl.schedule.group_mode
-        prompts = rl.algorithm.num_prompts_per_step
+        algorithm = rl.algorithm
+        if isinstance(algorithm, DrGRPOConfig):
+            denominator = inputs.rollout_slots * algorithm.token_normalizer
+        elif algorithm.loss_reduction == "sequence_mean":
+            denominator = "global_nonempty_sequences"
+        else:
+            denominator = "global_eligible_action_tokens"
+        rl_execution = RLExecutionResolution(
+            rollout_capacity=inputs.rollout_capacity,
+            nonempty_update_groups=inputs.nonempty_update_groups,
+            attn_mask_type=model.attn_mask_type,
+            balance_packed_rows=rl.balance_packed_rows,
+            max_num_documents_source="recipe" if "max_num_documents" in rl.model_fields_set else "default",
+            trim_alignment_source="recipe" if "packed_trim_alignment" in rl.model_fields_set else "default",
+            requested_graph=train.accelerator_graph,
+            loss_reduction=algorithm.loss_reduction,
+            denominator=denominator,
+        )
         rl_batch = RLBatchResolution(
-            prompt_groups=prompts,
-            group_size=rl.algorithm.group_size,
+            prompt_groups=inputs.prompt_groups,
+            group_size=inputs.group_size,
             rollout_slots=inputs.rollout_slots,
-            max_candidate_groups=None if group_mode else inputs.max_candidate_groups,
+            max_candidate_groups=None if inputs.update_target == "eligible_groups" else inputs.max_candidate_groups,
             local_batch_size=train.local_batch_size,
             tokens_per_microbatch_per_dp_rank=inputs.tokens_per_microbatch_per_dp_rank,
-            update_target=(
-                "eligible_groups" if group_mode else "bounded_refill" if inputs.max_candidate_groups > prompts
-                else "fixed_draw"
-            ),
-            optimizer_steps=train.steps,
+            update_target=inputs.update_target,
+            optimizer_steps=train.steps if inputs.draw_limit is None else None,
+            draw_limit=inputs.draw_limit,
             effective_loss_tokens=tokens,
         )
     counts = (actual.token_target, actual.rows_per_step, actual.rollout_slots)
@@ -608,7 +965,6 @@ def explain_candidate(
     if measured is not None and (type(measured) is not int or measured < 1):
         raise ValueError(f"Expected positive {unit} in batch receipt.")
     explicit_mode = not train.receives_rollouts and "data_loading" in train.model_fields_set
-    explicit_workers = "num_workers" in train.model_fields_set
     mode_source = (
         "rl.train.receives_rollouts"
         if train.receives_rollouts
@@ -616,26 +972,82 @@ def explain_candidate(
         if explicit_mode
         else "streaming default"
     )
-    worker_source = "train.num_workers" if explicit_workers else f"{mode} default per trainer rank"
+    if inputs.kind == "grain" and streams and train.grain_end_policy == "strict":
+        from titaninfra.config._grain import uses_grain_record_batches
+
+        if uses_grain_record_batches(train, streams):
+            from .inputs import resolve_grain_isolation
+
+            if train.local_batch_size == 1:
+                mode_source += ", one independent record per local microbatch"
+            else:
+                _, isolation = resolve_grain_isolation(model, train)
+                mode_source += f", {isolation}"
+    if actual.num_workers is not None:
+        from titaninfra.config.train import _check_saved_worker_options
+
+        _check_saved_worker_options({"num_workers": actual.num_workers})
+    if inputs.kind == "grain":
+        pools = _grain_pools(actual, mesh.world_size)
+        bound = max((pool.workers for pool in pools), default=None)
+        workers = Resolution(None, bound, "largest bound Grain pool on this rank", bound)
+    else:
+        if actual.grain_pools is not None:
+            raise ValueError("grain_pools requires a Grain loader.")
+        pools = ()
+        if actual.num_workers:
+            raise ValueError(f"{mode} has no offline pool and requires a historical num_workers of zero.")
+        workers = Resolution(None, 0, f"{mode} has no offline pool", None)
     shard_source = "model.dp_shard" if model.dp_shard != -1 else "trainer world / (replicas * CP * TP * PP)"
+    dist_muon = None
+    if not draft_only and train.optimizer.name == "DistMuon":
+        dist_muon = resolve_dist_muon(
+            train, model, dp_shard=mesh.dp_shard,
+            saved_matrix_layout=recovery.matrix_layout if recovery is not None else None,
+        )
+    owners = candidate.ownership
+    rules = ["model.lora"] if model.lora is not None else []
+    if train.freeze_params:
+        rules.append(f"train.freeze_params={train.freeze_params!r}")
+    if train.vision_training is not None:
+        rules.append("train.vision_training")
+    if model.freeze_router:
+        rules.append("model.freeze_router")
+    if draft_only:
+        rules.append("train.speculative.draft_only")
+    source = ", ".join(rules) or "model parameters"
+    active = frozen = None
+    if owners is not None:
+        if draft_only and (not owners.draft_only or owners.trainable):
+            raise ValueError("draft_only needs a fully frozen target")
+        active, frozen = owners.trainable_parameters, owners.frozen_parameters
+    elif draft_only:
+        active = 0
+        frozen = candidate.shapes.global_parameters if candidate.shapes is not None else None
+    elif candidate.shapes is not None and candidate.shapes.lora is not None:
+        info = candidate.shapes.lora
+        active, total = info["trainable_parameters"], info["total_parameters"]
+        if type(active) is not int or type(total) is not int:
+            raise ValueError("LoRA ownership requires integer trainable and total parameter counts.")
+        frozen = total - active
+    if actual.trainable_parameters is not None or actual.frozen_parameters is not None:
+        if any(type(x) is not int or x < 0 for x in (actual.trainable_parameters, actual.frozen_parameters)):
+            raise ValueError("Ownership evidence requires both nonnegative global parameter counts.")
     return PlanResolution(
         nodes=candidate.nodes,
         rank=observed.rank if observed else None,
         update_step=actual.update_step,
         global_batch_size=_compare("global_batch_size", requested, target, reason, measured),
         rl_batch=rl_batch,
+        rl_execution=rl_execution,
         rl_numerics=_rl_numerics(rl, rl_numerics, actual),
         batch_unit=unit,
+        grain_cache=_grain_cache(streams, actual.grain_cache) if inputs.kind == "grain" else (),
         data_loading=_compare(
             "data_loading", train.data_loading if explicit_mode else None, mode, mode_source, actual.data_loading
         ),
-        num_workers=_compare(
-            "num_workers",
-            train.num_workers if explicit_workers else None,
-            train.num_workers,
-            worker_source,
-            actual.num_workers,
-        ),
+        num_workers=workers,
+        grain_pools=pools,
         dp=_compare("dp", None, mesh.dp, "dp_replicate * dp_shard", actual.dp),
         dp_replicate=_compare(
             "dp_replicate", model.dp_replicate, mesh.dp_replicate, "model.dp_replicate", actual.dp_replicate
@@ -643,8 +1055,25 @@ def explain_candidate(
         dp_shard=_compare("dp_shard", model.dp_shard, mesh.dp_shard, shard_source, actual.dp_shard),
         ep=_compare("ep", model.ep, mesh.ep, "model.ep", actual.ep),
         compilation=_compilation(
-            model, train, rl, candidate.execution,
-            inputs.tokens_per_microbatch_per_dp_rank, actual, compile_cache,
+            model,
+            train,
+            rl,
+            candidate.execution,
+            inputs.tokens_per_microbatch_per_dp_rank,
+            actual,
+            compile_cache,
+            dist_muon,
         ),
-        learning_rates=_rates(train, actual.optimizer_groups, value_head_multiplier=value_head_multiplier, model=model),
+        dist_muon=dist_muon,
+        draft_optimizer=_draft_optimizer(candidate, train, rl, actual),
+        speculative=_speculative(train, rl),
+        trainable_parameters=_compare("trainable_parameters", None, active, source, actual.trainable_parameters),
+        frozen_parameters=_compare("frozen_parameters", None, frozen, source, actual.frozen_parameters),
+        learning_rates=() if draft_only else _rates(
+            train,
+            actual.optimizer_groups,
+            value_head_multiplier=value_head_multiplier,
+            dist_muon=dist_muon,
+            rl=rl,
+        ),
     )

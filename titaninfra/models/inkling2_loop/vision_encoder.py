@@ -55,6 +55,14 @@ class InklingVisionBlock(VisionTransformerBlock):
 
     def __init__(self, config: Config):
         super().__init__(config)
+        inner = self.attn.inner_attention
+        if torch.are_deterministic_algorithms_enabled() and type(inner) is FlexInnerAttention:
+            # A cold static trace can skip bounds checks for an aligned image batch.
+            # The same batch after a shape change uses the guarded kernel and can
+            # round differently. Keep the latter path across checkpoint restarts.
+            if inner.kernel_options.get("IS_DIVISIBLE", False) is not False:
+                raise ValueError("Deterministic vision FlexAttention requires IS_DIVISIBLE=False")
+            inner.kernel_options = {**inner.kernel_options, "IS_DIVISIBLE": False}
         self.lambda_1 = nn.Parameter(torch.empty(config.attn.dim))
         self.lambda_2 = nn.Parameter(torch.empty(config.attn.dim))
 

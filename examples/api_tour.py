@@ -10,7 +10,6 @@ from pathlib import Path
 
 from titaninfra import (
     MoEHealthPlugin,
-    Trainer,
     TrainResult,
     compare_losses,
     diagnose_hf_checkpoint,
@@ -73,7 +72,6 @@ def build_config(
     """CPT requires a Qwen3 fast tokenizer with EOS and a chat template. BOS is optional."""
     model = ModelConfig(name="qwen3/8B", **MODEL_DEFAULTS)
     train = TrainConfig(
-        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=str(model_dir),
         dump_folder=str(output),
@@ -158,14 +156,16 @@ def encode_messages(tokenizer) -> None:
 
 def train(**paths: str) -> TrainResult:
     """Start CPT from the matching Qwen3-8B weights."""
+    from titaninfra import OfflineTrainer
+
     model, train_config, streams = build_config(**paths)
-    return Trainer(
+    return OfflineTrainer(
         model=model,
         train=train_config,
         streams=streams,
         hf_ckpt_path=train_config.tokenizer_path,
         task_name="api-tour-cpt",
-    )
+    ).run()
 
 
 def convert_checkpoints() -> None:

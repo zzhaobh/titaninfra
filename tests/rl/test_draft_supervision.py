@@ -4,9 +4,56 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from titaninfra.rl.draft_supervision import build_draft_targets, draft_cross_entropy
+from titaninfra.speculative.objective import (
+    depth_scale,
+    draft_cross_entropy,
+    draft_depth_loss_sums,
+    weighted_draft_depth_loss_sums,
+)
+from titaninfra.speculative.targets import DraftTargets, build_draft_targets, depth_counts
 
 _BLOCK_SIZE = 8
+
+
+def test_legacy_rl_imports_resolve_to_shared_supervision():
+    from titaninfra.rl import draft_supervision
+
+    assert draft_supervision.DraftTargets is DraftTargets
+    assert draft_supervision.build_draft_targets is build_draft_targets
+    assert draft_supervision.draft_depth_loss_sums is draft_depth_loss_sums
+    assert draft_supervision.draft_cross_entropy is draft_cross_entropy
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_selected_draft_loss_uses_shifted_candidate_weights_and_all_depths(dtype):
+    labels = torch.tensor([1, 2, 0, 1, 0, 2, 1])
+    docs = torch.tensor([0, 0, 0, 0, 0, 1, 1])
+    weights = torch.tensor([9.0, 0.25, 3.5, 0.0, 1.2, 0.3, 4.0])
+    full = build_draft_targets(labels, weights.gt(0), docs, docs, block_size=4)
+    anchors = torch.tensor([0, 5])
+    valid = full.valid_mask[anchors]
+    selected = DraftTargets(full.token_ids[anchors].masked_fill(~valid, -789), valid, depth_counts(valid))
+    assert selected.counts.tolist() == [2, 1, 0]
+    assert full.counts.tolist() == [3, 1, 0]
+
+    # An inactive candidate can be past the row tail, with unusable
+    # logits and labels. Gather valid entries before CE or indexing weights.
+    logits = torch.linspace(-1, 1, 18).reshape(2, 3, 3).to(dtype)
+    logits[~valid] = torch.nan
+    logits.requires_grad_()
+    sums = weighted_draft_depth_loss_sums(logits, selected, weights, anchors)
+    assert sums.dtype == torch.float32
+    observed = (sums / selected.counts.clamp_min(1)).sum() * depth_scale(0.3, 3, dp_degree=2)
+    first = 0.25 * F.cross_entropy(logits[0, 0].float(), labels[1])
+    first = first + 4.0 * F.cross_entropy(logits[1, 0].float(), labels[6])
+    second = 3.5 * F.cross_entropy(logits[0, 1].float(), labels[2])
+    expected = (first / 2 + second) * (0.3 * 2 / 3)
+    torch.testing.assert_close(sums, torch.stack((first, second, second.new_zeros(()))))
+    torch.testing.assert_close(observed, expected)
+    (grad,) = torch.autograd.grad(observed, logits)
+    (reference,) = torch.autograd.grad(expected, logits)
+    torch.testing.assert_close(grad, reference)
+    assert not grad[~valid].any()
 
 
 def test_anchor_is_a_sampled_label_and_block_has_seven_candidates():

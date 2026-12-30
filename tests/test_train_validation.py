@@ -246,12 +246,13 @@ def test_read_only_layer_rates_reject_invalid_inputs_before_coercion(rates):
         ("local_batch_size", 1, True),
         ("eval_steps", -1, -2),
         ("eval_steps", 1, 0),
-        ("num_workers", 0, False),
+        ("prefetch_depth", 1, 0),
+        ("prefetch_depth", 64, 65),
+        ("prefetch_depth", 2, True),
         ("steps", 1, True),
         ("log_interval", 1, 0),
         ("ckpt_interval", 1, 0),
         ("grain_checkpoint_hash_workers", 8, 9),
-        ("multimodal_worker_cpu_ratio", 0.5, float("nan")),
         ("comm_init_timeout_seconds", 1, 0),
         ("async_checkpoint", "disabled", "background"),
         ("wandb_mode", "offline", "offlien"),
@@ -294,10 +295,11 @@ def test_choice_boundaries_on_build_reload_and_override(owner, tag, field, valid
 
 
 def test_parent_rechecks_mutated_optimizer_constraints_and_rule_values():
-    preload = train(data_loading="full_preload")
-    preload.optimizer.adamw_moment_cpu_offload_fraction = 0.5
+    npu = train(use_torchtitan_npu=True)
+    assert npu.uses_grain
+    npu.optimizer.adamw_moment_cpu_offload_fraction = 0.5
     with pytest.raises(ValidationError, match="adamw_moment_cpu_offload_fraction"):
-        preload.model_copy(update={"steps": 4})
+        npu.model_copy(update={"steps": 4})
     rules = train(optimizer={"layer_lr_overrides": {"head": 1.0}})
     rules.optimizer.layer_lr_overrides["head"] = True
     with pytest.raises(ValidationError, match="layer_lr_overrides"):
@@ -362,38 +364,55 @@ def test_omitted_defaults_stay_implicit_through_edits_and_failed_assignment():
 
 
 def test_legacy_prefetch_roundtrip_and_conflicting_override():
-    cfg = train(prefetch_factor=5)
+    source = train().model_dump() | {"prefetch_factor": 5}
+    cfg = TrainConfig.from_manifest(source)
+    assert source["prefetch_factor"] == 5 and "prefetch_depth" not in source
     for sparse in (True, False):
-        restored = TrainConfig.model_validate_json(cfg.model_dump_json(exclude_unset=sparse))
-        assert "prefetch_depth" not in restored.model_fields_set
+        payload = cfg.model_dump_json(exclude_unset=sparse)
+        assert "prefetch_factor" not in payload
+        restored = TrainConfig.model_validate_json(payload)
         assert resolve_prefetch_depth(restored) == 5
-        with pytest.raises(ValidationError, match="prefetch_depth=4.*prefetch_factor=5"):
-            restored.model_copy(update={"prefetch_depth": 4})
-        changed = restored.model_copy(update={"prefetch_depth": 4, "prefetch_factor": None})
-        assert resolve_prefetch_depth(changed) == 4
+        assert resolve_prefetch_depth(restored.model_copy(update={"prefetch_depth": 4})) == 4
+    with pytest.raises(ValueError, match="prefetch"):
+        TrainConfig.from_manifest(source | {"prefetch_depth": 4})
 
 
-def test_worker_default_tracks_loading_mode_on_edits_and_reload():
-    grain = train()
-    assert grain.num_workers == 1
-    assert "num_workers" not in grain.model_dump()
-    grain = TrainConfig.model_validate_json(grain.model_dump_json())
-    inline = grain.model_copy(update={"data_loading": "full_preload"})
-    assert inline.num_workers == 0 and "num_workers" not in inline.model_fields_set
-    restored = TrainConfig.model_validate_json(inline.model_dump_json())
-    assert restored == inline and "num_workers" not in restored.model_fields_set
-    assert restored.model_copy(update={"data_loading": "streaming"}).num_workers == 1
-    inline.data_loading = "streaming"
-    assert inline.num_workers == 1
-    inline.num_workers = 0
-    inline.data_loading = "full_preload"
-    inline = TrainConfig.model_validate_json(inline.model_dump_json())
-    inline.data_loading = "streaming"
-    assert inline.num_workers == 0 and "num_workers" in inline.model_fields_set
-    explicit = train(num_workers=3)
-    with pytest.raises(ValidationError, match="num_workers=0"):
-        explicit.data_loading = "full_preload"
-    assert explicit.data_loading == "streaming" and explicit.num_workers == 3
+@pytest.mark.parametrize(
+    ("name", "invalid"),
+    [
+        ("num_workers", -1),
+        ("num_workers", 65),
+        ("num_workers", None),
+        ("num_workers", 1.0),
+        ("num_workers", False),
+        ("worker_cpu_cores", 0),
+        ("worker_cpu_cores", True),
+        ("worker_cpu_cores", "2"),
+        ("multimodal_worker_cpu_ratio", 0),
+        ("multimodal_worker_cpu_ratio", True),
+        ("multimodal_worker_cpu_ratio", None),
+        ("multimodal_worker_cpu_ratio", float("nan")),
+        ("multimodal_worker_cpu_ratio", float("inf")),
+    ],
+)
+def test_archive_checks_worker_values_before_discarding_them(name, invalid):
+    payload = train().model_dump(mode="json") | {name: invalid}
+    for backend in ("grain", "in_memory", "torchtitan"):
+        archive = payload | {"data_backend": backend}
+        with pytest.raises(ValueError, match=rf"Invalid saved train\.{name}"):
+            TrainConfig.from_manifest(archive)
+        assert archive[name] is invalid
+
+
+def test_archived_full_preload_discards_only_inactive_worker_fields():
+    inline = train(data_loading="full_preload")
+    payload = inline.model_dump(mode="json") | {"num_workers": 0, "worker_cpu_cores": None}
+    restored = TrainConfig.from_manifest(payload)
+    assert restored == inline
+    assert restored.model_dump(mode="json") == inline.model_dump(mode="json")
+    streaming = restored.model_copy(update={"data_loading": "streaming"})
+    assert streaming.uses_grain and streaming.prefetch_depth == 2
+    assert "prefetch_depth" not in streaming.model_fields_set
 
 
 @pytest.mark.parametrize(
@@ -447,11 +466,14 @@ def test_full_preload_rejects_grain_workers_before_launch(name, value):
     payload = current.model_dump(mode="json") | {name: value}
     with pytest.raises(ValidationError, match=name):
         TrainConfig.from_manifest(payload)
+    # Worker options are rejected before the old backend alias. Prefetch
+    # options are checked after the alias.
+    first = "data_backend" if name in {"prefetch_factor", "prefetch_depth"} else name
     for backend in ("in_memory", "torchtitan"):
         archive = dict(payload, data_backend=backend)
         del archive["data_loading"]
         original = json.dumps(archive)
-        with pytest.raises(ValidationError, match="data_backend"):
+        with pytest.raises(ValidationError, match=rf"Remove train\.{first}"):
             TrainConfig.model_validate_json(original)
         assert TrainConfig.from_manifest(archive) == current
         assert json.dumps(archive) == original

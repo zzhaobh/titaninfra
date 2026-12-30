@@ -11,8 +11,9 @@
 #
 # Prerequisites:
 #   - At least one GPU
-#   - torchtitan and titaninfra installed
+#   - TitanInfra training and test dependencies, including the pinned Grain engine
 #   - Tokenizer assets in tests/fixtures/tokenizers/<model family> for training
+#   - Optional <work-dir>/sft_data.parquet overrides the bundled JSONL messages
 # ==================================================================
 
 set -euo pipefail
@@ -38,7 +39,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if ! [[ "$NPROC" =~ ^[1-9][0-9]*$ ]]; then
+    echo "--nproc must be a positive integer" >&2
+    exit 2
+fi
+python -c 'if not __debug__: raise RuntimeError("Remove PYTHONOPTIMIZE for GPU smoke checks")'
 mkdir -p "$WORK_DIR"
+RUN_DIR=$(mktemp -d "$WORK_DIR/smoke.XXXXXXXX")
 
 echo "========================================"
 echo "  TitanInfra GPU tests"
@@ -46,6 +53,7 @@ echo "========================================"
 echo "  Model:       $MODEL"
 echo "  GPUs:        $NPROC"
 echo "  Working dir: $WORK_DIR"
+echo "  Evidence:    $RUN_DIR"
 echo "  Quick mode:  $QUICK"
 echo "========================================"
 echo ""
@@ -58,11 +66,12 @@ run_test() {
     local name="$1"
     shift
     echo -n "[TEST] $name ... "
-    if "$@" > "$WORK_DIR/${name}.log" 2>&1; then
+    if "$@" > "$RUN_DIR/${name}.log" 2>&1; then
         echo "PASS"
         PASS=$((PASS + 1))
     else
-        echo "FAIL (see $WORK_DIR/${name}.log)"
+        echo "FAIL (see $RUN_DIR/${name}.log)"
+        tail -20 "$RUN_DIR/${name}.log"
         FAIL=$((FAIL + 1))
     fi
 }
@@ -83,7 +92,7 @@ from titaninfra.engine._pretrain_helpers import (
     build_torchtitan_trainer_config, setup_training_hooks, validate_initial_checkpoint,
 )
 from titaninfra.engine.pretrain import build_model_spec
-from titaninfra.data.token_dataloader import TokenTextDataLoader
+from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.engine.grain import bind_schedule, loaders
 print("OK: training helpers imported")
 '
@@ -151,7 +160,8 @@ echo ""
 echo "--- 4. Dataloader construction tests ---"
 
 run_test "build_dataloaders" python -m pytest tests/test_token_dataloader.py \
-    tests/test_grain_trainer.py::test_text_objective tests/test_grain_trainer.py::test_horizon -v -x
+    tests/test_grain_trainer.py::test_text_objective tests/test_grain_trainer.py::test_horizon \
+    tests/test_grain_loader_cumulative.py::test_resume tests/test_grain_smoke_cli.py -v -x
 
 # ==================================================================
 # 5. Round-trip tests (GPU required)
@@ -160,9 +170,9 @@ run_test "build_dataloaders" python -m pytest tests/test_token_dataloader.py \
 echo ""
 echo "--- 5. HF round-trip tests (GPU) ---"
 
-if python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+if python -c "import torch, sys; sys.exit(not torch.cuda.is_available())"; then
     run_test "roundtrip_random_init" \
-        python tests/test_hf_roundtrip.py --model-name "$MODEL" --random-init --work-dir "$WORK_DIR/roundtrip"
+        python -m tests.test_hf_roundtrip --model-name "$MODEL" --random-init --work-dir "$RUN_DIR/roundtrip"
 else
     skip_test "roundtrip_random_init (no GPU)"
 fi
@@ -175,54 +185,31 @@ echo ""
 echo "--- 6. End-to-end training (GPU) ---"
 
 run_training() {
-    torchrun --nproc_per_node="$NPROC" --local-ranks-filter 0 --role rank --tee 3 --no-python python -c '
-import sys
-from pathlib import Path
-
-from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra import Trainer
-from titaninfra.config import StreamConfig
-
-name, run_dir, stage, target, resume_step, sft_path = sys.argv[1:]
-root = Path(run_dir).resolve()
-model = make_test_model_config(name=name, attn_mask_type="block_causal")
-steps = int(target)
-checkpoint = root / f"ckpt_{stage}"
-sft = stage == "sft"
-source = sft_path if sft else "tests/fixtures/datasets/aime/pretrain/train/aime.jsonl"
-stream = StreamConfig(local=source, data_type="messages" if sft else "text", tokenizer_name=model.family)
-train = make_test_train_config(
-    data_loading="full_preload", steps=steps, seq_len=128, local_batch_size=1, scheduler={"warmup_steps": 1},
-    tokenizer_path=str(Path("tests/fixtures/tokenizers") / model.family),
-    dump_folder=str(root / f"dump_{stage}"), ckpt_subdir=str(checkpoint), ckpt_interval=5,
-    resume_from=str(checkpoint / f"step-{resume_step}") if resume_step else None,
-)
-result = Trainer(model, train, [stream])
-assert (result.stage, result.steps) == (stage, steps), result
-assert (checkpoint / f"step-{steps}" / ".metadata").is_file(), checkpoint
-print(result)
-' "$MODEL" "$TRAIN_DIR" "$1" "$2" "${3:-}" "$WORK_DIR/sft_data.parquet"
+    local run="$1"
+    shift
+    if [ "$run" = resume ]; then
+        python -m tests.gpu_grain isolate "$RUN_DIR" || return 1
+    fi
+    python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" --local-ranks-filter 0 --role rank --tee 3 \
+        --module tests.gpu_grain train "$RUN_DIR" "$run" "$MODEL" "$@" || return 1
+    python -m tests.gpu_grain check "$RUN_DIR" "$run" "$NPROC"
 }
 
 if [ "$QUICK" = true ]; then
     skip_test "e2e_pretrain (--quick mode)"
     skip_test "e2e_pretrain_resume (--quick mode)"
     skip_test "e2e_sft (--quick mode)"
-elif python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
-    # Keep automatic checkpoint discovery confined to this test run.
-    TRAIN_DIR=$(mktemp -d "$WORK_DIR/training.XXXXXXXX")
-    run_test "e2e_pretrain" run_training pretrain 10
-    run_test "e2e_pretrain_resume" run_training pretrain 15 10
-
-    if [ -f "$WORK_DIR/sft_data.parquet" ]; then
-        run_test "e2e_sft" run_training sft 10
+elif python -c 'import sys, torch; sys.exit(torch.cuda.device_count() < int(sys.argv[1]))' "$NPROC"; then
+    run_test "e2e_pretrain" run_training pretrain
+    run_test "e2e_pretrain_resume" run_training resume
+    if [[ -e "$WORK_DIR/sft_data.parquet" || -L "$WORK_DIR/sft_data.parquet" ]]; then
+        run_test "e2e_sft" run_training sft "$WORK_DIR/sft_data.parquet"
     else
-        skip_test "e2e_sft (no $WORK_DIR/sft_data.parquet)"
+        run_test "e2e_sft" run_training sft
     fi
 else
-    skip_test "e2e_pretrain (no GPU)"
-    skip_test "e2e_pretrain_resume (no GPU)"
-    skip_test "e2e_sft (no GPU)"
+    echo "FAIL: training requires $NPROC visible GPUs. Use --quick to skip training." >&2
+    FAIL=$((FAIL + 1))
 fi
 
 # ==================================================================
@@ -234,22 +221,26 @@ echo "--- 7. New configuration fields ---"
 
 run_test "config_async_checkpoint" \
     python -c "
+import pytest
 from tests.conftest import make_test_train_config
 
 pc = make_test_train_config()
+assert pc.uses_grain
 assert pc.async_checkpoint == 'disabled'
 assert pc.last_save_in_hf is False
 assert pc.export_dtype == 'float32'
 assert pc.exclude_from_loading == []
 
-# Grain requires synchronous full checkpoints. Test async and HF export with full preloading.
-sc = make_test_train_config(
-    data_loading='full_preload', async_checkpoint='async',
-    last_save_model_only=True, last_save_in_hf=True, export_dtype='bfloat16',
-)
-assert sc.async_checkpoint == 'async'
-assert sc.last_save_in_hf is True
-assert sc.export_dtype == 'bfloat16'
+# Historical async manifests are covered by test_grain_smoke_cli.py and test_checkpoint_fixes.py.
+for mode in ('async', 'async_with_pinned_mem'):
+    with pytest.raises(ValueError, match='synchronous full checkpoints'):
+        make_test_train_config(async_checkpoint=mode)
+
+for hf in (False, True):
+    sc = make_test_train_config(last_save_model_only=True, last_save_in_hf=hf, export_dtype='bfloat16')
+    assert sc.uses_grain and sc.async_checkpoint == 'disabled'
+    assert sc.last_save_model_only and sc.last_save_in_hf is hf
+    assert sc.export_dtype == 'bfloat16'
 print('OK: all config fields verified')
 "
 
@@ -264,22 +255,10 @@ echo "========================================"
 echo "  PASS: $PASS"
 echo "  FAIL: $FAIL"
 echo "  SKIP: $SKIP"
-echo "  Logs: $WORK_DIR/"
+echo "  Logs: $RUN_DIR/"
 echo "========================================"
 
 if [ "$FAIL" -gt 0 ]; then
-    echo ""
-    echo "Failed test logs:"
-    for log in "$WORK_DIR"/*.log; do
-        if [ -f "$log" ]; then
-            name=$(basename "$log" .log)
-            if ! grep -q "PASS\|OK" "$log" 2>/dev/null; then
-                echo "  --- $name ---"
-                tail -20 "$log"
-                echo ""
-            fi
-        fi
-    done
     exit 1
 fi
 

@@ -6,7 +6,7 @@ import pytest
 
 from tests.conftest import make_test_model_config
 from tests.rl.public_config_fixtures import _generator, _make_config, _resources
-from titaninfra.config import FusedSwiGLU, KernelConfig, VLLMWeightConfig
+from titaninfra.config import FusedSwiGLU, KernelConfig, LoRAConfig, VLLMWeightConfig
 from titaninfra.rl.backends.vllm.qwen3_swiglu import IMPLEMENTATION, WORKER_CLS
 from titaninfra.rl.runtime.monarch import _default_generator_server_spec
 from titaninfra.rl.services.generator_kernels import bind_generator_kernels, validate_generator_kernels
@@ -171,7 +171,7 @@ def test_managed_command_binds_the_worker_without_replacing_the_digest(monkeypat
         ("model", "name", "inkling2_loop/Mini"),
         ("model", "name", "qwen3/30B-A3B"),
         ("model", "dtype", "mxfp8"),
-        ("model", "lora_rank", 8),
+        ("model", "lora", LoRAConfig(rank=8)),
         ("model", "tp", 2),
         ("model", "kernel_impls", ["hc_pre"]),
         ("generator", "enforce_eager", False),

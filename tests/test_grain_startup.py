@@ -49,7 +49,7 @@ def _probe(root):
 
     from tests.conftest import make_test_model_config
     from tests.grain_train_support import recipe
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.config import StreamConfig
 
     train = root / "train.jsonl"
@@ -65,7 +65,7 @@ def _probe(root):
             eval_freq=2, eval_steps=1, val_streams=[StreamConfig(local=str(val), data_type="messages")],
             **kwargs,
         )
-        Trainer(model, cfg, [StreamConfig(local=str(train), add_bos_eos=False)])
+        OfflineTrainer(model, cfg, [StreamConfig(local=str(train), add_bos_eos=False)]).run()
 
     class AtBuild(Exception):
         pass
@@ -116,7 +116,7 @@ def _probe(root):
     )
     with patch.object(TorchTitanTrainer, "__init__", side_effect=AtBuild) as build:
         with pytest.raises(AtBuild):
-            Trainer(model, cfg, [text])
+            OfflineTrainer(model, cfg, [text]).run()
         (bound,) = build.call_args.args
         for stream in (text, messages, cfg.val_streams[0]):
             assert stream.stream_id is stream.split is None
@@ -134,11 +134,11 @@ def _probe(root):
         assert validation.dataloader.pinned == bound.validator.dataloader.pinned
         for conflict in ({"stream_id": "wrong"}, {"split": "wrong"}):
             with pytest.raises(ValueError, match="conflicts with bundle"):
-                Trainer(model, cfg, [text.model_copy(update=conflict)])
+                OfflineTrainer(model, cfg, [text.model_copy(update=conflict)]).run()
         other = root / "other.jsonl"
         convert(train, other)
         with pytest.raises(ValueError, match="duplicate Grain stream identity"):
-            Trainer(model, cfg, [text, StreamConfig(local=str(other))])
+            OfflineTrainer(model, cfg, [text, StreamConfig(local=str(other))]).run()
     assert not accesses, accesses
     assert blocked.isdisjoint(sys.modules)
 

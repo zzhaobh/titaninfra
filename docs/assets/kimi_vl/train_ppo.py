@@ -155,7 +155,7 @@ config = RLConfig(
 )
 
 if __name__ == "__main__":
-    from titaninfra.rl import RLTrainer
+    from titaninfra import RLTrainer
 
     result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)

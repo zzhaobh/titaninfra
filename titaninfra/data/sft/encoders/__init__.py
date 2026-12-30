@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from importlib import import_module
 from typing import Any, TypeVar
 
 from titaninfra.data.sft.encoders.base import SFTEncoder
@@ -11,7 +12,22 @@ from titaninfra.data.sft.types import IGNORE_INDEX
 
 Factory = Callable[[Any], SFTEncoder]
 _F = TypeVar("_F", bound=Factory)
-_REGISTRY: dict[str, Factory] = {}
+# A pending entry names a built-in module. Its decorator publishes the
+# factory on first use. Only these declared names can trigger an import.
+_REGISTRY: dict[str, Factory | None] = dict.fromkeys(
+    (
+        "deepseek_v3",
+        "deepseek_v4",
+        "gemma4",
+        "gpt_oss",
+        "inkling2_loop",
+        "kimi_vl",
+        "llama3",
+        "qwen2_5",
+        "qwen3",
+        "qwen3_5",
+    )
+)
 
 
 def register(name: str) -> Callable[[_F], _F]:
@@ -31,8 +47,7 @@ def register(name: str) -> Callable[[_F], _F]:
     """
 
     def _decorator(cls: _F) -> _F:
-        if name in _REGISTRY:
-            existing = _REGISTRY[name]
+        if (existing := _REGISTRY.get(name)) is not None:
             raise ValueError(
                 f"Encoder name {name!r} already registered to {existing!r}; "
                 f"cannot re-register {cls!r}. Pick a unique name or call "
@@ -54,53 +69,20 @@ def unregister(name: str) -> None:
 
 
 def list_encoders() -> list[str]:
-    """Return all registered family names. Used by diagnostics / CLIs."""
+    """List available built-ins and registered extensions without importing encoders."""
     return sorted(_REGISTRY)
 
 
 def _factory(encoder_name: str) -> Factory:
-    if encoder_name in _REGISTRY:
-        return _REGISTRY[encoder_name]
-
-    if encoder_name == "qwen3":
-        from titaninfra.data.sft.encoders import qwen3  # noqa: F401
-    elif encoder_name == "inkling2_loop":
-        from titaninfra.data.sft.encoders import inkling2_loop  # noqa: F401
-    elif encoder_name == "qwen3_5":
-        from titaninfra.data.sft.encoders import qwen3_5  # noqa: F401
-    elif encoder_name == "qwen2_5":
-        from titaninfra.data.sft.encoders import qwen2_5  # noqa: F401
-    elif encoder_name == "llama3":
-        from titaninfra.data.sft.encoders import llama3  # noqa: F401
-    elif encoder_name == "gemma4":
-        from titaninfra.data.sft.encoders import gemma4  # noqa: F401
-    elif encoder_name == "deepseek_v3":
-        from titaninfra.data.sft.encoders import deepseek_v3  # noqa: F401
-    elif encoder_name == "deepseek_v4":
-        from titaninfra.data.sft.encoders import deepseek_v4  # noqa: F401
-    elif encoder_name == "gpt_oss":
-        from titaninfra.data.sft.encoders import gpt_oss  # noqa: F401
-    elif encoder_name == "kimi_vl":
-        from titaninfra.data.sft.encoders import kimi_vl  # noqa: F401
-    if encoder_name in _REGISTRY:
-        return _REGISTRY[encoder_name]
-
-    available = sorted(
-        {
-            *_REGISTRY,
-            "inkling2_loop",
-            "qwen3",
-            "qwen3_5",
-            "qwen2_5",
-            "llama3",
-            "gemma4",
-            "deepseek_v3",
-            "deepseek_v4",
-            "gpt_oss",
-            "kimi_vl",
-        }
-    )
-    raise ValueError(f"Unknown encoder: {encoder_name!r}. Available: {available!r}")
+    if encoder_name not in _REGISTRY:
+        raise ValueError(f"Unknown encoder: {encoder_name!r}. Available: {list_encoders()!r}")
+    factory = _REGISTRY[encoder_name]
+    if factory is None:
+        import_module(f"{__name__}.{encoder_name}")
+        factory = _REGISTRY[encoder_name]
+        if factory is None:
+            raise RuntimeError(f"Encoder module {encoder_name!r} did not register its factory")
+    return factory
 
 
 def get_encoder(encoder_name: str, tokenizer: Any) -> SFTEncoder:

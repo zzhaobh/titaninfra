@@ -78,12 +78,12 @@ def test_in_memory_global_budget_uses_actual_dp_and_schedule_width():
     validate_pipeline_batch(plain, rollout, stage="rl")
 
 
-def test_grain_rejects_pipeline_before_opening_a_loader(monkeypatch):
+def test_grain_rejects_incomplete_pipeline_before_opening_a_loader(monkeypatch):
     from titaninfra.engine import grain, pretrain
 
     monkeypatch.setattr(pretrain, "check_grain_runtime", lambda: pytest.fail("ran runtime setup"))
-    with pytest.raises(ValueError, match="streaming.*model.pp=1"):
-        pretrain.run_train(_model(pp=2, num_pp_microbatches=2), make_test_train_config(), [])
+    with pytest.raises(ValueError, match="1F1B.*num_pp_microbatches >= 2"):
+        pretrain.run_train(_model(pp=2), make_test_train_config(), [])
     # A modified upstream config must still fail before constructing the trainer.
     for overrides in (dict(pipeline_parallel_degree=2), dict(num_pp_microbatches=2)):
         config = SimpleNamespace(parallelism=SimpleNamespace(**overrides))
@@ -94,29 +94,36 @@ def test_grain_rejects_pipeline_before_opening_a_loader(monkeypatch):
 @pytest.mark.parametrize("schedule", ["Interleaved1F1B", "InterleavedZeroBubble"])
 def test_interleaved_rounds_follow_torch_216(schedule):
     model = _model(pp=4, pipeline_parallel_schedule=schedule, num_pp_microbatches=10)
-    validate_pipeline_batch(model, make_test_train_config(data_loading="full_preload"))
+    validate_pipeline_batch(model, make_test_train_config())
     with pytest.raises(ValidationError, match="num_pp_microbatches=11.*2 rounds"):
         model.num_pp_microbatches = 11
     assert model.num_pp_microbatches == 10
 
 
 def test_schedule_requirements_apply_when_binding_a_recipe():
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     model = _model(pp=2)
     assert ModelConfig.model_validate_json(model.model_dump_json()) == model
     with pytest.raises(ValueError, match="1F1B.*num_pp_microbatches >= 2"):
         validate_pipeline_batch(model, train)
     validate_pipeline_batch(model.model_copy(update={"pipeline_parallel_schedule": "GPipe"}), train)
-    dual = make_test_model_config(
-        name="deepseek_v3/16B", pp=2, ep=2, ep_backend="deepep", pipeline_parallel_schedule="DualPipeV"
-    )
-    with pytest.raises(ValueError, match="DualPipeV.*num_pp_microbatches >= 4"):
-        validate_pipeline_batch(dual, train)
-    validate_pipeline_batch(dual.model_copy(update={"num_pp_microbatches": 4}), train)
     with pytest.raises(ValidationError, match="Kimi K3.*loop-style"):
         make_test_model_config(name="kimi_k3/Kimi-K3", pp=2, pipeline_parallel_schedule="ZBVZeroBubble")
     with pytest.raises(ValidationError, match="inkling2_loop.*pp=1"):
         make_test_model_config(name="inkling2_loop/Mini", pp=2)
+
+
+def test_valid_dualpipev_width_does_not_admit_grain_moe_pipeline():
+    dual = make_test_model_config(
+        name="deepseek_v3/16B", pp=2, ep=2, ep_backend="deepep", pipeline_parallel_schedule="DualPipeV"
+    )
+    legacy = make_test_train_config(data_loading="full_preload")
+    with pytest.raises(ValueError, match="DualPipeV.*num_pp_microbatches >= 4"):
+        validate_pipeline_batch(dual, legacy)
+    ready = dual.model_copy(update={"num_pp_microbatches": 4})
+    validate_pipeline_batch(ready, legacy)
+    with pytest.raises(ValueError, match=r"streaming.*model\.pp=1.*dense AdamW"):
+        validate_pipeline_batch(ready, make_test_train_config())
 
 
 @pytest.mark.parametrize(

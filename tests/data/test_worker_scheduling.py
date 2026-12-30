@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
 
 from titaninfra.config import StreamConfig
 from titaninfra.data import grain_loader, grain_workers
 from titaninfra.data.cpu_affinity import slice_for_worker
 from titaninfra.data.grain_workers import Admission, Workers, _worker_binding
+
+_NATIVE_LIBRARIES = (
+    "TOKENIZERS_PARALLELISM", "RAYON_NUM_THREADS", "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "OPJ_NUM_THREADS",
+)
 
 
 class _Future:
@@ -77,6 +82,9 @@ def _cfg(
 
 def _patch_workers(monkeypatch):
     _FakeExecutor.instances.clear()
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setattr(grain_workers, "_available_host_bytes", lambda: 1 << 40)
     monkeypatch.setattr(grain_workers, "ProcessPoolExecutor", _FakeExecutor)
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
 
@@ -119,6 +127,9 @@ def test_worker_binding_claims_disjoint_bundles():
 
 
 def test_init_binds_worker_slice_from_shared_slot(monkeypatch):
+    # _init mutates the child environment; this test invokes it inline.
+    for key in _NATIVE_LIBRARIES:
+        monkeypatch.setenv(key, "8")
     bound = []
     monkeypatch.setattr(grain_workers, "bind_current_thread", lambda cpus: bound.append(tuple(cpus)))
     monkeypatch.setattr(grain_workers, "processor_key", lambda tokenizer: "key")
@@ -137,6 +148,59 @@ def test_init_binds_worker_slice_from_shared_slot(monkeypatch):
     grain_workers._init(local, (0, 1, 2, 3), ["key"], None, slot)
     grain_workers._init(local, (0, 1, 2, 3), ["key"], None, slot)
     assert bound == [(0, 1), (2, 3)]
+
+
+def test_isolated_worker_binds_spawned_helpers_and_reports_partial_coverage(monkeypatch):
+    from titaninfra.data.cpu_affinity import RankCpuBudget
+
+    _patch_workers(monkeypatch)
+    launch = tuple(range(8))
+    budget = RankCpuBudget((0, 1), launch[2:], training_cores=2)
+    calls = []
+    expected = {"launcher_cpus": launch, "inherited_cpus": budget.training_cpus}
+
+    def bind(cpus, **kwargs):
+        assert kwargs == expected
+        calls.append(("main", cpus))
+        return True
+
+    def helpers(cpus, **kwargs):
+        assert kwargs == expected
+        calls.append(("helpers", cpus))
+        return 2, 3
+
+    def limit(count):
+        assert count == 1
+        calls.append(("limit", count))
+
+    monkeypatch.setattr(grain_workers, "bind_current_thread", bind)
+    monkeypatch.setattr(grain_workers, "bind_process_threads", helpers)
+    monkeypatch.setattr(grain_workers, "torch", SimpleNamespace(set_num_threads=limit, set_num_interop_threads=limit))
+    monkeypatch.setattr(grain_workers, "pa", SimpleNamespace(set_cpu_count=limit, set_io_thread_count=limit))
+    monkeypatch.setattr(grain_workers, "_local", None, raising=False)
+    monkeypatch.setattr(grain_workers, "_worker_windows", {})
+    monkeypatch.setattr(grain_workers, "_worker_trim", None)
+    for name in _NATIVE_LIBRARIES:
+        monkeypatch.setenv(name, "8")
+    local = {
+        "text": _stream(SimpleNamespace(resolution_policy=None)),
+        "mm": _stream(SimpleNamespace(resolution_policy=object())),
+    }
+    with closing(Workers(
+        local, _cfg(num_workers=None), budget.worker_cpus, budget=budget, launcher_cpus=launch,
+    )) as workers:
+        assert workers.worker_counts == {"tokenize": 1, "multimodal": 4}
+        assert workers.training_cpus == budget.training_cpus
+        assert workers.launcher_cpus == launch
+        assert workers.stats()["pools"]["multimodal"]["started_workers"] == 0
+        decoder = _FakeExecutor.instances[1]
+        # Emulate lazy spawn after the trainer has already narrowed to (0, 1).
+        decoder.initializer(*decoder.initargs)
+        assert calls == [("main", (4,)), *[("limit", 1)] * 4, ("helpers", (4,))]
+        assert grain_workers.os.environ["TOKENIZERS_PARALLELISM"] == "false"
+        assert all(grain_workers.os.environ[name] == "1" for name in _NATIVE_LIBRARIES[1:])
+        stats = workers.stats()["pools"]["multimodal"]
+        assert (stats["started_workers"], stats["verified_threads"], stats["observed_threads"]) == (1, 2, 3)
 
 
 def test_pool_worker_counts_trim_to_bound_cpu_domains(monkeypatch):
@@ -168,15 +232,83 @@ def test_pool_worker_counts_trim_to_bound_cpu_domains(monkeypatch):
         workers.close()
 
 
-def test_worker_count_and_worker_cpu_cores_validation(monkeypatch):
-    from tests.conftest import make_test_train_config
+@pytest.mark.parametrize(
+    "cores,cap,producer,room,expected,reason",
+    [
+        (8, None, True, 1 << 40, (1, 4), "auto_split"),
+        (3, None, True, 1 << 40, (1, 1), "auto_split"),
+        (2, None, True, 1 << 40, (0, 0), "cpu_limit"),
+        (1, 1, True, 1 << 40, (0, 0), "cpu_limit"),
+        (2, 1, True, 1 << 40, (1, 1), "explicit_cap"),
+        (8, 0, True, 1 << 40, (0, 0), "explicit_inline"),
+        (8, 1, False, 1 << 40, (0, 0), "non_producer"),
+        (8, None, False, 1 << 40, (0, 0), "non_producer"),
+        (8, None, True, 9 << 30, (0, 0), "memory_limit"),
+        (8, 4, True, 17 << 30, (1, 1), "memory_limit"),
+    ],
+)
+def test_worker_allocation_uses_one_rank_budget(monkeypatch, cores, cap, producer, room, expected, reason):
+    _patch_workers(monkeypatch)
+    monkeypatch.setattr(grain_workers, "_available_host_bytes", lambda: room)
+    local = {
+        "text": _stream(SimpleNamespace(resolution_policy=None)),
+        "mm": _stream(SimpleNamespace(resolution_policy=object())),
+    }
+    with closing(Workers(local, _cfg(num_workers=cap), list(range(cores)), producer=producer)) as workers:
+        pools = workers.stats()["pools"]
+        assert tuple(pools[name]["workers"] for name in ("tokenize", "multimodal")) == expected
+        assert [pool.max_workers for pool in _FakeExecutor.instances] == [n for n in expected if n]
+        assert all(p["requested_workers"] == cap and p["reason"] == reason for p in pools.values())
+        assert set(pools["tokenize"]["cpus"]).isdisjoint(pools["multimodal"]["cpus"])
+        assert sum(p["cores"] for p in pools.values()) == cores
+
+
+def test_pool_topology_and_process_allowance_come_from_host_binding(monkeypatch):
+    from titaninfra.data.cpu_affinity import CpuTopology
 
     _patch_workers(monkeypatch)
+    local = {
+        "text": _stream(SimpleNamespace(resolution_policy=None)),
+        "mm": _stream(SimpleNamespace(resolution_policy=object())),
+    }
+    topology = CpuTopology(quota=8, numa_node=1, preferred_cpus=(2, 3), physical_cores=(0, 1, 2, 3))
+    with closing(Workers(
+        local, _cfg(num_workers=None), [0, 1, 2, 3],
+        host_partition=(1, 2), host_bytes=34 << 30, topology=topology,
+    )) as workers:
+        pools = workers.stats()["pools"]
+        assert workers.worker_counts == {"tokenize": 1, "multimodal": 1}
+        assert pools["tokenize"]["reason"] == "memory_limit"
+        assert not pools["tokenize"]["gpu_proximity"] and pools["multimodal"]["gpu_proximity"]
+        assert all(p["quota"] == 8 and p["numa_node"] == 1 and p["physical_cores"] for p in pools.values())
+
+
+def test_auto_text_accounts_for_local_peers_and_live_pools(monkeypatch):
+    _patch_workers(monkeypatch)
     local = {"text": _stream(SimpleNamespace(resolution_policy=None))}
-    with pytest.raises(ValueError, match="rank CPU domain"):
-        Workers(local, _cfg(num_workers=5), list(range(4)))
-    with pytest.raises(ValidationError, match="worker_cpu_cores"):
-        make_test_train_config(num_workers=4, worker_cpu_cores=2)
+    cfg = _cfg(num_workers=None)
+    monkeypatch.setattr(grain_workers, "_available_host_bytes", lambda: 18 << 30)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    with closing(Workers(local, cfg, list(range(4)))) as first:
+        assert first.stats()["pools"]["tokenize"]["reason"] == "memory_limit"
+        assert first.stats()["pools"]["multimodal"]["reason"] == "inactive"
+        assert first.worker_counts == {"tokenize": 1, "multimodal": 0}
+        with closing(Workers(local, cfg, list(range(4)))) as second:
+            assert second.stats()["pools"]["tokenize"]["reason"] == "memory_limit"
+            assert second.pool is None
+    with closing(Workers(local, cfg, list(range(4)))) as rebound:
+        assert rebound.worker_counts["tokenize"] == 1
+
+
+def test_worker_count_and_worker_cpu_cores_validation(monkeypatch):
+    _patch_workers(monkeypatch)
+    local = {"text": _stream(SimpleNamespace(resolution_policy=None))}
+    with closing(Workers(local, _cfg(num_workers=5), list(range(4)))) as workers:
+        assert workers.worker_counts == {"tokenize": 4, "multimodal": 0}
+        assert workers.stats()["pools"]["tokenize"]["reason"] == "cpu_limit"
+    for value in (-1, 65, False, "2"):
+        with pytest.raises(ValueError, match="num_workers"):
+            Workers(local, _cfg(num_workers=value), list(range(4)))
     monkeypatch.setattr(grain_loader, "affinity", lambda: ("host", list(range(16))))
     config = grain_loader.GrainLoader.Config(
         streams=[
@@ -194,10 +326,10 @@ def test_worker_count_and_worker_cpu_cores_validation(monkeypatch):
         steps=1,
         shuffle=False,
         lookahead=1,
-        num_workers=4,
+        num_workers=65,
         worker_cpu_cores=2,
     )
-    with pytest.raises(ValueError, match="worker_cpu_cores"):
+    with pytest.raises(ValueError, match="worker limits"):
         config.build(
             dp_world_size=1,
             dp_rank=0,
@@ -206,8 +338,8 @@ def test_worker_count_and_worker_cpu_cores_validation(monkeypatch):
             num_tokens_per_microbatch=5,
         )
     monkeypatch.setattr(grain_loader, "affinity", lambda: ("host", list(range(3))))
-    config = replace(config, worker_cpu_cores=None, num_workers=4)
-    with pytest.raises(ValueError, match="rank CPU domain"):
+    config = replace(config, worker_cpu_cores=4, num_workers=None)
+    with pytest.raises(ValueError, match="worker CPU cores exceed available CPU domain"):
         config.build(
             dp_world_size=1,
             dp_rank=0,
@@ -245,10 +377,11 @@ def test_admission_tracks_charge_and_rejection_reasons(monkeypatch):
     assert tiny.stats()["pixels_charged"] == patches * PATCH_PIXELS
 
 
-def test_workers_stats_tracks_timing_inflight_rejections_and_budget(monkeypatch):
+@pytest.mark.parametrize("cap", [None, 2])
+def test_workers_stats_tracks_timing_inflight_rejections_and_budget(monkeypatch, cap):
     _patch_workers(monkeypatch)
     local = {"text": _stream(SimpleNamespace(resolution_policy=None))}
-    cfg = _cfg(num_workers=2, prefetch=2)
+    cfg = _cfg(num_workers=cap, prefetch=2)
     workers = Workers(local, cfg, list(range(4)))
     try:
         (pool,) = _FakeExecutor.instances
@@ -259,8 +392,11 @@ def test_workers_stats_tracks_timing_inflight_rejections_and_budget(monkeypatch)
             _Future(exc=ValueError("raw bytes or pixels budget")),
         ]
         jobs = [("text", (0,), 1, None) for _ in range(3)]
+        delivered = workers.ordered(jobs)
+        assert next(delivered) == ("result", "a")
+        assert next(delivered) == ("result", "b")
         with pytest.raises(ValueError, match="raw bytes or pixels budget"):
-            list(workers.ordered(jobs))
+            next(delivered)
         stats = workers.stats()
         task = stats["tasks"]["tokenize"]
         assert task["submitted"] == 3

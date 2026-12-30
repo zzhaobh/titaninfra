@@ -17,7 +17,7 @@ from titaninfra.utils.resume import CheckpointSetup
 @pytest.mark.parametrize(
     "options",
     [
-        dict(optimizer={"name": "DistMuon"}),
+        dict(optimizer={"name": "DistMuon", "muon_gather_mode": False}),
         dict(optimizer={"name": "Adam"}),
         dict(async_checkpoint="async"),
         dict(exclude_from_loading=["optimizer"]),
@@ -527,7 +527,9 @@ def peer(rank, root):
 
         train = recipe(resume_from=str(root / "src"))
         choice = ck.discover(lambda: ck.select(train, setup(root)))
-        for name in ["verify", "header"]:
+        # Discovery also binds the optimizer digest from the extended
+        # header. The public header() projection is used at preload.
+        for name in ["verify", "_read_header"]:
             with patch.object(ck, name, side_effect=OSError(name)) if rank else nullcontext():
                 with pytest.raises(ValueError, match="rank 1: OSError: " + name):
                     ck.discover(lambda: ck.select(train, setup(root)))
@@ -538,6 +540,9 @@ def peer(rank, root):
         tx.root = root / "checkpoints"
         tx.manager = NS(_find_load_step=lambda: -1, _is_resumable_checkpoint=lambda path: True)
         tx.preload()
+        with patch.object(ck, "header", side_effect=OSError("header")) if rank else nullcontext():
+            with pytest.raises(ValueError, match="rank 1: OSError: header"):
+                tx.preload()
 
         def fault(*args, **kwargs):
             assert kwargs["no_dist"] is True
@@ -559,6 +564,7 @@ def peer(rank, root):
         tx = object.__new__(ck.Transaction)
         tx.group = group
         tx.run = "test"
+        tx.final_hf_export = False
         tx.schedule = {"end": 4, "calibration": 0}
         tx.ancestors = ()
         model = torch.nn.Linear(2, 2)
@@ -630,7 +636,7 @@ def test_cp_header_save(tmp_path, monkeypatch, world):
     tx = object.__new__(ck.Transaction)
     tx.selection = ck.Selection()
     tx.group = NS(size=world, agree=lambda f: f(), leader=lambda f: f(), collect=lambda f: [f() for _ in range(world)])
-    tx.trainer = NS(dataloader=NS(dp_size=2, auto=False), events=NS(name=path / "steps.jsonl"))
+    tx.trainer = NS(dataloader=NS(dp_size=2, auto=False, balanced_records=False), events=NS(name=path / "steps.jsonl"))
     tx.schedule = tx.prefix = None
     tx.boundaries, tx.contract = {}, info["contract"]
     tx.prepare = lambda step: dict(phase={"lr": info["lr"]})
@@ -646,6 +652,7 @@ def test_cp_header_save(tmp_path, monkeypatch, world):
         tx.save(1)
     saved = pickle.loads(tx.snapshot)
     assert saved["dp"] == 2
+    assert "record_layout" not in saved
     assert "writer" not in saved
     assert ("world_size" in saved) == (world != 2)
     assert saved.get("world_size", 2) == world
@@ -1182,8 +1189,8 @@ def test_layout_disk_reject(tmp_path, corruption):
     _schedule_disk(tmp_path, None, None, corruption=corruption)
 
 
-@pytest.mark.parametrize("causal", [False, True])
-def test_cycle_disk(tmp_path, causal):
+@pytest.mark.parametrize("causal,unit", [(False, None), (True, None), (False, "row")])
+def test_infinite_stream_rollover_disk(tmp_path, causal, unit):
     from dataclasses import replace
 
     from tests.test_grain_loader import Text, config
@@ -1213,10 +1220,10 @@ def test_cycle_disk(tmp_path, causal):
         asset_files=[(__file__,)] * 2,
         steps=2,
         global_batch_size=2,
-        mode="cycle",
+        mode="infinite",
     )
-    cfg = replace(cfg, causal_rows=causal)
-    _schedule_disk(tmp_path, None, None, finite=cfg, resume_cfg=replace(cfg, streams=converted))
+    cfg = replace(cfg, causal_rows=causal, mix_unit=unit)
+    _schedule_disk(tmp_path, None, None, finite=cfg, resume_cfg=replace(cfg, streams=converted, mix_unit=None))
 
 
 @pytest.mark.parametrize("handoff", ["generation", "manual", "external", "external_elastic"])
@@ -1412,6 +1419,7 @@ def _schedule_disk(
             steps=2,
             seq_len=size,
             global_batch_size=cfg.global_batch_size,
+            grain_end_policy=cfg.mode,
             chunked_loss=chunks is not None,
             loss_num_chunks=chunks or 1,
         )
@@ -1680,8 +1688,18 @@ def _schedule_disk(
         if resume_cfg is not None:
             from dataclasses import replace
 
+            from titaninfra.engine.grain import resume_options
+
             data, _ = ck.header(path)
-            assert data["mode"] == "cycle"
+            assert data["mode"] == "infinite" and data["planner"]["rollover"] == "stream-v1"
+            inherited = resume_options(data, train)
+            assert inherited["saved_rollover"] == "stream-v1"
+            saved_unit = inherited["saved_mix_unit"]
+            assert saved_unit == ("row" if cfg.mix_unit == "row" else "input_tokens")
+            assert resume_cfg.mix_unit is None
+            resume_cfg = replace(
+                resume_cfg, saved_mix_unit=saved_unit, saved_rollover=inherited["saved_rollover"]
+            )
             assert {k: v["partial_tokens"] for k, v in data["occurrences"].items()} == {"a": 23, "b": 14}
             other, selected, train = start(
                 stack, requested, 5, replace(resume_cfg, causal_rows=not resume_cfg.causal_rows)
@@ -1689,11 +1707,13 @@ def _schedule_disk(
             with pytest.raises(ValueError, match="inconsistent Grain FULL"):
                 ck.Transaction(other, selected, train)
             assert other.dataloader.index == 0
-            wrong, selected, train = start(stack, requested, 4, replace(resume_cfg, mode="infinite"))
+            wrong, selected, train = start(stack, requested, 4, replace(resume_cfg, saved_rollover="legacy"))
             with pytest.raises(ValueError, match="inconsistent Grain"):
                 ck.Transaction(wrong, selected, train)
         restored, choice, train = start(stack, requested, 2, resume_cfg or cfg)
         assert choice.path == path
+        if resume_cfg is not None:
+            assert restored.dataloader.mix_unit == choice.info["schedule"].get("mix_unit", "row") == saved_unit
         actual = choice.info["schedule"]["recipe"]
         assert len(actual) == (10 if saved else 9)
         if saved:
@@ -1832,3 +1852,349 @@ def test_idle_encoder_requires_pristine_state(fault):
         state[fault].fill_(1)
     with pytest.raises(ValueError, match="inconsistent Grain FULL"):
         ck.contract(model, [optimizer], 1, inactive={"weight"})
+
+
+def _consume_token_step(loader):
+    from tests.test_stream_loss_data import _check
+
+    update = loader.prepare_step()
+    iterator = iter(loader)
+    for _ in range(update.gas):
+        batch = next(iterator)
+        if "stream_ids" in batch.model_kwargs.get("loss_kwargs", {}):
+            _check(batch)
+        assert batch.labels[batch.padding_mask].eq(-100).all()
+    loader.commit(update.step)
+
+
+def _restored_token_peers(rank, root, cfg, expected):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.test_stream_loss_data import _build
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "mix-store").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    try:
+        for unit, (next_digest, refs, final_state) in expected.items():
+            with _build(cfg, rows=1, rank=rank, dp=2) as loader:
+                assert loader.mix_unit == "input_tokens"
+                state = {"dataloader": loader.state_dict()}
+                dcp.load(state, checkpoint_id=root / unit, no_dist=True)
+                loader.load_state_dict(state["dataloader"])
+                assert loader.mix_unit == unit and loader.state_dict() == state["dataloader"]
+                assert ck.peek(NS(dataloader=loader, config=NS(training=NS(steps=2)))) == next_digest
+                if rank == 0:
+                    assert loader.planner.refs == refs
+                update = loader.prepare_step()
+                assert update.global_input_tokens == 15 and update.dummy_slots == (0 if unit == "row" else 5)
+                _consume_token_step(loader)
+                assert loader.state_dict() == final_state
+                resaved = loader.state_dict()
+            with _build(cfg, rows=1, rank=rank, dp=2) as again:
+                again.load_state_dict(resaved)
+                assert again.mix_unit == unit and again.state_dict() == final_state
+    finally:
+        dist.destroy_process_group()
+
+
+def test_token_dcp_replays_global_draw_after_dp_resize(tmp_path):
+    from dataclasses import replace
+
+    from tests.test_grain_plan import _mix_options, stream
+    from tests.test_stream_loss_data import _build, _grain
+
+    # The two streams cost one and four inputs. Both policies hit 15 tokens exactly
+    # at each step but draw different spans. Restarting the deficit at zero also fails.
+    streams = [
+        stream(tmp_path, [text] * 24, sid, proportion=0.5, pack_strategy="no_pack").config
+        for sid, text in (("z", "AB"), ("a", "xyzab"))
+    ]
+    cfg = replace(_grain(streams), shuffle=False, seed=2)
+    expected = {}
+    for unit in ("row", "input_tokens", "loss_tokens"):
+        first, second = ("zzzaaa", "zaazza") if unit == "row" else ("zazzzzazz", "zzazzzzaz")
+        with _build(replace(cfg, stream_loss_ids=(), **_mix_options(unit)), rows=3) as loader:
+            loader.prepare_step()
+            assert "".join(r.row.stream_id for r in loader.planner.refs) == first
+            _consume_token_step(loader)
+            saved = loader.state_dict()
+            header = json.loads(saved["data_plan"])
+            assert header["version"] == 3
+            for meta in (header, header["planner"]):
+                if unit == "row":
+                    assert "mix_unit" not in meta
+                else:
+                    assert meta["mix_unit"] == unit
+            dcp.save({"dataloader": saved}, checkpoint_id=tmp_path / unit, no_dist=True)
+            next_digest = ck.peek(NS(dataloader=loader, config=NS(training=NS(steps=2))))
+            refs = loader.planner.refs
+            assert "".join(r.row.stream_id for r in refs) == second
+            _consume_token_step(loader)
+            expected[unit] = (next_digest, refs, loader.state_dict())
+        for changed in {"row", "input_tokens"} - {unit}:
+            with _build(replace(cfg, mix_unit=changed), rows=3) as wrong:
+                before = wrong.state_dict()
+                with pytest.raises(ValueError, match="mix_unit.*fresh cursor"):
+                    wrong.load_state_dict(saved)
+                assert wrong.state_dict() == before and wrong.drawn == 0
+
+    torch.multiprocessing.spawn(_restored_token_peers, args=(tmp_path, cfg, expected), nprocs=2)
+
+
+def _check_resized_group_draw(loader, expected):
+    import torch.distributed as dist
+
+    reference, refs, committed = expected
+    before = loader.state_dict()
+    trainer = NS(dataloader=loader, config=NS(training=NS(steps=loader.main_steps)))
+    assert ck.peek(trainer) == ck.update_digest(reference)
+    update = loader.prepare_step()
+    assert update.row_hashes == reference.row_hashes and update.per_stream == reference.per_stream
+    assert update.global_input_tokens == reference.global_input_tokens
+    assert update.global_loss_tokens == reference.global_loss_tokens
+    if loader.dp_rank == 0:
+        assert loader.planner.refs == refs
+    # Recount real inputs and supervised labels on the live ranks, excluding
+    # the empty slot when a saved three-row prefix spans two DP waves.
+    totals = torch.zeros((2, 2), dtype=torch.long)
+    for batch in loader.batches:
+        ids = batch.model_kwargs["loss_kwargs"]["stream_ids"]
+        for column, valid in enumerate((~batch.padding_mask, batch.labels.ne(-100))):
+            totals[:, column] += torch.bincount(ids[valid].long(), minlength=2)
+    assert totals.sum(0).tolist() == [update.rank_inputs[loader.dp_rank], update.rank_losses[loader.dp_rank]]
+    if loader.dp_size > 1:
+        dist.all_reduce(totals)
+    assert totals.tolist() == [list(reference.per_stream[s][:2]) for s in loader.cfg.stream_loss_ids]
+    assert loader.state_dict() == before
+    _consume_token_step(loader)
+    assert loader.state_dict() == committed
+    return update
+
+
+def _resized_group_peers(rank, root, cfg, expected):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.test_stream_loss_data import _build
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "group-store").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    try:
+        with _build(cfg, rows=1, rank=rank, dp=2) as loader:
+            assert loader.target == 10
+            dcp.load({"dataloader": loader}, checkpoint_id=root / "dp1")
+            assert loader.target == 15 and loader.state_dict() == expected[0][2]
+            for step, dummy in ((1, 0), (2, 5)):
+                update = _check_resized_group_draw(loader, expected[step])
+                assert update.gas == (3 if step == 1 else 2) and update.dummy_slots == dummy
+            dcp.save({"dataloader": loader}, checkpoint_id=root / "dp2")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_infinite_packed_group_loader_dcp_replays_dp1_dp2_dp1(tmp_path):
+    """Only the Grain loader and its next draw are checkpointed here."""
+    from dataclasses import replace
+
+    from tests.test_grain_plan import stream
+    from tests.test_stream_loss_data import _build, _grain
+
+    # Three and four shifted tokens per sentence. At equal proportions
+    # the first stream wins exact ties even though its name sorts last.
+    streams = [
+        stream(
+            tmp_path, [letter * length + end for letter in letters], name,
+            proportion=0.5, pack_strategy="sentence_boundary", sentence_end_tokens=[end],
+        ).config
+        for name, letters, length, end in (("z", "ABCD", 3, "Z"), ("a", "abc", 4, "z"))
+    ]
+    cfg = replace(_grain(streams), steps=5, mode="infinite", budget_policy="cumulative", shuffle=False)
+    expected, order = [], []
+    with _build(cfg, rows=3) as loader:
+        assert loader.target == 15 and loader.mix_unit == "input_tokens"
+        for step, rows in enumerate((3, 6, 3, 6, 3)):
+            update = loader.prepare_step()
+            refs = loader.planner.refs
+            assert len(refs) == rows and update.dummy_slots == 0
+            for ref in refs:
+                (span,) = ref.spans
+                assert ref.row.input_tokens == ref.row.loss_tokens == (3 if ref.row.stream_id == "z" else 4)
+                order.append((span.occurrence.epoch, ref.row.stream_id, span.occurrence.index))
+            _consume_token_step(loader)
+            committed = loader.state_dict()
+            assert json.loads(committed["data_plan"])["planner"]["group_layout"] == [1, 3, 1]
+            expected.append((update, refs, committed))
+            if step == 0:
+                dcp.save({"dataloader": loader}, checkpoint_id=tmp_path / "dp1", no_dist=True)
+    assert order == [(epoch, sid, i // 2) for epoch in range(3) for i, sid in enumerate("zazazaz")]
+    torch.multiprocessing.spawn(_resized_group_peers, args=(tmp_path, cfg, expected[:3]), nprocs=2)
+    with _build(cfg, rows=1) as loader:
+        assert loader.target == 5
+        dcp.load({"dataloader": loader}, checkpoint_id=tmp_path / "dp2", no_dist=True)
+        assert loader.target == 15 and loader.state_dict() == expected[2][2]
+        for reference in expected[3:]:
+            update = _check_resized_group_draw(loader, reference)
+            assert update.gas == len(update.row_hashes) and update.dummy_slots == 0
+        assert loader.prepare_step() is None
+
+
+def _finite_image_draw(loader, docs, step):
+    from tests.test_mtp_grain_native_rows import _expected_rows
+
+    first, stop = (0, 2, 6, 9)[step : step + 2]
+    before = loader.state_dict()
+    trainer = NS(dataloader=loader, config=NS(training=NS(steps=3)))
+    next_digest = ck.peek(trainer)
+    update = loader.prepare_step()
+    assert update.step == step and len(update.row_hashes) == stop - first
+    if loader.dp_rank == 0:
+        indices = [span.occurrence.index for ref in loader.planner.refs for span in ref.spans]
+        assert indices == list(range(first, stop))
+    inputs = losses = 0
+    it = iter(loader)
+    for wave in range(update.gas):
+        batch = next(it)
+        # Equal-cost rows occupy consecutive slots in rank order. Only the
+        # final wave may have a dummy, including an entirely empty rank.
+        base = first + (loader.dp_size * wave + loader.dp_rank) * loader.m
+        packs = [[docs[i]] if i < stop else [] for i in range(base, base + loader.m)]
+        mask, _ = _expected_rows(batch, packs, loader.size)
+        loss = batch.model_kwargs["loss_kwargs"]
+        assert torch.equal(loss["mtp_target_mask"], mask)
+        assert torch.equal(loss["stream_ids"], -batch.padding_mask.int())
+        inputs += int((~batch.padding_mask).sum())
+        losses += int(batch.labels.ne(-100).sum())
+    width = len(docs[0].tokens) - 1
+    supervised = sum(t[1] != -100 for t in docs[0].tokens[1:])
+    assert inputs == update.rank_inputs[loader.dp_rank]
+    assert losses == update.rank_losses[loader.dp_rank]
+    assert update.per_stream["mini"] == ((stop - first) * width, (stop - first) * supervised, stop - first)
+    assert update.dummy_slots == ((first - stop) % (loader.dp_size * loader.m)) * loader.size
+    assert loader.state_dict() == before
+    loader.commit(step)
+    return next_digest, update.row_hashes, loader.state_dict()
+
+
+def _finite_image_peers(rank, root, cfg, docs, size, expected):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.test_grain_record_loader import _reader
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "finite-store").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    try:
+        for step in (1, 2):
+            with _reader(cfg, rank=rank, dp=2, local=1, size=size) as loader:
+                dcp.load({"dataloader": loader}, checkpoint_id=root / f"finite-{step}")
+                assert loader.state_dict() == expected[step - 1][2]
+                assert _finite_image_draw(loader, docs, step) == expected[step]
+                dcp.save({"dataloader": loader}, checkpoint_id=root / f"finite-{step + 1}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_finite_packed_image_groups_dcp_replay_dp1_dp2_dp1(tmp_path):
+    """Replay the penultimate and last draws without carrying a model or optimizer."""
+    from dataclasses import replace
+
+    from tests.test_grain_prefetch_media import _mini
+    from tests.test_grain_record_loader import _reader
+
+    cfg, _, docs = _mini(tmp_path)
+    stream = cfg.streams[0].model_copy(update={"repeat": None, "choose": 9})
+    cfg = replace(cfg, streams=[stream], global_batch_size=3)
+    # One full image message per row. The 1:2:1 saved layout groups two
+    # logical rows even after returning to a one-slot physical wave.
+    size = len(docs[0].tokens)
+    expected = []
+    with _reader(cfg, local=2, size=size) as loader:
+        assert loader.main_steps == 3
+        for step in range(3):
+            expected.append(_finite_image_draw(loader, docs, step))
+            planner = json.loads(loader.state_dict()["data_plan"])["planner"]
+            assert planner["group_layout"] == [1, 2, 1] and planner["finite_rows"] == 9
+            if step == 0:
+                dcp.save({"dataloader": loader}, checkpoint_id=tmp_path / "finite-1", no_dist=True)
+        assert loader.prepare_step() is None
+    torch.multiprocessing.spawn(_finite_image_peers, args=(tmp_path, cfg, docs, size, expected), nprocs=2)
+    for saved_step in (2, 3):
+        with _reader(cfg, local=1, size=size) as cold:
+            dcp.load({"dataloader": cold}, checkpoint_id=tmp_path / f"finite-{saved_step}", no_dist=True)
+            assert cold.state_dict() == expected[saved_step - 1][2]
+            if saved_step == 2:
+                assert _finite_image_draw(cold, docs, 2) == expected[2]
+            assert cold.prepare_step() is None and cold.state_dict() == expected[-1][2]
+            totals = cold.terminal_audit["totals"]
+            assert totals["selected"] == totals["trained"] and totals["trained"][2] == 9
+            assert totals["dropped"] == [0, 0, 0]
+
+
+def _restore_with_shared_metadata(rank, root, cfg, initial, expected, refs, final):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.test_stream_loss_data import _build
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "metadata-store").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=90)
+    )
+    try:
+        with _build(cfg, rows=1, rank=rank, dp=2) as loader:
+            assert loader.state_dict() == initial
+            state = {"dataloader": loader.state_dict()}
+            dcp.load(state, checkpoint_id=root / "saved", no_dist=True)
+            loader.load_state_dict(state["dataloader"])
+            assert loader.group.probes == 0 and loader.state_dict() == state["dataloader"]
+            # peek includes actual materialized row hashes, not just the selection.
+            assert ck.peek(NS(dataloader=loader, config=NS(training=NS(steps=2)))) == expected
+            if rank == 0:
+                assert loader.planner.refs == refs
+            _consume_token_step(loader)
+            assert loader.state_dict() == final
+    finally:
+        dist.destroy_process_group()
+
+
+def test_shared_metadata_restores_uncached_dcp_with_new_workers_and_dp(tmp_path):
+    from dataclasses import replace
+
+    from tests.test_grain_plan import stream
+    from tests.test_stream_loss_data import _build, _grain
+
+    streams = [
+        stream(tmp_path, texts, sid, choose=2, pack_strategy="no_pack").config
+        for sid, texts in (("z", ["ABCDEF", "", "GHIJKL", "MNOPQR", ""]), ("a", ["uvwxyz", "abcdef", "", "ghijkl"]))
+    ]
+    # Four selected five-input rows, two global updates. Record the DCP
+    # before any cache exists so the cold run cannot supply its own oracle.
+    cfg = replace(_grain(streams), steps=None, global_batch_size=2, seed=17, window=2)
+    with _build(cfg) as loader:
+        initial = loader.state_dict()
+        _consume_token_step(loader)
+        saved = loader.state_dict()
+        dcp.save({"dataloader": saved}, checkpoint_id=tmp_path / "saved", no_dist=True)
+        expected = ck.peek(NS(dataloader=loader, config=NS(training=NS(steps=2))))
+        refs = loader.planner.refs
+        _consume_token_step(loader)
+        final = loader.state_dict()
+        assert json.loads(final["data_plan"])["exclusions"] == {"z": {"empty": 2}, "a": {"empty": 1}}
+
+    cold = replace(cfg, metadata_dir=str(tmp_path / "cold"), shared_metadata_dir=str(tmp_path / "shared"))
+    with _build(cold) as loader:
+        assert loader.group.probes > 0 and loader.state_dict() == initial
+        _consume_token_step(loader)
+        assert loader.state_dict() == saved
+
+    warm = replace(cold, metadata_dir=str(tmp_path / "warm"), num_workers=1, window=1)
+    torch.multiprocessing.spawn(
+        _restore_with_shared_metadata, args=(tmp_path, warm, initial, expected, refs, final), nprocs=2
+    )

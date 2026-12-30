@@ -13,27 +13,41 @@ class _Scheduler(ConfigModel):
     warmup_steps: int = Field(
         default=200,
         ge=0,
-        description="Explicit number of warmup steps. Use zero for no warmup. Omit when setting warmup_ratio.",
+        description=(
+            "Explicitly set either warmup_steps or warmup_ratio, even when using 200 steps. "
+            "For W warmup updates, update i (starting at 1) uses i/W of each group's base LR. "
+            "Use 0 to skip warmup. Warmup is capped at the schedule length."
+        ),
     )
     warmup_ratio: float | None = Field(
         default=None,
         gt=0,
         le=1,
-        description="Warm up for int(warmup_ratio * total_steps) steps. Omit when setting warmup_steps.",
+        description=(
+            "Alternative to warmup_steps. Use floor(warmup_ratio * planned main steps) warmup updates. "
+            "Grain resolves the step count after packing. A small ratio can give zero warmup updates."
+        ),
     )
     min_lr_ratio: float = Field(
         ...,
         ge=0,
         le=1,
-        description="Minimum learning rate as a fraction of the base rate. Constant schedules stay at the base rate.",
+        description=(
+            "Decay endpoint as a fraction of each optimizer group's base LR. This does not bound warmup. "
+            "TorchTitan reaches the endpoint on a virtual step after the last scheduled update. "
+            "The constant schedule uses 1.0 regardless of this value."
+        ),
     )
     decay_ratio: float | None = Field(
         default=None,
         ge=0,
         le=1,
         description=(
-            "Fraction of steps reserved for final decay. Omit to start decay after warmup. "
-            "For example, 0.2 holds the base rate until the final 20% of steps."
+            "Reserve the final fraction of the entire schedule for decay. For T steps and W warmup steps, "
+            "D = min(round(T * decay_ratio), T - W). Use 0.2 for a 20% decay window with a stable base LR "
+            "between warmup and decay (WSD). Omit for D = T - W. Use 0 to hold the base LR after warmup. "
+            "With D > 0, update T - D + 1 still uses the base LR and the endpoint is at T + 1. "
+            "Constant schedules ignore the decay window."
         ),
     )
 
@@ -71,19 +85,21 @@ class _Scheduler(ConfigModel):
 class CosineSchedulerConfig(_Scheduler):
     """Cosine decay to the specified minimum rate."""
 
-    name: Literal["cosine"] = Field(default="cosine", description="Cosine decay after warmup.")
+    name: Literal["cosine"] = Field(default="cosine", description="Use a half-cosine curve for the decay phase.")
 
 
 class LinearSchedulerConfig(_Scheduler):
     """Linear decay to the specified minimum rate."""
 
-    name: Literal["linear"] = Field(default="linear", description="Linear decay after warmup.")
+    name: Literal["linear"] = Field(default="linear", description="Reduce the LR linearly during the decay phase.")
 
 
 class SqrtSchedulerConfig(_Scheduler):
     """Square-root decay to the specified minimum rate."""
 
-    name: Literal["sqrt"] = Field(default="sqrt", description="Square-root decay after warmup.")
+    name: Literal["sqrt"] = Field(
+        default="sqrt", description="Scale the gap above the decay endpoint by 1 - sqrt(decay progress)."
+    )
 
 
 class ConstantSchedulerConfig(_Scheduler):

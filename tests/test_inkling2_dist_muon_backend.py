@@ -100,13 +100,22 @@ def test_backend_callback_binds_actual_named_item_and_plan_owner(monkeypatch):
     opt._ns_backend = "titaninfra"
     opt._compile_ns = True
     opt._ns_inductor_deterministic = False
-    opt.param_groups = [{"ns_steps": 4}]
+    from torchtitan.distributed.flex_shard.dist_muon import _MatrixBatchView
+
+    from titaninfra.optimizers import dist_muon_core
+
+    opt.param_groups = [{"ns_steps": 4, "adjust_lr_fn": "match_rms_adamw"}]
+    opt._ns_device = None
     seen = []
-    monkeypatch.setattr(backend, "inkling2_dist_muon_direction_", lambda view, **kwargs: seen.append((view, kwargs)))
+    calls = []
+    monkeypatch.setattr(backend, "_validate_compute_shape", lambda view, **kw: seen.append((view, kw)))
+    monkeypatch.setattr(dist_muon_core, "quintic_direction_", lambda view, **kw: calls.append((view, kw)))
 
     for fqn, contract in contracts.items():
-        item = SimpleNamespace(fqn=fqn, param=SimpleNamespace(shape=contract.shape), group_index=0)
-        view = object()
+        item = SimpleNamespace(fqn=fqn, param=SimpleNamespace(shape=contract.shape), group_index=0,
+                               storage_is_compute_ready=contract.expert, lr_reference_shape=contract.shape[-2:])
+        view = torch.empty(contract.storage_shape if contract.expert else contract.shape, device="meta")
+        opt._matrix_views_by_fqn = {fqn: (_MatrixBatchView(view.shape, view.stride(), 0),)}
         opt._compute_update(item, view)
         assert seen[-1] == (
             view,
@@ -116,12 +125,13 @@ def test_backend_callback_binds_actual_named_item_and_plan_owner(monkeypatch):
                 "compute_layout": contract.kernel_layout,
                 "mesh_degrees": contract.degrees,
                 "owned": True if fqn == _DENSE else None,
-                "steps": 4,
-                "ns_dtype": torch.float32,
-                "compile_ns": True,
-                "ns_inductor_deterministic": False,
             },
         )
+        assert calls[-1][0].shape == view.shape
+        assert calls[-1][1] == {
+            "steps": 4, "ns_dtype": torch.float32, "compile_ns": True, "ns_inductor_deterministic": False,
+        }
+    assert len(seen) == len(calls) == len(contracts)
     assert backend.Inkling2DistMuon._prepare_local is DistMuon._prepare_local
     assert backend.Inkling2DistMuon._apply_update is DistMuon._apply_update
     assert backend.Inkling2DistMuon.step is DistMuon.step

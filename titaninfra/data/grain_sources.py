@@ -1,10 +1,11 @@
 """Read-only snapshot coordinates. Stream, epoch and occurrence belong to the planner."""
 
+import errno
 import json
 import os
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from functools import partial
 from hashlib import file_digest, sha256
 from numbers import Integral
 from pathlib import Path
+from stat import S_ISREG
 from urllib.parse import unquote, urlsplit
 
 import grain
@@ -20,7 +22,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from titaninfra.data import grain_jsonl
+from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.data.grain_cache import Media, Remote
+from titaninfra.data.grain_index import IndexSession
 
 MAX_WINDOW = 1024
 JSONL_MEDIA_ERROR = (
@@ -29,16 +33,22 @@ JSONL_MEDIA_ERROR = (
 )
 _MEDIA_BLOCK_TYPES = ("image", "image_url", "input_image", "video", "media")
 _MEDIA_BLOCK_KEYS = ("image", "image_url", "media_bytes", "image_base64")
+# These are media inputs. Provenance such as video_id and arbitrary nested
+# metadata must not turn a text or image record into a video sample.
+_VIDEO_COLUMNS = frozenset({
+    "video", "videos", "video_bytes", "video_url", "video_path", "video_refs", "video_positions",
+    "video_frames", "pixel_values_videos", "grid_thw_videos", "video_grid_thw",
+})
 
 
-def _messages_media(messages) -> bool:
+def message_parts(messages):
     if isinstance(messages, str):
         try:
             messages = json.loads(messages)
         except json.JSONDecodeError:
-            return False
+            return
     if not isinstance(messages, list):
-        return False
+        return
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -46,22 +56,48 @@ def _messages_media(messages) -> bool:
             parts = message.get(key)
             if not isinstance(parts, list):
                 continue
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") in _MEDIA_BLOCK_TYPES:
-                    return True
-                if any(part.get(k) is not None for k in _MEDIA_BLOCK_KEYS):
-                    return True
-    return False
+            yield from (part for part in parts if isinstance(part, dict))
+
+
+def _has_video_column(data: dict) -> bool:
+    # A shared schema can have nulls or empty lists on image-only rows.
+    return not _VIDEO_COLUMNS.isdisjoint(data) and any(
+        data[k] is not None and data[k] != [] for k in _VIDEO_COLUMNS.intersection(data)
+    )
+
+
+def video_media(part) -> bool:
+    if not isinstance(part, dict):
+        return False
+    for key in ("type", "media_type", "mime_type"):
+        kind = part.get(key)
+        if isinstance(kind, str) and (kind in ("video", "video_url", "input_video") or kind.startswith("video/")):
+            return True
+    return _has_video_column(part)
+
+
+def reject_video(data: dict) -> None:
+    """Never let an unsupported clip disappear into a text or image example."""
+    if _has_video_column(data):
+        raise ValueError("unsupported video column in Grain training input")
+    media = data.get("media")
+    if isinstance(media, list) and any(video_media(item) for item in media):
+        raise ValueError("unsupported video in interleaved media")
 
 
 def row_has_media(data: dict, config) -> bool:
     """Return whether a row carries image/video/media content."""
     messages_key = getattr(config, "messages_key", "messages")
-    if getattr(config, "data_type", "text") == "messages" and _messages_media(data.get(messages_key)):
-        return True
-    return any(data.get(key) for key in ("images", "media", "image_refs"))
+    if getattr(config, "data_type", "text") == "messages":
+        for part in message_parts(data.get(messages_key)):
+            if (
+                part.get("type") in _MEDIA_BLOCK_TYPES
+                or any(part.get(k) is not None for k in _MEDIA_BLOCK_KEYS)
+                or video_media(part)
+                or video_media(part.get("source"))
+            ):
+                return True
+    return _has_video_column(data) or any(data.get(key) for key in ("images", "media", "image_refs"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +109,8 @@ class RawRow:
     source_format: str | None = None
 
 
-def _location(path: str | Path, split: str | None) -> str:
+def _local_path(path: str | Path) -> Path:
+    """Parse a local input before resolving symlinks or appending a physical split."""
     if not str(path).strip():
         raise ValueError("empty source path")
     uri = urlsplit(str(path))
@@ -84,7 +121,11 @@ def _location(path: str | Path, split: str | None) -> str:
             path = unquote(uri.path)
         else:
             raise ValueError("strict reads require local files or file URIs")
-    root = str(Path(path).resolve())
+    return Path(path)
+
+
+def _location(path: str | Path, split: str | None) -> str:
+    root = str(_local_path(path).resolve())
     if split is None:
         return root
     if not split or "/" in split or split in (".", ".."):
@@ -96,8 +137,16 @@ def _stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size
 
 
-def _verify(path, expected):
-    if not path.is_file() or _stamp(path.stat()) != expected:
+def _verify(path: Path, expected: tuple[int, ...]) -> None:
+    # Check type and identity on the same observation. Keep permission and
+    # storage failures distinct from a missing or replaced snapshot.
+    try:
+        current = path.stat()
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EBADF):
+            raise
+        raise ValueError(f"source drift: {path}") from exc
+    if not S_ISREG(current.st_mode) or _stamp(current) != expected:
         raise ValueError(f"source drift: {path}")
 
 
@@ -223,7 +272,8 @@ class IndexedSource:
     """Index one Lance table, Parquet or local JSONL file, or homogeneous flat directory.
 
     POSIX storage or verified Arrow origin cache. Explicit construction/restore hashes
-    all referenced files. Workers reuse local identity stamps; Lance requires
+    all referenced files unless sharing live verification in an IndexSession.
+    Workers reuse local identity stamps. Lance requires
     ordinary inline data, retained manifests and stable paths during native IO.
     Use project() to change top-level fields without repeating verification IO.
     """
@@ -239,7 +289,11 @@ class IndexedSource:
         media_root=None,
         _remote=None,
         _record_refs=False,
+        index: IndexSession | None = None,
+        _on_jsonl_row: Callable[[dict], None] | None = None,
     ) -> None:
+        if _remote or media_root is not None:
+            index = None
         self._remote = _remote
         self._media = Media(media_root) if media_root is not None else None
         root = _remote.identity if _remote else _location(path, split)
@@ -250,6 +304,16 @@ class IndexedSource:
         self._stamps = {}
         self._sizes = {}
         location = _remote.root if _remote else Path(root)
+        if index is not None and index.directory is not None:
+            source = location.resolve()
+            if source.is_relative_to(index.directory) or index.directory.is_relative_to(source):
+                raise ValueError("Grain index overlaps source")
+
+        def file_hash(path, handle):
+            if index is None:
+                return file_digest(handle, "sha256").hexdigest()
+            return index.file_hash(path, handle, self._stamps[path], file_digest)
+
         self._starts = []
         self._groups = []
         self._version = None
@@ -265,7 +329,7 @@ class IndexedSource:
                 hashes = {}
                 for path in _lance_files(location, ds):
                     with _bound(path, self._stamps) as handle:
-                        hashes[str(path.relative_to(location))] = file_digest(handle, "sha256").hexdigest()
+                        hashes[str(path.relative_to(location))] = file_hash(path, handle)
                 ds = lance.dataset(str(location), version=self._version)
                 if _lance_files(location, ds) != list(self._stamps):
                     raise ValueError("Lance manifest drift")
@@ -288,13 +352,22 @@ class IndexedSource:
             for path in paths:
                 with self._open(path) as handle:
                     if self._json is not None:
-                        offsets, entry = grain_jsonl.index(handle, path, self._json)
+                        if index is None:
+                            offsets, entry = grain_jsonl.index(handle, path, self._json)
+                        else:
+                            # A single cold file can supply the entire logical audit.
+                            # The whole file must fit even one Records.take byte budget.
+                            stamp = self._stamps[path]
+                            small = len(paths) == 1 and stamp[-1] <= DEFAULT_RECORD_WINDOW_BYTES
+                            offsets, entry = index.jsonl(
+                                path, handle, stamp, self._json, file_digest, on_row=_on_jsonl_row if small else None,
+                            )
                         files.append(entry)
                         self._starts.append(self._length)
                         self._groups.append((path, offsets))
                         self._length += entry["rows"]
                         continue
-                    digest = file_digest(handle, "sha256").hexdigest()
+                    digest = file_hash(path, handle)
                     handle.seek(0)
                     reader = pq.ParquetFile(handle)
                     if not files:
@@ -335,7 +408,10 @@ class IndexedSource:
         return self._remote.table() if self._remote else nullcontext(Path(self._root))
 
     @classmethod
-    def from_stream(cls, config, *, manifest: dict | None = None, media_root=None) -> "IndexedSource":
+    def from_stream(
+        cls, config, *, manifest: dict | None = None, media_root=None, index: IndexSession | None = None,
+        _on_jsonl_row: Callable[[dict], None] | None = None,
+    ) -> "IndexedSource":
         """Bind the configured origin and semantic schema before admission."""
         path = config.local if config.remote is None else config.remote
         if config.remote is not None and urlsplit(str(path)).path.rstrip("/").endswith(".jsonl"):
@@ -349,6 +425,8 @@ class IndexedSource:
             split=config.split,
             manifest=manifest,
             media_root=media_root,
+            index=index,
+            _on_jsonl_row=_on_jsonl_row,
             _remote=Remote(config, manifest) if config.remote is not None else None,
         )
         if source._json is not None and config.resolution_policy is not None:
@@ -397,6 +475,7 @@ class IndexedSource:
     def _set_columns(self, columns, kinds):
         if isinstance(columns, str):
             raise TypeError("expected a sequence of column names")
+        self._video_columns = _VIDEO_COLUMNS & self._fields
         if self._json is not None:
             self._columns = tuple(self._json if columns is None else columns)
             selected = frozenset(self._columns)
@@ -418,7 +497,10 @@ class IndexedSource:
         for name, kind in (kinds or {}).items():
             if name not in self._columns or not _matches(self._schema.field(name).type, kind):
                 raise ValueError(f"expected {kind} schema for projected field {name}")
-        self._projection = pa.schema([self._schema.field(name) for name in self._columns])
+        # Read any omitted video columns within the same window and byte
+        # budget. A projection may discard empty slots, never a clip.
+        self._hidden = tuple(sorted(self._video_columns.difference(self._columns)))
+        self._projection = pa.schema([self._schema.field(name) for name in self._columns + self._hidden])
 
     def project(self, columns: Sequence[str], *, kinds: dict[str, str] | None = None) -> "IndexedSource":
         """Share the verified index. Optional kinds: text, messages (JSON or structs), media (structs with bytes)."""
@@ -429,9 +511,9 @@ class IndexedSource:
     def _checked(self, table, count):
         if table.num_rows != count:
             raise ValueError("source row count mismatch")
-        if len(table.column_names) != len(self._columns) or set(table.column_names) != set(self._columns):
+        if len(table.column_names) != len(self._projection) or set(table.column_names) != set(self._projection.names):
             raise ValueError("source schema mismatch")
-        ordered = table.select(list(self._columns))
+        ordered = table.select(self._projection.names)
         if not ordered.schema.equals(self._projection):
             raise ValueError("source schema mismatch")
         return ordered
@@ -479,6 +561,8 @@ class IndexedSource:
                     if len(raw) != end - start:
                         raise ValueError(f"{path}: line {line}, offset {start}: short JSONL read")
                     row = grain_jsonl.decode(raw, path, line, start)
+                    if self._video_columns:
+                        reject_video(row)
                     data = {k: v for k, v in row.items() if k in self._projection}
                     rows[pos] = RawRow(self.digest, indices[pos], data, frozenset(row), "jsonl")
         self._verify_snapshot()
@@ -496,7 +580,7 @@ class IndexedSource:
         if self._json is not None:
             self._verify_snapshot()
             return self._take_jsonl(indices, max_bytes)
-        columns = list(self._columns)
+        columns = self._projection.names
 
         def unpack(table):
             nonlocal max_bytes
@@ -504,7 +588,13 @@ class IndexedSource:
                 max_bytes -= table.nbytes
                 if max_bytes < 0:
                     raise ValueError("raw projected bytes budget")
-            return table.to_pylist()
+            records = table.to_pylist()
+            if self._video_columns:
+                for row in records:
+                    reject_video(row)
+                    for name in self._hidden:
+                        del row[name]
+            return records
 
         self._verify_snapshot()
         if self._version is not None:

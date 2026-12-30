@@ -6,17 +6,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from math import ceil, prod
+from types import EllipsisType
 from typing import TYPE_CHECKING
 
+from titaninfra.config._dist_muon import resolve_dist_muon
 from titaninfra.config._inkling2 import MODEL_FLAVORS
+from titaninfra.config._kimi_vl_matrices import kimi_vl_parameter_role
 from titaninfra.config.gpu import resolve_generator_slots
-from titaninfra.config.train import compile_freeze_patterns
 from titaninfra.config.vllm import DEFAULT_SERVER_MAX_MODEL_LEN
+
+from .shapes import needs_preload_freeze_check, parameter_ownership
 
 if TYPE_CHECKING:
     from titaninfra.config import ClusterConfig, ModelConfig, RLConfig, TrainConfig
 
     from .mesh import Allocation, Mesh
+    from .ownership import ParameterOwnership
     from .shapes import ShapeReport
 
 
@@ -146,83 +151,153 @@ class _Inventory:
     experts: int | None = None
     active_experts: int | None = None
     largest_gather: int | None = None
+    largest_reduction: int | None = None
     largest_export: int | None = None
+    prediction_weights: int = 0
+    active_predictions: int = 0
 
 
-def _inventory(model, train, shapes, mesh, rl, assumptions, pending):
+def _matrix_owners(
+    model: ModelConfig, train: TrainConfig, shapes: ShapeReport, mesh: Mesh, pending: list[str],
+    *, saved_matrix_layout: str | None = None,
+) -> set[str] | None:
+    """Match active storage to the same roles consumed by the matrix optimizers."""
+    from .shapes import _ADAMW, _DENSE, _EXPERT, _QUERY, _layout, mini_language_inventory
+
+    adapter = resolve_dist_muon(
+        train, model, dp_shard=mesh.dp_shard, saved_matrix_layout=saved_matrix_layout
+    ).layout
+    if adapter not in ("loop", "kimi_vl"):
+        # Unbound v2 reports use the text matrix family for this unmeasured
+        # cost. Changing that pending label alone would invalidate their bytes.
+        label = "matrix" if adapter == "qkv" and saved_matrix_layout is None else adapter
+        pending.append(f"Trace DistMuon {label} matrix ownership before counting local state.")
+        return None
+
+    text = mini_language_inventory() if adapter == "loop" else {}
+    aliases = dict(shapes.aliases)
+    matrices = set()
+    for layout in shapes.layouts:
+        for name in layout.names:
+            if name in aliases or name.startswith("vision_encoder."):
+                continue
+            if adapter == "loop":
+                shape, role = text.get(name, (None, None))
+                if shape != layout.shape or role not in (_DENSE, _EXPERT, _ADAMW, _QUERY):
+                    pending.append(f"Resolve DistMuon role and shape for {name}.")
+                    return None
+                matrix = role in (_DENSE, _EXPERT)
+            else:
+                try:
+                    role = kimi_vl_parameter_role(name, layout.shape)
+                except ValueError as exc:
+                    pending.append(f"Resolve DistMuon role and shape for {name}. {exc}")
+                    return None
+                matrix = role in ("dense", "expert")
+                if role == "dense" and len(layout.shape) == 3:
+                    role = "stacked"
+            # Momentum follows the physical shard even when an owner gathers
+            # whole matrices or receives no rows for a particular tensor.
+            expected = _layout([name], layout.shape, role, mesh.dp_shard, mesh.ep)
+            if (layout.first_axis, layout.matrix_rows) != (expected.first_axis, expected.matrix_rows):
+                pending.append(f"Verify DistMuon storage placement for {name} on the proposed mesh.")
+                return None
+            if matrix:
+                matrices.add(name)
+    return matrices
+
+
+def _inventory(
+    model, train, shapes, mesh, owners: ParameterOwnership | None, assumptions, pending, *, saved_matrix_layout=None
+):
     local = shapes.local_parameters
     if not local:
         pending.append("Trace physical parameter shards before estimating trainer storage and FSDP payloads.")
         return _Inventory()
     if len(local) != mesh.dp_shard or mesh.tp * mesh.cp * mesh.pp != 1:
         raise ValueError("Parameter layouts must match the proposed trainer shard coordinates.")
-    rules = train.freeze_params or ()
-    if rules and train.data_loading == "full_preload" and rl is None:
-        assumptions.append("In-memory freeze_params sets LR to zero. Gradients and optimizer state remain allocated.")
-        rules = ()
-    frozen_vision = set()
-    if train.vision_training is not None:
-        if model.family != "inkling2_loop" or not shapes.layouts:
-            pending.append("Resolve vision backbone and connector training groups before counting active weights.")
-            return _Inventory()
-        # Mini declares the nested merger as its connector. SFT trains both
-        # groups by default while RL inherits the frozen vision policy.
-        for group in ("backbone", "connector"):
-            if train.vision_training.lr_multiplier_for(group, frozen_by_default=rl is not None) is None:
-                frozen_vision.add(group)
-    if not shapes.layouts:
-        pending.append("Per-tensor layouts are needed for collective staging, export chunks and optimizer roles.")
-        if model.freeze_router:
-            return _Inventory()
-        if rules:
-            if tuple(rules) != ("vision_encoder",) or len(shapes.local_vision_parameters) != len(local):
-                return _Inventory()
-            local = tuple(n - v for n, v in zip(local, shapes.local_vision_parameters, strict=True))
-        return _Inventory(active=local)
-
-    patterns = compile_freeze_patterns(rules)
+    if owners is None:
+        pending.append("Reconcile physical shards, ties and transformed owners before counting gradients and state.")
+        return _Inventory()
+    if owners.legacy_zero_lr:
+        assumptions.append("Historical zero-LR groups retain gradients, optimizer state and gradient reductions.")
+    if not owners.draft_only and train.moe_bias_schedule and train.moe_bias_schedule.calibration_steps:
+        assumptions.append("The calibration zero LR does not remove gradients, optimizer state or gradient reductions.")
+    if owners.frozen and not owners.draft_only:
+        assumptions.append(
+            "Frozen target weights remain resident and participate in forward gathers. "
+            "Only trainable target parameters contribute gradients, reductions and optimizer state."
+        )
+        pending.append(
+            "Verify skipped weight gradients and collectives, saved activations and recomputation on workers. "
+            "Frozen operations can still require input gradients. Measure warm step time and peak bytes."
+        )
+    trainable = set(owners.trainable)
+    matrices = None
+    if not owners.draft_only and train.optimizer.name == "DistMuon":
+        matrices = _matrix_owners(model, train, shapes, mesh, pending, saved_matrix_layout=saved_matrix_layout)
+    aliases = dict(shapes.aliases)
     active, muon = [0] * mesh.dp_shard, [0] * mesh.dp_shard
-    experts = active_experts = largest_gather = largest_export = 0
+    experts = active_experts = largest_gather = largest_reduction = largest_export = 0
+    prediction_weights = active_predictions = 0
     for layout in shapes.layouts:
         numel = prod(layout.shape)
-        live = 0
+        live = matrix_count = 0
         for name in layout.names:
+            if name in aliases:
+                continue
             expert = ".routed_experts." in name
+            prediction = name.startswith(("mtp.", "mtp_layers."))
+            if prediction:
+                prediction_weights += numel
             width = mesh.edp_shard if expert else mesh.dp_shard
+            payload = numel // mesh.ep if expert else numel
             if width > 1:
-                largest_gather = max(largest_gather, numel // mesh.ep if expert else numel)
+                largest_gather = max(largest_gather, payload)
             if expert:
                 experts += numel
-            if frozen_vision and name.startswith("vision_encoder."):
-                group = "connector" if name.startswith("vision_encoder.merger.") else "backbone"
-                if group in frozen_vision:
-                    continue
-            if (model.freeze_router and name.endswith(".router.gate.weight")) or any(p.search(name) for p in patterns):
+            if name not in trainable:
                 continue
+            if width > 1:
+                largest_reduction = max(largest_reduction, payload)
             live += 1
-            largest_export = max(largest_export, numel)
+            if matrices and name in matrices:
+                matrix_count += 1
+            if prediction:
+                active_predictions += numel
+            else:
+                largest_export = max(largest_export, numel)
             if expert:
                 active_experts += numel
         for shard in range(mesh.dp_shard):
-            size = prod(layout.local_shape(shard)) * live
-            active[shard] += size
-            if layout.muon_matrix_shape:
-                muon[shard] += size
-    return _Inventory(tuple(active), tuple(muon), experts, active_experts, largest_gather, largest_export)
+            size = prod(layout.local_shape(shard))
+            active[shard] += size * live
+            muon[shard] += size * matrix_count
+    return _Inventory(
+        tuple(active),
+        tuple(muon) if matrices else (),
+        experts,
+        active_experts,
+        largest_gather,
+        largest_reduction,
+        largest_export,
+        prediction_weights,
+        active_predictions,
+    )
 
 
-def _optimizer(train, model, inventory, moment_width, assumptions, pending):
+def _optimizer(train, inventory, master_width, moment_width, assumptions, pending):
     if train.optimizer.name == "AdamW":
         return tuple(n * 2 * moment_width for n in inventory.active)
-    if (
-        train.optimizer.name == "DistMuon"
-        and model.name == "inkling2_loop/Mini"
-        and inventory.muon
-        and any(inventory.muon)
-    ):
-        assumptions.append("Mini DistMuon uses one FP32 momentum per candidate element and AdamW pairs elsewhere.")
-        pending.append("Confirm DistMuon candidate ownership, redistribution and Newton–Schulz workspace on workers.")
-        return tuple(m * 4 + (n - m) * 2 * moment_width for n, m in zip(inventory.active, inventory.muon, strict=True))
+    if train.optimizer.name == "DistMuon" and any(inventory.muon):
+        assumptions.append(
+            f"DistMuon uses one {master_width}-byte momentum per local matrix element and two "
+            f"{moment_width}-byte AdamW moments per other trainable element. Tied storage counts once."
+        )
+        pending.append("Verify DistMuon role bindings, redistribution and Newton–Schulz workspace on workers.")
+        return tuple(
+            m * master_width + (n - m) * 2 * moment_width for n, m in zip(inventory.active, inventory.muon, strict=True)
+        )
     pending.append(f"Resolve {train.optimizer.name} matrix and AdamW groups before counting optimizer storage.")
     return ()
 
@@ -288,7 +363,8 @@ def _traffic(model, mesh, cluster, allocation, shapes, inventory, compute, reduc
 def _communication_buffer(model, mesh, inventory, compute, reduction, residual, routed, kv):
     buffers = [0]
     if mesh.dp_shard > 1 or mesh.edp_shard > 1:
-        buffers.append(_bytes(inventory.largest_gather, max(compute, reduction)))
+        buffers.append(_bytes(inventory.largest_gather, compute))
+        buffers.append(_bytes(inventory.largest_reduction, reduction))
     if mesh.ep > 1:
         buffers.append(_bytes(routed, 2))
     if mesh.tp > 1 or mesh.pp > 1:
@@ -310,7 +386,15 @@ def _block_inputs(model, shapes, tokens, residual, assumptions, pending):
     """Estimate logical device inputs and the simultaneous host pool for one microbatch."""
     inputs = None
     if shapes.effective_layers and model.pp == 1:
-        inputs = _bytes(residual, shapes.effective_layers)
+        streams = next((p.shape[0] for p in shapes.layouts if "hc_head_base" in p.names), 1)
+        inputs = _bytes(residual, shapes.effective_layers * streams)
+        if any(name.startswith(("mtp.", "mtp_layers.")) for p in shapes.layouts for name in p.names):
+            depth = shapes.effective_layers - shapes.num_layers
+            inputs = _sum(inputs, _bytes(residual, depth))
+            assumptions.append(
+                f"Training includes {depth} prediction blocks with one additional token embedding per depth "
+                f"and {streams} residual streams per block. Measure extra head logits and loss workspace."
+            )
     if inputs is None:
         pending.append("Resolve block widths, layer visits and pipeline stage lifetimes for activation estimates.")
     if model.ac_mode != "full" or model.ac_offload_regions:
@@ -368,8 +452,15 @@ def _serving(rl, shapes, allocation, inventory, assumptions, pending):
         cache = 2 * 2 * shapes.num_kv_heads * shapes.head_dim * shapes.effective_layers * context * concurrency
     else:
         pending.append("Trace the serving model's attention and recurrent cache layout before estimating KV bytes.")
-    weights = _bytes(shapes.global_parameters, 2)
-    payload = sum(inventory.active) * 2 if inventory.active else None
+    policy = shapes.global_parameters
+    if policy is not None and inventory.prediction_weights:
+        policy -= inventory.prediction_weights
+        assumptions.append(
+            "The generator and dense policy refresh exclude trainer-only prediction layers. "
+            "Shared embeddings and the output projection count once each, or once together when tied."
+        )
+    weights = _bytes(policy, 2)
+    payload = (sum(inventory.active) - inventory.active_predictions) * 2 if inventory.active else None
     if rl.weights.backend != "nccl" or rl.weights.match_inkling2_hf_export_dtypes:
         payload = None
         pending.append("Measure sparse deltas, shadow copies or HF mixed-dtype publication buffers.")
@@ -410,18 +501,28 @@ def estimate_costs(
     allocation: Allocation,
     shapes: ShapeReport,
     rl: RLConfig | None,
+    ownership: ParameterOwnership | None | EllipsisType = ...,
+    saved_matrix_layout: str | None = None,
 ) -> CostReport:
-    """Estimate local bytes from an already resolved allocation. Only storage floors reject a candidate."""
+    """Use the candidate's ownership (including unknown) or resolve it for a standalone call."""
+    draft_only = rl is None and getattr(train.speculative, "draft_only", False)
     pending = [
         "Measure per-device allocated and reserved peaks, allocator overhead and available capacity on the workers.",
         "Verify device support and measure collective latency, workspace and overlap on the actual interconnect.",
     ]
-    assumptions = [
+    storage = (
+        "Bytes use decimal GPU capacity. The frozen target storage floor uses the narrower of parameter and "
+        "compute precision. Phase estimates budget parameter precision for all target weights.",
+        "draft_only keeps target weights and forward gathers without target backward or optimizer state.",
+    ) if draft_only else (
         "Bytes use decimal GPU capacity. Only mandatory resident trainer master weights form the capacity floor.",
         "Warm gradients use master precision. AdamW counts two moments per active element, excluding step counters. "
         "BF16 state uses two bytes per moment. Native state follows parameter storage.",
         "Training counts one hidden block input per effective layer visit for one full microbatch. "
         "Logits, intra-block temporaries, padding overhead and allocator reservations are excluded.",
+    )
+    assumptions = [
+        *storage,
         "Collective bytes are outbound per rank. FSDP counts one sweep, replica reduction one synchronization, "
         "and other axes one layer operation. Ring estimates ignore padding. EP assumes uniform top-k traffic. "
         "PP counts one boundary send and CP one exchange of KV blocks.",
@@ -438,13 +539,46 @@ def estimate_costs(
         pending.append("Set cluster.gpu_memory_gb to check mandatory trainer storage against nominal capacity.")
     master = 4 if model.param_dtype == "fp32" else 2
     compute = 4 if model.dtype == "fp32" else 2
+    # TorchTitan narrows frozen parameters before fully_shard. The CPU shape
+    # inventory lacks per-module exceptions, so separate admission from budgeting.
+    floor_width = min(master, compute) if draft_only else master
+    if floor_width < master:
+        pending.append(
+            "Verify resident frozen target bytes on workers. Weights in preserve_dtype_params retain "
+            "their original precision and can exceed the storage floor."
+        )
     reduction = 4 if model.reduce_dtype == "fp32" else 2
     moment = 2 if train.optimizer.state_dtype == "bf16" else master
     if model.dtype == "mxfp8":
         pending.append("MXFP8 uses a BF16 compute reference. Measure packed weights, scales and conversion workspaces.")
-    inventory = _inventory(model, train, shapes, mesh, rl, assumptions, pending)
-    optimizer = _optimizer(train, model, inventory, moment, assumptions, pending)
-    fraction = train.optimizer.adamw_moment_cpu_offload_fraction if train.optimizer.name == "AdamW" else 0.0
+    if ownership is ...:
+        ownership = parameter_ownership(model, train, shapes, rl=rl)
+    if needs_preload_freeze_check(train):
+        if ownership is not None and not ownership.legacy_zero_lr:
+            assumptions.append("Fresh full_preload estimates assume no saved optimizer in the checkpoint folder.")
+        pending.append(
+            "Verify saved optimizer groups for historical zero-LR parameters before full_preload resume. "
+            "A local checkpoint takes precedence over model-only initialization."
+        )
+    request = (rl if rl is not None else train).speculative
+    if request is not None and request.detached:
+        assumptions.append("Target storage excludes the independent draft and its optimizer.")
+        pending.append("Measure private draft state, gradients and retained target features on workers.")
+    if draft_only and ownership is not None and (not ownership.draft_only or ownership.trainable):
+        raise ValueError("draft_only needs a fully frozen target")
+    if draft_only and ownership is None:
+        pending.append("Trace frozen target weights and forward gathers on the worker mesh.")
+        inventory = _Inventory(active=(0,) * mesh.dp_shard, active_experts=0, largest_reduction=0)
+    else:
+        inventory = _inventory(
+            model, train, shapes, mesh, ownership, assumptions, pending, saved_matrix_layout=saved_matrix_layout
+        )
+    if draft_only:
+        optimizer = (0,) * mesh.dp_shard
+        fraction = 0.0
+    else:
+        optimizer = _optimizer(train, inventory, master, moment, assumptions, pending)
+        fraction = train.optimizer.adamw_moment_cpu_offload_fraction if train.optimizer.name == "AdamW" else 0.0
     if 0 < fraction < 1:
         pending.append("AdamW host placement uses the requested byte fraction. Verify rounding to whole parameters.")
     tokens = train.local_batch_size * train.seq_len // mesh.cp
@@ -461,7 +595,12 @@ def estimate_costs(
         pending,
     )
     comm = _communication_buffer(model, mesh, inventory, compute, reduction, residual, routed, kv)
-    inputs, host_inputs = _block_inputs(model, shapes, tokens, residual, assumptions, pending)
+    if draft_only:
+        # No saved target backward inputs. Forward temporaries and detached
+        # decoder features still need measurement before estimating a peak.
+        inputs, host_inputs = None, 0
+    else:
+        inputs, host_inputs = _block_inputs(model, shapes, tokens, residual, assumptions, pending)
     gen_weights, cache, payload = _serving(rl, shapes, allocation, inventory, assumptions, pending)
     trainers = {device: rank for rank, device in enumerate(allocation.trainer_device_ids)}
     replicas = {device: i for i, device in enumerate(allocation.generator_device_ids)}
@@ -486,22 +625,28 @@ def estimate_costs(
             )
             continue
         rank, replica = trainers.get(device), replicas.get(device)
-        weight = grad = state = host = host_grad = 0
+        weight = weight_floor = grad = state = host = host_grad = 0
         if rank is not None:
             shard = rank % mesh.dp_shard
-            weight = shapes.local_parameters[shard] * master if shapes.local_parameters else None
+            local = shapes.local_parameters[shard] if shapes.local_parameters else None
+            weight = _bytes(local, master)
+            weight_floor = _bytes(local, floor_width)
             grad = inventory.active[shard] * master if inventory.active else None
             state = optimizer[shard] if optimizer else None
             if model.cpu_offload:
                 host, host_grad = _sum(weight, state), grad
-                weight = grad = state = 0
+                weight = weight_floor = grad = state = 0
             elif fraction and state is not None:
                 host = ceil(state * fraction)
                 state -= host
-            if capacity is not None and weight is not None and weight > capacity:
+            if capacity is not None and weight_floor is not None and weight_floor > capacity:
+                basis = (
+                    f"frozen target weights at {floor_width} bytes per element"
+                    if draft_only else f"model.param_dtype={model.param_dtype} weights"
+                )
                 violations.append(
-                    f"Trainer rank {rank} on device {device} needs at least {weight} bytes for "
-                    f"model.param_dtype={model.param_dtype} weights. cluster.gpu_memory_gb allows "
+                    f"Trainer rank {rank} on device {device} needs at least {weight_floor} bytes for "
+                    f"{basis}. cluster.gpu_memory_gb allows "
                     f"{capacity} bytes. Increase capacity or shard over more trainer devices."
                 )
 
@@ -565,7 +710,7 @@ def estimate_costs(
                 )
             )
         ranks.append(
-            RankCost(device, rank, replica, weight, target, payload if replica is not None else 0, tuple(phases))
+            RankCost(device, rank, replica, weight_floor, target, payload if replica is not None else 0, tuple(phases))
         )
     if capacity is not None and any(
         p.estimated_bytes is not None and p.estimated_bytes > capacity for r in ranks for p in r.phases

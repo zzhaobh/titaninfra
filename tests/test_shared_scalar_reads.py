@@ -90,7 +90,7 @@ def test_grain_final_read_and_disabled_safety(monkeypatch, mode):
             for loss in (1.0, float("inf") if "nonfinite" in mode else 2.0):
                 self.index += 1
                 batch = torch.tensor(loss), None, torch.tensor([0.25, 1.0])
-                yield SimpleNamespace(to_input_dict=lambda device, batch=batch: batch)
+                yield SimpleNamespace(labels=torch.tensor([1, 1, -100]), to_input_dict=lambda device, batch=batch: batch)
 
         def close(self):
             events.append("closed")
@@ -127,4 +127,80 @@ def test_grain_final_read_and_disabled_safety(monkeypatch, mode):
     expected = ["reset", "read", "read"] if enabled else []
     if mode == "normal":
         expected.append({"loss": 0.75, "step": 7, "extra_metrics": {"validation_metrics/weight_sum": 2.5}})
+    assert events == [*expected, "closed"] and model.training
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("mode", ["plain", "weighted", "first-nonfinite", "read-error"])
+def test_validation_reads_one_device_pair_after_final_batch(monkeypatch, mode):
+    from titaninfra.data.grain_workers import Group
+    from titaninfra.engine.grain import DenseValidator
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    events = []
+    model = _Model().cuda()
+    labels = torch.tensor([0, 1, -100])
+    weights = torch.tensor([0.25, 1 + 2**-40, 0.0], dtype=torch.float64) if mode == "weighted" else None
+
+    class Loader:
+        group, index = Group(), 0
+        info = SimpleNamespace(global_input_tokens=3, global_loss_tokens=2)
+
+        def __iter__(self):
+            for value in (float("nan") if mode == "first-nonfinite" else 1.0, 2.0):
+                self.index += 1
+                batch = (
+                    torch.tensor(value, device="cuda"),
+                    labels.cuda(),
+                    weights.cuda() if weights is not None else None,
+                )
+                yield SimpleNamespace(labels=labels, to_input_dict=lambda device, batch=batch: batch)
+                events.append(self.index)
+
+        def close(self):
+            events.append("closed")
+
+    processor = SimpleNamespace(
+        reset=lambda: None, log_validation=lambda **kwargs: events.append(kwargs), ntokens_since_last_log=0
+    )
+    validator = SimpleNamespace(
+        config=SimpleNamespace(steps=2),
+        dl_config=SimpleNamespace(build=lambda **kwargs: Loader()),
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=None,
+        seq_len=3,
+        num_tokens_per_microbatch=3,
+        vision_processor=None,
+        parallelism_context=SimpleNamespace(activate_spmd=nullcontext),
+        parallelism=None,
+        metrics_processor=processor,
+        loss_fn=lambda x, y, **kw: (x, {}),
+    )
+    tolist = torch.Tensor.tolist
+
+    def read(tensor):
+        assert tensor.is_cuda and tensor.dtype == torch.float64 and tensor.shape == (2,)
+        assert events == [1, 2]
+        events.append("read")
+        if mode == "read-error":
+            raise RuntimeError("failed device read")
+        return tolist(tensor)
+
+    def reject(*args):
+        pytest.fail("unexpected per-batch scalar read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "tolist", read)
+        for name in ("item", "__float__", "cpu"):
+            patch.setattr(torch.Tensor, name, reject)
+        error = {"first-nonfinite": "Nonfinite", "read-error": "failed device read"}
+        with pytest.raises(RuntimeError, match=error[mode]) if mode in error else nullcontext():
+            DenseValidator.validate(validator, [model], 7)
+    expected = [1, 2, "read"]
+    if mode not in error:
+        assert processor.ntokens_since_last_log == 6
+        weight = 2.5 + 2**-39 if weights is not None else 4.0
+        expected.append({"loss": 0.75, "step": 7, "extra_metrics": {"validation_metrics/weight_sum": weight}})
     assert events == [*expected, "closed"] and model.training

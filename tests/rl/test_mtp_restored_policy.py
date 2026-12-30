@@ -14,7 +14,7 @@ from tests.rl.test_runtime import (
     _publish_receipt,
     _verification,
 )
-from titaninfra.config import Inkling2MTPConfig
+from titaninfra.config import MTPConfig
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 from titaninfra.rl.runtime import monarch
 from titaninfra.rl.services.generator_pool import GeneratorPool
@@ -25,7 +25,7 @@ def _resume(monkeypatch, tmp_path, *, mtp, serving=None, sampled=False):
     for key in ("TITANINFRA_RUN_IDENTITY", "WORLD_SIZE", "RANK", "TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT"):
         monkeypatch.delenv(key, raising=False)
     if mtp:
-        draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+        draft = MTPConfig(raw_model_path=str(tmp_path))
         config = build_mtp_config(tmp_path, mtp=draft, rollout_draft=serving)
     else:
         config = build_config(tmp_path, saturated=True)
@@ -79,8 +79,9 @@ def _resume(monkeypatch, tmp_path, *, mtp, serving=None, sampled=False):
         actor.probe._returns = replace(_make_completion("rl-probe-v1-1", 1), token_ids=(index, 13))
 
     # Exercise the real startup transaction and replica pool, without local HF assets or a DCP.
-    def checkpoint_step(recipe, digest):
+    def checkpoint_step(recipe, digest, *, draft):
         assert mtp and recipe.mtp == config.mtp and digest is None
+        assert draft is not None
         return 1
 
     monkeypatch.setattr(monarch, "_bound_checkpoint_step", checkpoint_step)

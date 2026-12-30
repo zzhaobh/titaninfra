@@ -12,7 +12,7 @@ vLLM token-in/token-out；评估生产路径不会调用 Jinja `apply_chat_templ
 
 ## 运行与多 Checkpoint 对比
 
-这里对生成的答案评分。要核对 `full_preload` 训练的二值损失掩码，请单独检查[编码标签](api.md#to_ir_messages)。
+这里对生成的答案评分。要核对 SFT 示例的二值损失掩码，请单独检查[编码标签](api.md#to_ir_messages)。
 
 用同一组纯文本问题对比 Kimi-VL-A3B Thinking（16B MoE）的两个检查点。两次评估使用同一套配套的本地分词器。允许执行本地 Python 代码前，请先审查 `tokenization_moonshot.py`。
 

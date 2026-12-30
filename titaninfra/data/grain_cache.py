@@ -3,6 +3,7 @@
 import fcntl
 import os
 import re
+import stat
 from contextlib import contextmanager
 from hashlib import file_digest, sha256
 from pathlib import Path
@@ -10,6 +11,39 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from pyarrow import fs
+
+
+def cache_root() -> Path | None:
+    """Resolve the per-user location without opening or creating a cache."""
+    base = Path(os.getenv("XDG_CACHE_HOME") or "/var/tmp")
+    return base.resolve() / f"titaninfra-grain-{os.geteuid()}" if base.is_absolute() else None
+
+
+def cache_directory(layer: str, configs, *, create: bool = True) -> Path | None:
+    """Open an optional, per-user preparation cache outside all dataset trees."""
+    from titaninfra.data.grain_metadata import check_directory
+
+    if layer not in ("index-v1", "admission-v1", "prepared-v1"):
+        raise ValueError("unknown Grain cache layer")
+    try:
+        root = cache_root()
+        if root is None:
+            return None
+        uid = os.geteuid()
+        if not create and not (root / layer).exists():
+            return None
+        check_directory(root, configs)
+        for path in (root, root / layer):
+            if create:
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+                return None
+        return root / layer
+    except (OSError, ValueError, RuntimeError):
+        # Includes overlap, read-only homes and symlink loops. Never chmod
+        # an existing directory or relax source checks to enable reuse.
+        return None
 
 
 def _filesystem(uri):

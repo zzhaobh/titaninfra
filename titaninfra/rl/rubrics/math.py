@@ -18,10 +18,10 @@ removed).
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
+from titaninfra.rl.rubrics._text import rollout_text
 from titaninfra.rl.types import Completion, Rollout, RubricOutput
 
 _NUMBER_RE = re.compile(
@@ -91,45 +91,6 @@ def _canonical_decimal(value: str) -> Decimal | None:
     return number
 
 
-def _message_content(message: Mapping, source: object) -> str:
-    content = message.get("content")
-    if not isinstance(content, str):
-        raise TypeError(
-            f"cannot extract text: message content must be a string for {type(source).__name__}, got {content!r}"
-        )
-    return content
-
-
-def _rollout_text(rollout: object) -> str:
-    """Extract the assistant text to score.
-
-    Supported inputs: ``str``; a canonical ``Rollout`` (last turn's completion
-    message content); a ``Completion``; a ``Mapping`` shaped like
-    ``{"message": {"content": ...}}`` or ``{"content": ...}``; or an object
-    with a string ``final_text`` attribute. Anything else raises ``TypeError``
-    instead of silently stringifying a record into its dataclass repr.
-    """
-    if isinstance(rollout, str):
-        return rollout
-    if isinstance(rollout, Rollout):
-        if not rollout.turns:
-            raise TypeError("cannot extract text from a Rollout with no turns")
-        return _message_content(rollout.turns[-1].completion.message, rollout)
-    if isinstance(rollout, Completion):
-        return _message_content(rollout.message, rollout)
-    if isinstance(rollout, Mapping):
-        message = rollout.get("message")
-        if isinstance(message, Mapping):
-            return _message_content(message, rollout)
-        if "content" in rollout:
-            return _message_content(rollout, rollout)
-        raise TypeError(f"cannot extract text from mapping without message/content: {rollout!r}")
-    final_text = getattr(rollout, "final_text", None)
-    if isinstance(final_text, str):
-        return final_text
-    raise TypeError(f"cannot extract text from rollout of type {type(rollout).__name__}")
-
-
 def math_reward(sample: object, rollout: object) -> RubricOutput:
     """Score a rollout against the exact expected decimal answer stored in ``sample.metadata``.
 
@@ -141,7 +102,7 @@ def math_reward(sample: object, rollout: object) -> RubricOutput:
     expected = _number_text(_NUMBER_RE.fullmatch(expected_raw.strip()))
     if expected is None:
         raise ValueError(f"expected answer is not a finite decimal: {expected_raw!r}")
-    extracted = extract_boxed_or_last_number(_rollout_text(rollout))
+    extracted = extract_boxed_or_last_number(rollout_text(rollout))
     correct = extracted is not None and Decimal(extracted) == Decimal(expected)
     reward = 1.0 if correct else 0.0
     return RubricOutput(
@@ -317,7 +278,13 @@ _DEGREE_SUFFIX_RE = re.compile(
 )
 
 
-def _canonical_boxed_value(text: str) -> Fraction | None:
+def _canonical_boxed_value(text: str, *, allow_dollars: bool = False) -> Fraction | None:
+    if allow_dollars:
+        # Only an entire monetary literal may follow the currency prefix.
+        amount = text.strip()
+        for prefix in (r"\$", "$"):
+            if amount.startswith(prefix):
+                return _parse_plain_number(amount[len(prefix) :].strip())
     value = canonical_math_value(text)
     if value is not None:
         return value
@@ -336,6 +303,24 @@ def _rollout_finish_reason(source: object) -> str | None:
     return getattr(completion, "finish_reason", None)
 
 
+def _expected_answer(sample: object) -> str:
+    metadata = getattr(sample, "metadata", {}) or {}
+    return str(metadata.get("expected", metadata.get("answer", "")))
+
+
+def _score_boxed_answer(text: str, expected_raw: str, *, allow_dollars: bool = False) -> RubricOutput:
+    expected = canonical_math_value(expected_raw)
+    if expected is None:
+        raise ValueError(f"expected answer is not a supported math value: {expected_raw!r}")
+    boxed = _extract_last_boxed(text)
+    extracted = _canonical_boxed_value(boxed, allow_dollars=allow_dollars) if boxed is not None else None
+    correct = 1.0 if extracted is not None and extracted == expected else 0.0
+    return RubricOutput(
+        reward=correct,
+        breakdown={"correct": correct, "extracted": boxed, "expected": expected_raw},
+    )
+
+
 def boxed_math_reward(sample: object, rollout: object) -> RubricOutput:
     """Strict boxed reward: score only the last complete ``\\boxed{...}`` value.
 
@@ -350,25 +335,40 @@ def boxed_math_reward(sample: object, rollout: object) -> RubricOutput:
     ``ValueError`` instead of being silently scored. ``RubricOutput`` itself
     rejects nonfinite rewards; the reward computed here is always 0.0 or 1.0.
     """
-    metadata = getattr(sample, "metadata", {}) or {}
-    expected_raw = str(metadata.get("expected", metadata.get("answer", "")))
-    expected = canonical_math_value(expected_raw)
-    if expected is None:
-        raise ValueError(f"expected answer is not a supported math value: {expected_raw!r}")
-    if _rollout_finish_reason(rollout) != "stop":
-        return RubricOutput(
-            reward=0.0,
-            breakdown={"correct": 0.0, "extracted": None, "expected": expected_raw},
-        )
-    boxed = _extract_last_boxed(_rollout_text(rollout))
-    if boxed is None:
-        return RubricOutput(
-            reward=0.0,
-            breakdown={"correct": 0.0, "extracted": None, "expected": expected_raw},
-        )
-    extracted = _canonical_boxed_value(boxed)
-    correct = 1.0 if extracted is not None and extracted == expected else 0.0
-    return RubricOutput(
-        reward=correct,
-        breakdown={"correct": correct, "extracted": boxed, "expected": expected_raw},
+    text = rollout_text(rollout) if _rollout_finish_reason(rollout) == "stop" else ""
+    return _score_boxed_answer(text, _expected_answer(sample))
+
+
+def score_kimi_boxed_math(text: str, expected: str, *, finish_reason: str) -> RubricOutput | None:
+    """Score a raw Kimi online reply. Exclude length cutoffs before group statistics.
+
+    The caller must exclude earlier truncated turns too. A plain reply can
+    still be correct. Accept a dollar sign on a boxed amount, leaving
+    gold values numeric. Track thinking-format compliance independently.
+    """
+    from titaninfra.rl.environments.renderer import KimiVLRenderer
+
+    if finish_reason == "length":
+        return None
+    if finish_reason in ("parse_error", "error_parse"):
+        return _score_boxed_answer("", expected)
+    if finish_reason != "stop":
+        raise ValueError(f"unsupported Kimi math finish_reason: {finish_reason!r}")
+    answer = KimiVLRenderer.answer_text(text)
+    # A foreign reasoning wrapper must not expose its box as a plain answer.
+    if "<think>" in answer or "</think>" in answer:
+        answer = ""
+    return _score_boxed_answer(answer, expected, allow_dollars=True)
+
+
+def kimi_boxed_math_reward(sample: object, rollout: Completion | Rollout) -> RubricOutput | None:
+    """Opt-in function rubric for Kimi math. Keep the sampled completion intact."""
+    if isinstance(rollout, Rollout):
+        if rollout.is_truncated:
+            return None
+        if not rollout.turns:
+            raise ValueError("cannot score a Kimi math rollout without turns")
+        rollout = rollout.turns[-1].completion
+    return score_kimi_boxed_math(
+        rollout_text(rollout), _expected_answer(sample), finish_reason=rollout.finish_reason
     )

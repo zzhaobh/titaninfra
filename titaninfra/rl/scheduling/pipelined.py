@@ -790,7 +790,9 @@ class PipelinedController(SyncController):
             _log_event("save_done", batch=batch_serial, version=version, ts_ns=finished_ns)
         return finished_ns, saved
 
-    async def _train_admitted(self, admitted: Sequence[RolloutGroup]) -> tuple[int, dict[str, Any] | None]:
+    async def _train_admitted(
+        self, admitted: Sequence[RolloutGroup]
+    ) -> tuple[int, dict[str, Any] | None, tuple[dict, ...] | None]:
         """Inherited trainer seam: train timing plus the age-1 lookahead window.
 
         The lookahead prepare (when the commit carried ``lookahead_samples``)

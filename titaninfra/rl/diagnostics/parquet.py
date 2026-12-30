@@ -101,35 +101,37 @@ def _table(step, groups, artifacts, *, prompt_mode="full"):
     return pa.Table.from_pylist(records, schema=schema)
 
 
-class RolloutParquetWriter:
-    def __init__(self, run_dir: Path, capacity: int, *, record_artifacts: bool = False, prompt_mode="full"):
-        if prompt_mode not in ("full", "delta"):
-            raise ValueError("invalid prompt_mode")
-        self._prompt_mode = prompt_mode
-        self.directory = run_dir / "rollouts"
-        self._artifacts = record_artifacts
-        self._index = run_dir / f"rollout-delivery-{uuid4().hex}.json"
+class _BoundedRolloutWriter:
+    """Single producer, nonblocking enqueue and one closed delivery index per writer."""
+
+    def __init__(self, directory: Path, capacity: int, index: Path, file_format: str, *, begin_now: bool = False):
+        self._format = file_format
+        self.directory = directory
+        self._index = index
         self._pending = self._index.with_suffix(".pending")
+        self._started = False
+        if begin_now:
+            self._begin_delivery()
         self._submitted = []
         self._parts = []
         self._skipped_steps = []
         self._failed_steps = []
-        self._queue: Queue[tuple[int, tuple[RolloutGroup, ...]] | None] = Queue(capacity)
+        self._queue: Queue[tuple[int, object] | None] = Queue(capacity)
         self.written = self.failed = self.skipped = 0
         self._error = None
         self._aborted = False
         self._index_error = None
         self._closed = False
-        self._thread = Thread(target=self._consume, name="rl-rollout-parquet", daemon=True)
+        self._thread = Thread(target=self._consume, name=f"rl-rollout-{self._format}", daemon=True)
         self._thread.start()
 
     @property
     def counts(self):
         return dict(written=self.written, skipped=self.skipped, failed=self.failed)
 
-    def submit(self, step: int, groups: tuple[RolloutGroup, ...]):
+    def _enqueue(self, step: int, groups: object):
         if self._closed:
-            raise RuntimeError("rollout parquet writer closed")
+            raise RuntimeError(f"rollout {self._format} writer closed")
         if type(step) is not int or step < 1:
             raise ValueError("expected a positive step")
         self._submitted.append(step)
@@ -138,7 +140,12 @@ class RolloutParquetWriter:
         except Full:
             self._skipped_steps.append(step)
             self.skipped += 1
-            logger.warning("rollout parquet queue full at step %d; skipped=%d", step, self.skipped)
+            logger.warning("rollout %s queue full at step %d; skipped=%d", self._format, step, self.skipped)
+
+    def _begin_delivery(self):
+        if not self._started:
+            self._pending.touch(exist_ok=False)
+            self._started = True
 
     def _consume(self):
         while True:
@@ -152,17 +159,64 @@ class RolloutParquetWriter:
                 return
             step, groups = item
             try:
-                if not self._parts and not self._failed_steps:
-                    self._pending.touch(exist_ok=False)
+                self._begin_delivery()
                 self._parts.append(self._write(step, groups))
                 self.written += 1
             except Exception as exc:
                 self._failed_steps.append(step)
                 self.failed += 1
                 self._error = f"step {step}: {exc}"
-                logger.exception("rollout parquet failed at step %d in %s", step, self.directory)
+                logger.exception("rollout %s failed at step %d in %s", self._format, step, self.directory)
             finally:
                 del item, groups
+
+    def _write(self, step, groups):
+        raise NotImplementedError
+
+    def _report(self, aborted):
+        return dict(
+            version=1,
+            aborted=aborted,
+            submitted=self._submitted,
+            skipped=self._skipped_steps,
+            failed=self._failed_steps,
+            parts=self._parts,
+        )
+
+    def _publish(self, aborted):
+        report = self._report(aborted)
+        try:
+            self._begin_delivery()
+            with self._pending.open("r+", encoding="utf-8") as handle:
+                json.dump(report, handle, sort_keys=True)
+            os.link(self._pending, self._index)
+            self._pending.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"rollout {self._format} delivery index failed: {exc}; {self._error}") from exc
+
+    def close(self, *, aborted=False):
+        if not self._closed:
+            self._aborted = aborted
+            self._queue.put(None)
+            self._thread.join()
+            self._closed = True
+            if self._index_error is not None:
+                raise self._index_error
+            logger.info("rollout %s steps: %s", self._format, self.counts)
+        if self.failed:
+            raise RuntimeError(f"rollout {self._format} failed for {self.failed} steps; {self._error}")
+
+
+class RolloutParquetWriter(_BoundedRolloutWriter):
+    def __init__(self, run_dir: Path, capacity: int, *, record_artifacts: bool = False, prompt_mode="full"):
+        if prompt_mode not in ("full", "delta"):
+            raise ValueError("invalid prompt_mode")
+        self._prompt_mode = prompt_mode
+        self._artifacts = record_artifacts
+        super().__init__(run_dir / "rollouts", capacity, run_dir / f"rollout-delivery-{uuid4().hex}.json", "parquet")
+
+    def submit(self, step: int, groups: tuple[RolloutGroup, ...]):
+        self._enqueue(step, groups)
 
     def _write(self, step, groups):
         import pyarrow.parquet as pq
@@ -184,38 +238,6 @@ class RolloutParquetWriter:
                 tmp.unlink(missing_ok=True)
 
         return dict(step=step, path=f"rollouts/{name}.parquet", rows=table.num_rows, sha256=digest)
-
-    def _publish(self, aborted):
-        report = dict(
-            version=1,
-            aborted=aborted,
-            submitted=self._submitted,
-            skipped=self._skipped_steps,
-            failed=self._failed_steps,
-            parts=self._parts,
-        )
-        try:
-            if not self._submitted:
-                self._pending.touch(exist_ok=False)
-            with self._pending.open("r+", encoding="utf-8") as handle:
-                json.dump(report, handle, sort_keys=True)
-            os.link(self._pending, self._index)
-            self._pending.unlink()
-        except OSError as exc:
-            raise RuntimeError(f"rollout parquet delivery index failed: {exc}; {self._error}") from exc
-
-    def close(self, *, aborted=False):
-        if not self._closed:
-            self._aborted = aborted
-            self._queue.put(None)
-            self._thread.join()
-            self._closed = True
-            if self._index_error is not None:
-                raise self._index_error
-            logger.info("rollout parquet steps: %s", self.counts)
-        if self.failed:
-            raise RuntimeError(f"rollout parquet failed for {self.failed} steps; {self._error}")
-
 
 def verified_rollout_parts(run_dir: Path, *, expected_steps=None) -> tuple[Path, ...]:
     """Validate a closed attempt. Optional expected_steps lists exact positive step numbers."""

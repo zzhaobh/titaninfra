@@ -16,6 +16,9 @@ from typing import Any
 import torch
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
+from titaninfra.data.multimodal.image_processor import normalized_kimi_pixels
+from titaninfra.data.token_collators import _FlatTokenCollator
+
 
 def _resolve_special_token_ids(tokenizer: Any) -> dict[str, int]:
     """Resolve vision special-token IDs from the tokenizer vocabulary.
@@ -25,7 +28,9 @@ def _resolve_special_token_ids(tokenizer: Any) -> dict[str, int]:
     """
     vocab = tokenizer.get_vocab()
     if "<|media_pad|>" in vocab:
-        return {"image_id": vocab["<|media_pad|>"], "media_start_id": vocab["<|media_start|>"]}
+        # MoonViT requires a shared placeholder even on image-only batches.
+        pad = vocab["<|media_pad|>"]
+        return {"image_id": pad, "video_id": pad, "media_start_id": vocab["<|media_start|>"]}
     if vocab.get("<|unused_200054|>") == 200054:
         return {"image_id": 200054}
     return {
@@ -57,7 +62,7 @@ class _MRopeStub:
         )
 
 
-class MMCollator:
+class MMCollator(_FlatTokenCollator):
     """Collate text and multimodal batches into one flat microbatch.
 
     Text-only batches use the same concatenation path without image tensors.
@@ -73,10 +78,10 @@ class MMCollator:
         spatial_merge_size: int = 2,
         build_mrope_positions: bool = True,
     ) -> None:
+        super().__init__(
+            num_tokens_per_microbatch=num_tokens_per_microbatch, max_context_length=max_context_length, pad_id=pad_id
+        )
         self.tokenizer = tokenizer
-        self._size = num_tokens_per_microbatch
-        self._max_context_length = max_context_length
-        self._pad_id = pad_id
         self.spatial_merge_size = spatial_merge_size
         self._special_token_ids = _resolve_special_token_ids(tokenizer)
         self.build_mrope_positions = build_mrope_positions and "vision_start_id" in self._special_token_ids
@@ -84,64 +89,26 @@ class MMCollator:
     def __call__(
         self, batch: list[tuple[dict[str, Any], torch.Tensor]]
     ) -> TokenizedTrainingMicrobatch:
-        outputs = [b[0] for b in batch]
-        labels_list = [b[1] for b in batch]
-        has_positions = "positions" in outputs[0]
-        has_weights = any("loss_weights" in o for o in outputs)
-
-        num_tokens = sum(len(o["input"]) for o in outputs)
-        if num_tokens > self._size:
-            raise ValueError(
-                f"batch 的总 token 数 {num_tokens} 超过配置的 "
-                f"num_tokens_per_microbatch={self._size}（每条样本理应已被 "
-                "packer pad 到 seq_len，总数应恰好等于 "
-                "local_batch_size * seq_len；请检查 batch_size/seq_len 配置）"
-            )
-
-        size = self._size
-        input_ids = torch.full((size,), self._pad_id, dtype=torch.int64)
-        labels = torch.full((size,), -100, dtype=torch.int64)
-        positions = torch.full((size,), -1, dtype=torch.int64)
-        loss_weights = torch.zeros((size,), dtype=torch.float32) if has_weights else None
-
-        torch.cat([o["input"] for o in outputs], out=input_ids[:num_tokens])
-        torch.cat(labels_list, out=labels[:num_tokens])
-        if has_positions:
-            torch.cat([o["positions"] for o in outputs], out=positions[:num_tokens])
-        else:
-            # If positions are absent, generate arange per sample so each
-            # document starts at zero; padded positions remain -1.
-            offset = 0
-            for o in outputs:
-                n = len(o["input"])
-                positions[offset : offset + n] = torch.arange(n)
-                offset += n
-        if has_weights:
-            torch.cat([
-                o["loss_weights"] if "loss_weights" in o else (target != -100).float()
-                for o, target in batch
-            ], out=loss_weights[:num_tokens])
-
-        pad_len = size - num_tokens
-        if pad_len:
-            # Fill missing whole-sample padding with safe positions and mark
-            # padding_mask so those values never affect loss or routing.
-            positions[num_tokens:] = torch.arange(pad_len) % self._max_context_length
-
-        padding_mask = positions == -1
-        if pad_len:
-            padding_mask[num_tokens:] = True
-
-        loss_token_counts = (labels != -100).sum()
-        routing_token_counts = torch.stack([(~padding_mask).sum()])
-
-        model_kwargs: dict[str, Any] = {
-            # Model forward expects special_tokens["image_id"] even for
-            # text-only batches, so always provide the small dictionary.
-            "special_tokens": dict(self._special_token_ids),
-        }
-        if has_weights:
-            model_kwargs["loss_kwargs"] = {"loss_weights": loss_weights}
+        outputs = [o for o, _ in batch]
+        video_id = self._special_token_ids.get("video_id")
+        for row in outputs:
+            for key in ("videos", "video", "pixel_values_videos", "grid_thw_videos", "video_grid_thw"):
+                value = row.get(key)
+                if value is not None and (value.numel() if torch.is_tensor(value) else len(value)):
+                    raise ValueError(f"unsupported video input in MMCollator: {key}")
+            # A MoonViT image uses the shared media token. Only a distinct
+            # placeholder can identify a video without a corresponding grid.
+            if video_id is not None and video_id != self._special_token_ids["image_id"] and (
+                row["input"] == video_id
+            ).any():
+                raise ValueError("unsupported video placeholder in MMCollator")
+            grid = row.get("grid_thw")
+            if grid is not None and any(t > 1 for t, _, _ in grid):
+                raise ValueError("unsupported video temporal grid in MMCollator")
+        result = super().__call__(batch)
+        model_kwargs = result.model_kwargs
+        # Vision models also need the image token ID on text-only batches.
+        model_kwargs["special_tokens"] = dict(self._special_token_ids)
 
         if "vision_start_id" not in self._special_token_ids:
             for o in outputs:
@@ -164,6 +131,9 @@ class MMCollator:
                 per_sample_grid_thw.append(list(gthw) if gthw else [])
                 if pv is None or not gthw:
                     continue
+                if "media_start_id" in self._special_token_ids:
+                    # Direct callers can also supply legacy custom-budget bytes.
+                    pv = normalized_kimi_pixels(pv)
                 cursor = 0
                 for (t, h, w) in gthw:
                     n_patch = t * h * w
@@ -203,7 +173,9 @@ class MMCollator:
                             )
                         )
                     mrope_flat = torch.cat(mrope_chunks, dim=0)
-                    mrope_positions = torch.zeros((size, 3), dtype=mrope_flat.dtype)
+                    num_tokens = len(mrope_flat)
+                    pad_len = self._size - num_tokens
+                    mrope_positions = torch.zeros((self._size, 3), dtype=mrope_flat.dtype)
                     mrope_positions[:num_tokens] = mrope_flat
                     if pad_len:
                         # Fill padding with safe positions on all three MRoPE
@@ -214,12 +186,4 @@ class MMCollator:
                         )
                     model_kwargs["mrope_positions"] = mrope_positions
 
-        return TokenizedTrainingMicrobatch(
-            input=input_ids,
-            labels=labels,
-            positions=positions,
-            padding_mask=padding_mask,
-            loss_token_counts=loss_token_counts,
-            routing_token_counts=routing_token_counts,
-            model_kwargs=model_kwargs,
-        )
+        return result

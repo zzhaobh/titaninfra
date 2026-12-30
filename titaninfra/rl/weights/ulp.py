@@ -61,6 +61,8 @@ from typing import Any
 
 import torch
 
+from titaninfra.rl._ulp import scalar_spacing, sorted_quantile, tensor_spacing
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -72,8 +74,6 @@ __all__ = [
 ]
 
 _BF16_MANTISSA_BITS = 7
-_BF16_MIN_SUBNORMAL = 2.0**-133
-_BF16_MIN_NORMAL = 2.0**-126
 
 _INDEX_SEED_DOMAIN = "titaninfra.rl.weights.ulp.v1"
 
@@ -85,31 +85,20 @@ def bf16_ulp(x: float) -> float:
     value = float(x)
     if not math.isfinite(value):
         raise ValueError(f"bf16_ulp requires a finite value, got {value!r}")
-    magnitude = abs(value)
-    if magnitude < _BF16_MIN_NORMAL:
-        return _BF16_MIN_SUBNORMAL
-    mantissa, exponent = math.frexp(magnitude)  # |x| = m * 2**e, 0.5 <= m < 1
-    return math.ldexp(1.0, exponent - 1 - _BF16_MANTISSA_BITS)
+    return scalar_spacing(value, mantissa_bits=_BF16_MANTISSA_BITS)
 
 
-def _bf16_ulp_tensor(values: torch.Tensor) -> torch.Tensor:
-    """Elementwise bf16 ULP grid spacing, float64, for finite values."""
-    magnitude = values.detach().to(torch.float64).abs()
-    _, exponent = torch.frexp(magnitude)  # |x| = m * 2**e, 0.5 <= m < 1
-    ulp = torch.exp2((exponent - 1 - _BF16_MANTISSA_BITS).to(torch.float64))
-    return torch.where(magnitude < _BF16_MIN_NORMAL, _BF16_MIN_SUBNORMAL, ulp)
-
-
-def _quantile(sorted_values: torch.Tensor, q: float) -> float:
-    """Deterministic linear-interpolation quantile of a 1-D sorted tensor."""
-    count = sorted_values.numel()
-    if count == 1:
-        return float(sorted_values[0])
-    position = q * (count - 1)
-    lower = int(math.floor(position))
-    upper = min(lower + 1, count - 1)
-    fraction = position - lower
-    return float(sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction)
+def _delta_summary(ratios: torch.Tensor | None) -> dict[str, float | None]:
+    """Summarize changed elements within a tensor or across the pooled sample."""
+    if ratios is None:
+        return {"mean": None, "p50": None, "p90": None, "max": None}
+    sorted_ratios, _ = torch.sort(ratios)
+    return {
+        "mean": float(ratios.mean()),
+        "p50": sorted_quantile(sorted_ratios, 0.5),
+        "p90": sorted_quantile(sorted_ratios, 0.9),
+        "max": float(ratios.max()),
+    }
 
 
 def _require_sample(name: str, tensor: Any, dtype: torch.dtype) -> torch.Tensor:
@@ -141,7 +130,9 @@ def compute_current_lag_ulp(
     if master.numel() == 0:
         return {"ulp_mean": None, "ulp_max": None, "reason": "empty_tensor"}
     master64 = master.detach().to(torch.float64)
-    lag = (master64 - served.detach().to(torch.float64)).abs() / _bf16_ulp_tensor(master64)
+    lag = (master64 - served.detach().to(torch.float64)).abs() / tensor_spacing(
+        master64, mantissa_bits=_BF16_MANTISSA_BITS
+    )
     return {"ulp_mean": float(lag.mean()), "ulp_max": float(lag.max()), "reason": None}
 
 
@@ -155,7 +146,7 @@ def _master_delta_ulp_ratios(
     if not bool(changed.any()):
         return None
     delta = (curr_m - prev_m).abs()[changed]
-    return delta / _bf16_ulp_tensor(prev_m)[changed]
+    return delta / tensor_spacing(prev_m, mantissa_bits=_BF16_MANTISSA_BITS)[changed]
 
 
 def compute_ulp_metrics(
@@ -205,7 +196,7 @@ def compute_ulp_metrics(
     served_changed_count = int(served_changed.sum())
     stuck_count = int(stuck.sum())
 
-    ulp_prev = _bf16_ulp_tensor(prev_m)
+    ulp_prev = tensor_spacing(prev_m, mantissa_bits=_BF16_MANTISSA_BITS)
     delta = (curr_m - prev_m).abs()
     sum_master = float(delta.sum())
     sum_served = float((curr_s - prev_s).abs().sum())
@@ -213,19 +204,12 @@ def compute_ulp_metrics(
     if master_changed_count:
         changed_delta = delta[master_changed]
         changed_ulp = ulp_prev[master_changed]
-        ratios = changed_delta / changed_ulp
-        sorted_ratios, _ = torch.sort(ratios)
-        delta_over_ulp = {
-            "mean": float(ratios.mean()),
-            "p50": _quantile(sorted_ratios, 0.5),
-            "p90": _quantile(sorted_ratios, 0.9),
-            "max": float(ratios.max()),
-        }
+        delta_over_ulp = _delta_summary(changed_delta / changed_ulp)
         sub_half_count = int((changed_delta < 0.5 * changed_ulp).sum())
         sub_half_fraction = sub_half_count / master_changed_count
         movement_reason: str | None = None
     else:
-        delta_over_ulp = {"mean": None, "p50": None, "p90": None, "max": None}
+        delta_over_ulp = _delta_summary(None)
         sub_half_count = None  # type: ignore[assignment]
         sub_half_fraction = None
         movement_reason = "no_master_change"
@@ -595,7 +579,7 @@ def _empty_delta() -> dict[str, Any]:
             "stuck_fraction": None,
             "sub_half_ulp_fraction": None,
         },
-        "master_delta_over_ulp": {"mean": None, "p50": None, "p90": None, "max": None},
+        "master_delta_over_ulp": _delta_summary(None),
         "sums": {"abs_master_delta": None, "abs_served_delta": None},
         "capture_ratio": None,
         "reason": None,
@@ -664,18 +648,11 @@ class _Aggregate:
             return result
         changed = self.changed_total
         if changed:
-            ratios = torch.cat(self.ratio_chunks)
-            sorted_ratios, _ = torch.sort(ratios)
-            delta_over_ulp = {
-                "mean": float(ratios.mean()),
-                "p50": _quantile(sorted_ratios, 0.5),
-                "p90": _quantile(sorted_ratios, 0.9),
-                "max": float(ratios.max()),
-            }
+            delta_over_ulp = _delta_summary(torch.cat(self.ratio_chunks))
             sub_half = self.sub_half_ulp / changed
             reason = None
         else:
-            delta_over_ulp = {"mean": None, "p50": None, "p90": None, "max": None}
+            delta_over_ulp = _delta_summary(None)
             sub_half = None
             reason = "no_master_change"
         return {

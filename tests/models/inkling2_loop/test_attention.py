@@ -1,4 +1,5 @@
 import math
+from importlib import import_module
 
 import pytest
 import torch
@@ -75,6 +76,7 @@ def test_flex_sink_dense_reference(length, sliding):
 def test_global_log_scale(monkeypatch):
     from titaninfra.models.inkling2_loop import attention, model_registry
 
+    torch.manual_seed(0)
     cfg = model_registry("debugmodel")
     layer = cfg.layers[1].attention.build()
     layer.init_states()
@@ -106,3 +108,90 @@ def test_short_conv_preserves_reference_layout_per_document():
     )
     expected = ((expected + x.T.float()) / math.sqrt(5)).bfloat16().T
     torch.testing.assert_close(short_convolution(x, w, positions), expected, rtol=0, atol=0, check_stride=True)
+
+
+@pytest.mark.parametrize("family", ["inkling2", "inkling2_loop"])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA"))],
+)
+def test_packed_short_conv_matches_independent_documents(monkeypatch, family, device):
+    from titaninfra.models import _packed_attention as packed
+
+    attention = import_module(f"titaninfra.models.{family}.attention")
+    lengths = (3, 1, 5, 7)
+    positions = torch.cat([torch.arange(n, device=device) for n in lengths])
+    offsets = packed.short_conv_offsets(positions, None, 16)
+    assert offsets.dtype == torch.int32 and offsets.shape == (17,)
+    assert offsets.tolist() == [0, 3, 4, 9] + [16] * 13
+
+    def reference(x, weight, *, cu_seqlens):
+        assert cu_seqlens is offsets and x.dtype == weight.dtype == torch.float32
+        assert x.shape == (1, 16, 128) and weight.shape == (128, 4)
+        assert x.stride(-1) == 1
+        outputs = []
+        for doc in x.split(lengths, dim=1):
+            conv = torch.nn.functional.conv1d(doc.transpose(1, 2), weight[:, None], padding=3, groups=128)
+            outputs.append(conv[:, :, : doc.shape[1]].transpose(1, 2))
+        return torch.cat(outputs, dim=1)
+
+    if device == "cpu":
+        # The training wheel's Attention Gym 0.0.21 has no CPU implementation.
+        monkeypatch.setattr(packed, "causal_conv1d", reference)
+    torch.manual_seed(20)
+    x = torch.randn(128, 16, device=device).T.requires_grad_()
+    w = torch.randn(128, 1, 4, device=device, requires_grad=True)
+    result = attention.short_convolution(x, w, positions, cu_seqlens=offsets)
+    expected = attention.short_convolution(x, w, positions)
+    torch.testing.assert_close(result, expected, check_stride=True, rtol=1e-5, atol=2e-6)
+    upstream = torch.randn_like(result)
+    upstream[:9] = 0
+    actual_grads = torch.autograd.grad(result, (x, w), upstream)
+    expected_grads = torch.autograd.grad(expected, (x, w), upstream)
+    assert not actual_grads[0][:9].count_nonzero()
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=2e-5, atol=2e-5)
+
+
+def test_short_conv_offsets_isolate_grain_padding_and_dummy_rows():
+    from titaninfra.models._packed_attention import short_conv_offsets
+
+    for positions, starts in (
+        ([0, 1, -1, -1, 0, 1, 2, -1], [0, 2, 4, 7]),
+        ([-1, -1, -1, -1, 0, 1, 0, 1], [0, 4, 6]),
+        ([-1] * 8, [0]),
+    ):
+        pos = torch.tensor(positions)
+        offsets = short_conv_offsets(pos, pos < 0, 4)
+        assert offsets.tolist() == starts + [8] * (9 - len(starts))
+        assert pos.tolist() == positions
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Packed Attention Gym requires CUDA")
+@pytest.mark.parametrize(
+    "family, flavor", [("inkling2", "debug-small"), ("inkling2", "debug-mini"), ("inkling2_loop", "debugmodel")]
+)
+def test_decoder_reuses_packed_offsets_across_visits(monkeypatch, family, flavor):
+    from titaninfra.models import _packed_attention as packed
+
+    model = import_module(f"titaninfra.models.{family}").model_registry(flavor).build().cuda()
+    model.init_states()
+    kernel = packed.causal_conv1d
+    observed = []
+    expected = []
+
+    def observe(x, weight, *, cu_seqlens):
+        observed.append(cu_seqlens)
+        return kernel(x, weight, cu_seqlens=cu_seqlens)
+
+    def count_filters(layer, args):
+        # Every block filters attention and FFN outputs. Only sliding K/V use fixed taps.
+        expected.append(4 if layer.attention.wk_taps is None else 2)
+
+    monkeypatch.setattr(packed, "causal_conv1d", observe)
+    for layer in model.layers.values():
+        layer.register_forward_pre_hook(count_filters)
+    positions = torch.arange(16, device="cuda") % 8
+    model(positions, positions, model._get_attention_metadata(positions))
+    assert len(observed) == sum(expected) > 0
+    assert all(offsets is observed[0] for offsets in observed)
+    assert observed[0].tolist() == [0, 8] + [16] * 15

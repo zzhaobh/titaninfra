@@ -111,7 +111,6 @@ def _assemble_group16_config(
         model=base.model,
         train=base.train.model_copy(
             update={
-                "global_batch_size": _GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
                 "steps": steps,
                 "keep_latest_k": keep_latest_k,
             }

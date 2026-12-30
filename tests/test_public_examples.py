@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -48,8 +49,7 @@ def _assert_default_sampling(config) -> None:
     from titaninfra.config.vllm import DEFAULT_ROLLOUT_TEMPERATURE
 
     assert config.train.receives_rollouts and not config.train.uses_grain
-    assert config.train.num_workers == 0
-    assert "data_loading" not in config.model_dump()["train"]
+    assert {"data_loading", "num_workers"}.isdisjoint(config.model_dump()["train"])
     for sampler in (config.rollout, config.generator):
         assert (sampler.temperature, sampler.top_p, sampler.top_k) == (DEFAULT_ROLLOUT_TEMPERATURE, 1.0, 0)
 
@@ -243,14 +243,16 @@ def test_pretrain_recipe_uses_packed_row_proportions() -> None:
 
 
 def test_pretrain_main_forwards_grain_recipe() -> None:
-    """Exercise Trainer validation and dispatch without starting the engine."""
+    """Exercise OfflineTrainer validation and dispatch without starting the engine."""
     from unittest.mock import patch
 
     module = _load_example("pretrain")
     model, train, streams = module.build_config()
     with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
         module.main()
-    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None)
+    run.assert_called_once_with(
+        model, train, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None, _trainer=ANY
+    )
     assert run.call_args.args[1].tokenizer_path == train.tokenizer_path == "/models/Qwen3-8B"
 
 
@@ -348,7 +350,8 @@ def test_sft_recipe_uses_native_messages_and_repeat() -> None:
         "qwen3/8B", "qwen3", "flex", "block_causal",
     )
     assert (train.data_loading, train.grain_end_policy) == ("streaming", "strict")
-    assert {"data_loading", "grain_end_policy", "tokenizer_path"} <= train.model_fields_set
+    assert "data_loading" not in train.model_fields_set
+    assert {"grain_end_policy", "tokenizer_path"} <= train.model_fields_set
     assert "steps" not in train.model_fields_set
     assert (train.local_batch_size, train.global_batch_size, train.seed) == (1, -1, 42)
     assert (train.optimizer.name, train.optimizer.lr, train.scheduler.warmup_steps) == ("AdamW", 1e-5, 200)
@@ -368,14 +371,20 @@ def test_sft_recipe_uses_native_messages_and_repeat() -> None:
 
 
 def test_sft_main_forwards_grain_recipe() -> None:
-    """Validate the public Trainer call before engine startup."""
+    """Validate the public OfflineTrainer call before engine startup."""
     from unittest.mock import patch
 
     module = _load_example("sft")
     model, train, streams = module.build_config()
+    assert "grain_budget_policy" not in train.model_fields_set
+    # The request keeps the recipe minimal. The engine receives the resolved
+    # whole-message budget for this finite full_sample stream.
+    resolved = train.model_copy(update={"grain_budget_policy": "cumulative"})
     with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
         module.main()
-    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None)
+    run.assert_called_once_with(
+        model, resolved, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None, _trainer=ANY
+    )
     assert train.tokenizer_path == "/models/Qwen3-8B"
 
 
@@ -389,7 +398,7 @@ def test_sft_fsb_cli(tmp_path, monkeypatch):
     from transformers import PreTrainedTokenizerFast
 
     from scripts.data.prepare_fsb import prepare
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.data.grain_token_stats import token_stats
 
     module = _load_example("sft")
@@ -411,7 +420,7 @@ def test_sft_fsb_cli(tmp_path, monkeypatch):
     assert stream == default_stream.model_copy(update={"local": str(dst), "stream_id": None})
     assert module.build_config(data=str(src))[2][0].stream_id == "instruction-messages"
     with pytest.raises(ValueError, match="conflicts with bundle"):
-        Trainer(model, train, [stream.model_copy(update={"stream_id": "wrong"})])
+        OfflineTrainer(model, train, [stream.model_copy(update={"stream_id": "wrong"})]).run()
 
     def stats(path):
         return token_stats(path, tokenizer, family="qwen3", seq_len=train.seq_len, data_type="messages")
@@ -493,7 +502,9 @@ def test_api_tour_train_dispatch() -> None:
     model, train, streams = module.build_config()
     with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
         assert module.train() is run.return_value
-    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", "api-tour-cpt", _batch_validator=None)
+    run.assert_called_once_with(
+        model, train, streams, "/models/Qwen3-8B", "api-tour-cpt", _batch_validator=None, _trainer=ANY
+    )
 
 
 @pytest.mark.parametrize("explicit", [False, True])

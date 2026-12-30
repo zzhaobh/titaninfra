@@ -18,12 +18,39 @@ PACKAGE = REPO_ROOT / "titaninfra"
 CONFIG = PACKAGE / "config"
 
 
-def _base_name(node):
-    if isinstance(node, ast.Subscript):
-        node = node.value
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return node.id if isinstance(node, ast.Name) else None
+def _config_definitions(tree, public, package=None):
+    """Resolve class bases without importing model implementations or their runtimes."""
+    imports = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom):
+            module = statement.module or ""
+            if statement.level and package:
+                module = resolve_name("." * statement.level + module, package)
+            for item in statement.names:
+                imports[item.asname or item.name] = f"{module}.{item.name}"
+        elif isinstance(statement, ast.Import):
+            for item in statement.names:
+                if item.asname:
+                    imports[item.asname] = item.name
+
+    bases = public | {"BaseModel", "RootModel", "ConfigModel"}
+
+    def config_base(base):
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        if not isinstance(base, (ast.Name, ast.Attribute)):
+            return False
+        root, dot, tail = ast.unparse(base).partition(".")
+        module, _, name = (imports.get(root, root) + dot + tail).rpartition(".")
+        if not module:
+            return name in bases
+        if module.partition(".")[0] == "pydantic":
+            return name in {"BaseModel", "RootModel"}
+        return name in bases and (module == "titaninfra.config" or module.startswith("titaninfra.config."))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and (node.name in public or any(map(config_base, node.bases))):
+            yield node
 
 
 def _exported_names(node):
@@ -59,6 +86,43 @@ def test_readme_indexes_cover_every_public_type_in_both_languages():
         examples.append(first_example.split("\n```", 1)[0])
     assert indexes[0] == indexes[1]
     assert examples[0] == examples[1]
+
+
+def test_grain_concurrency_guide_and_recipe_fields_match():
+    from titaninfra.config import TrainConfig
+
+    removed = {"num_workers", "worker_cpu_cores", "multimodal_worker_cpu_ratio"}
+    assert removed.isdisjoint(TrainConfig.model_fields)
+    for mode in ("validation", "serialization"):
+        fields = TrainConfig.model_json_schema(mode=mode)["properties"]
+        assert removed.isdisjoint(fields)
+        depth = fields["prefetch_depth"]
+        assert (depth["default"], depth["minimum"], depth["maximum"]) == (2, 1, 64)
+    for locale in ("en", "zh-CN"):
+        guide = (REPO_ROOT / "docs" / locale / "config.md").read_text(encoding="utf-8")
+        documented = re.findall(r"^\| `(\w+)` \|", guide, re.MULTILINE)
+        assert "prefetch_depth" in documented and removed.isdisjoint(documented)
+
+
+def test_mtp_config_loads_saved_settings_and_checks_model_support():
+    from tests.rl.public_config_fixtures import _make_config
+    from titaninfra.config import MTPConfig, RLConfig
+
+    base = _make_config()
+    assert base.mtp is None and "mtp" not in base.model_dump()
+    draft = MTPConfig(raw_model_path="/models/mini")
+    with pytest.raises(ValueError, match="mtp requires"):
+        base.model_copy(update={"mtp": draft})
+
+    saved = base.model_dump()
+    saved["model"]["name"] = "inkling2_loop/Mini"
+    saved["renderer"] = {"family": "inkling2_loop"}
+    saved["algorithm"]["expert_replay"] = {"enabled": False}
+    saved["mtp"] = {"raw_model_path": "/models/mini"}
+    config = RLConfig.model_validate(saved)
+    assert config.mtp == draft
+    assert RLConfig.model_validate_json(config.model_dump_json()).mtp == draft
+    assert config.generator == base.generator
 
 
 @pytest.mark.parametrize("section", ["CompileCacheConfig", "KernelConfig"])
@@ -260,6 +324,23 @@ def test_models_live_in_config_and_recipes_use_the_public_import():
     _check_config_ownership(("titaninfra", "recipes", "examples", "scripts", "docs/assets"))
 
 
+def test_config_ownership_distinguishes_external_bases_with_the_same_short_name():
+    tree = ast.parse(dedent("""
+        from torchtitan.models.base import BaseModel
+        from torchtitan.components.renderer import RendererConfig
+        from pydantic import BaseModel as Schema
+        from titaninfra.config import RendererConfig as RecipeRenderer
+        import pydantic as pd
+
+        class Network(BaseModel): pass
+        class Renderer(RendererConfig): pass
+        class Settings(Schema): pass
+        class Rule(RecipeRenderer): pass
+        class Table(pd.RootModel[list[str]]): pass
+    """))
+    assert [node.name for node in _config_definitions(tree, {"RendererConfig"})] == ["Settings", "Rule", "Table"]
+
+
 def _check_config_ownership(folders):
     public = set(_literal_all_assignment(CONFIG / "__init__.py"))
     problems = []
@@ -281,24 +362,20 @@ def _check_config_ownership(folders):
                     names.update(alias.asname or alias.name for alias in statement.names)
                 if leaked := public & names:
                     problems.append(f"{relative}:{statement.lineno} re-exports {sorted(leaked)}")
-            bases = public | {"BaseModel", "RootModel", "ConfigModel"}
+            package = ".".join(relative.parent.parts) if folder == "titaninfra" else None
+            for node in _config_definitions(tree, public, package):
+                problems.append(f"{relative}:{node.lineno} defines {node.name} outside titaninfra/config")
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     module = node.module or ""
                     if node.level and folder == "titaninfra":
                         module = resolve_name("." * node.level + module, ".".join(relative.parent.parts))
                     for alias in node.names:
-                        if alias.name in bases and alias.asname:
-                            bases.add(alias.asname)
                         if alias.name not in public or module.split(".")[0] != "titaninfra":
                             continue
                         if module == "titaninfra.config":
                             continue
                         problems.append(f"{relative}:{node.lineno} imports {alias.name} from {module}")
-                elif isinstance(node, ast.ClassDef) and (
-                    node.name in public or any(_base_name(base) in bases for base in node.bases)
-                ):
-                    problems.append(f"{relative}:{node.lineno} defines {node.name} outside titaninfra/config")
     assert not problems, "\n".join(problems)
 
 
@@ -356,6 +433,9 @@ def test_public_types_are_eager_and_independent_of_runtime_packages():
         assert list(loop.layer_lr_overrides.values()) == [0.5]
         assert "titaninfra.models" not in sys.modules
 
+        assert config.ModelConfig.model_fields["lora"].annotation == config.LoRAConfig | None
+        assert config.LoRAConfig.__module__ == "titaninfra.config.lora"
+        assert config.LoRAConfig(rank=8).alpha == 16.0
         assert issubclass(config.CompactionConfig, config.BaseCompactionConfig)
         assert "policy" not in config.BaseCompactionConfig.model_fields
         assert config.CompactionConfig.model_fields["policy"].annotation is config.PolicyCompactionConfig

@@ -13,7 +13,7 @@ import torch
 
 from titaninfra.optimizers.muon import Muon
 
-# Inherit TrainerService's per-worker INFO level and its bare file handler.
+# Inherit RLTrainerService's per-worker INFO level and its bare file handler.
 logger = logging.getLogger("titaninfra.rl.services.trainer.inkling2_muon")
 _NAMES = {f"layers.0.feed_forward.routed_experts.{key}.weight": key for key in ("w13", "w2")}
 _STAGES = (

@@ -50,7 +50,7 @@ def test_launch_policy_is_offline_and_excluded_from_checkpoint_identity(monkeypa
 @pytest.mark.parametrize("mode", ["auto", "warm", "cold", "off"])
 def test_cache_never_changes_explicit_model_policy(mode):
     model = make_test_model_config(name="qwen3/8B", compile=True, local_compile_regions=("rope",))
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=2))
     seed = {"shared_directory": "/readonly", "seed_sha256": "b" * 64} if mode == "warm" else {}
     policy = CompileCacheConfig(mode=mode, **seed)
@@ -104,7 +104,7 @@ def test_short_run_requires_matched_evidence_and_strictly_positive_net_savings()
 
 def test_explain_one_region_without_changing_the_plan_or_assuming_a_hit():
     model = make_test_model_config(name="qwen3/8B", compile=True, local_compile_regions=("rope",))
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=2))
     wire = plan.to_json()
     cost = CompileCostReceipt(region="rope", expected_calls=4, measured_savings_per_call_s=0.1, exposed_setup_s=0.3)

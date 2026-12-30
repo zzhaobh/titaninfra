@@ -5,10 +5,11 @@ from dataclasses import replace
 import torch
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
-from titaninfra.data.elastic_plan import StepPlan, place_rows
+from titaninfra.data.elastic_plan import StepPlan
+from titaninfra.planning.inputs import place_grain_rows
 
 _INPUT_FIELDS = {"special_tokens", "loss_kwargs", "pixel_values", "grid_thw", "mrope_positions", "block_ids"}
-_LOSS_FIELDS = {"loss_weights", "block_type_ids"}
+_LOSS_FIELDS = {"loss_weights", "block_type_ids", "stream_ids"}
 _MINI_IMAGE_ID = 200054
 
 
@@ -28,7 +29,7 @@ def _model_prefix(kwargs, batch, size, width, patches):
     loss_fields = {}
     for name, value in loss.items():
         value = _token_axis(value, (size,), name)
-        if value[batch.padding_mask].ne(0).any():
+        if value[batch.padding_mask].ne(-1 if name == "stream_ids" else 0).any():
             raise ValueError(f"Grain trim padding retains {name}")
         loss_fields[name] = value[:width]
     fields["loss_kwargs"] = loss_fields
@@ -135,7 +136,11 @@ def trim_microbatch_groups(groups, *, loader, update, alignment):
         or len(groups) != update.gas
     ):
         raise ValueError("Grain trim requires the complete active step plan and unchanged token denominators")
-    grid = place_rows(plan, dp=loader.dp_size)
+    grid = place_grain_rows(
+        plan, dp=loader.dp_size, local_batch_size=loader.m,
+        record_batch_size=getattr(loader, "record_batch_size", None),
+        repeating=getattr(loader.cfg, "mode", None) == "infinite",
+    )
     if any(len(rank) != update.gas for rank in grid):
         raise ValueError("Grain trim placement GAS disagrees with the active step")
     local_slots = grid[loader.dp_rank]

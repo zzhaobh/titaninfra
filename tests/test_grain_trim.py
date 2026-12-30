@@ -125,6 +125,25 @@ def test_trim_uses_same_wave_width_on_empty_rank_and_preserves_payload():
     assert empty == 1
 
 
+def test_trim_preserves_ordered_records_when_the_longer_sample_is_on_rank_one():
+    rows = (PackedRow(0, "train", "a", 9, 3, 1), PackedRow(1, "train", "b", 81, 30, 1))
+    plan = StepPlan(0, rows)
+    for rank, loader in enumerate(_prepared()):
+        loader.record_batch_size = 2
+        loader.drawn = 1
+        loader.pending = plan
+        loader.batches = [_leaf(rows[rank])]
+        loader.info = replace(
+            loader.info, gas=1, global_input_tokens=90, global_loss_tokens=33, global_trajectories=2,
+            rank_inputs=(9, 81), rank_losses=(3, 30), physical_slots=2 * _SIZE,
+            in_row_padding=2 * _SIZE - 90, dummy_slots=0, plan_digest=plan.digest,
+        )
+        ((batch,),), stats = _trim(loader)
+        assert stats["widths"] == [96]
+        assert batch.routing_token_counts.item() == rows[rank].input_tokens
+        assert batch.loss_token_counts.item() == rows[rank].loss_tokens
+
+
 @pytest.mark.parametrize(
     "fault",
     ["nonpad", "label", "weight", "router", "image", "mask", "stale", "wrong_total", "cp"],

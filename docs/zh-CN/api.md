@@ -2,14 +2,14 @@
 
 [English](../en/api.md) · [README](../../README.zh-CN.md) · [配置参考](config.md) · [按任务查找公共 API](public-api.md)
 
-本例用四张 GPU 对 [Kimi-VL-A3B（16B MoE）](kimi-vl-5d.md) 做继续预训练（CPT）。把从导入到 `Trainer` 的前五段 Python 依次放入 `train_api.py`。按[训练教程](training.md)准备两个输入文件和可信的完整本地模型快照。启动前单独执行下文的资产与消息检查。RL、转换和检查示例都在训练脚本之外运行。
+本例用四张 GPU 对 [Kimi-VL-A3B（16B MoE）](kimi-vl-5d.md) 做继续预训练（CPT）。把从导入到 `OfflineTrainer.run()` 的前五段 Python 依次放入 `train_api.py`。按[训练教程](training.md)准备两个输入文件和可信的完整本地模型快照。启动前单独执行下文的资产与消息检查。RL、转换和检查示例都在训练脚本之外运行。
 
 ## 训练脚本的导入
 
 六个配置类型统一从 `titaninfra.config` 导入。训练器和结果类型从 `titaninfra` 导入。其他入口见[按任务查找公共 API](public-api.md)。
 
 ```python
-from titaninfra import Trainer, TrainResult
+from titaninfra import TrainResult
 from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 ```
 
@@ -55,9 +55,9 @@ model = ModelConfig(
 
 ```python
 train = TrainConfig(
-    data_loading="full_preload",
+    grain_budget_policy="cumulative",
     tokenizer_path=hf,
-    # For this mesh, global batch = 4 * local batch * accumulation steps.
+    # Accumulate whole rows toward a global input-token target.
     local_batch_size=1,
     global_batch_size=8,
     # Check memory and packed sample lengths when changing this width.
@@ -81,7 +81,6 @@ train = TrainConfig(
     seed=42,
     shuffle=False,
     shuffle_seed=42,
-    num_workers=0,
     log_interval=10,
     # Use a fresh directory for new data or a different schedule.
     dump_folder="/outputs/kimi-api-cpt",
@@ -93,13 +92,9 @@ train = TrainConfig(
 )
 ```
 
-每次更新每个 rank 累积 `8 / (4 × 1) = 2` 个微批。全局批量最多容纳 32,768 个输入位置，填充和忽略的提示词标签会减少实际监督量。缩短试跑时，同时缩短预热并核对保存间隔与保留份数。新实验请换 `dump_folder`，以免从旧检查点自动恢复。
+每次更新的目标是 `8 × 4,096 = 32,768` 个非填充输入 token。Grain 按完整行对齐累计进度。每步实际行数、微批数和有效监督量都可能变化。缩短试跑时请同时核对预热、保存间隔和保留份数。新实验换 `dump_folder`，以免从旧检查点自动恢复。
 
-`TrainConfig.data_loading` 默认值为 `"streaming"`。Grain 按窗口读取有索引的数据源，
-每个 rank 默认使用一个加载进程。`choose` 指定有限记录配额时省略 `steps`，
-并检查[模型与预算要求](training.md#grain-dcp)。
-本例的 Kimi-VL 显式设置 `data_loading="full_preload"`。每个进程在主机内存中打包所有数据源，
-再选取自己的 DP 行。按本机所有 rank 合计预留内存。`num_workers` 省略或设为 0，省略预取设置。
+省略 `TrainConfig.data_loading` 即使用 Grain。已有的 `"streaming"` 配方使用同一路径。Grain 启动时根据可用 CPU 和内存自动分配加载进程。训练前请核对[模型与预算要求](training.md#grain-dcp)并验证这组 Kimi-VL AdamW 配置。
 [RL](rl.md) 须省略 `train.data_loading`，直接接收 rollout 批次。
 用 `environment.dataset` 和 `dataset_kwargs` 选择提示词来源。
 
@@ -146,7 +141,7 @@ streams = [
 ]
 ```
 
-同一任务的各条流使用同一种混合方式。这里 `proportion` 控制打包行的抽样概率，70/30 表示预期行比例，token 比例可能不同。在 `full_preload` 下，`choose` 也只指定相对权重，须显式设置 `steps`。只有 `repeat` 会按打包行数推导训练步数。只保留一条流时设其比例为 1.0。需要过滤历史时在流上设置 `history_policy`，之后重新核对助手标签。
+同一任务的各条流使用同一种混合方式。新开训练时，两路非填充输入位置的目标比例为 70/30。屏蔽提示词后，监督占比可能不同。使用[有限配额](data.md#混合与调度)时，用 `choose` 或 `repeat` 并省略 `steps`。只保留一条流时设其比例为 1.0。需要过滤历史时在流上设置 `history_policy`，之后重新核对助手标签。
 
 ## PackStrategy
 
@@ -157,16 +152,19 @@ streams = [
 | `FULL_SAMPLE` | 打包完整对话，编码后超过 `seq_len + 1` 个 token 的对话整条丢弃。 |
 | `NO_PACK` | 每行一个样本。SFT 采用相同的长度上限，超长对话整条丢弃。 |
 
-## Trainer 与 TrainResult
+## OfflineTrainer 与 TrainResult
 
 ```python
 if __name__ == "__main__":
-    result: TrainResult = Trainer(
+    from titaninfra import OfflineTrainer
+
+    trainer = OfflineTrainer(
         model=model,
         train=train,
         streams=streams,
         hf_ckpt_path=hf,  # Initialize weights from the matching snapshot.
     )
+    result: TrainResult = trainer.run()
     print(result.stage, result.steps, result.model_name, result.ckpt_dir)
 ```
 
@@ -174,15 +172,20 @@ if __name__ == "__main__":
 torchrun --standalone --nproc-per-node=4 train_api.py
 ```
 
-调用 `Trainer` 即开始训练。纯文本对应 `pretrain`，纯消息对应 `sft`，混合对应 `cpt`。传入非空 `task_name` 会覆盖 `train.task_name` 并改变输出路径。`steps` 表示计划总步数。关闭保存时 `ckpt_dir` 可以为 `None`。导出前请确认目标步目录已完整写入。
+构造 `OfflineTrainer(...)` 时只记录请求。调用 [`trainer.run()`](../../titaninfra/engine/train_step.py) 才启动训练，并在结束后返回 `TrainResult`。每个实例只能启动一次，再次训练时请新建实例。
+
+临时兼容函数 [`Trainer(...)`](../../titaninfra/trainer.py) 仍会立即执行。迁移旧脚本时，请把整个调用换成 `OfflineTrainer(...).run()`。
+
+纯文本对应 `pretrain`，纯消息对应 `sft`，混合对应 `cpt`。传入非空 `task_name` 会覆盖 `train.task_name` 并改变输出路径。`steps` 表示计划总步数。关闭保存时 `ckpt_dir` 可以为 `None`。导出前请确认目标步目录已完整写入。
 
 ## RL API
 
-RL 沿用相同的配置入口。训练器和结果类型从 `titaninfra.rl` 导入。
+从 `titaninfra` 导入控制器，从 `titaninfra.rl` 导入结果类型。已有的 `from titaninfra.rl import RLTrainer` 仍然有效。
 
 ```python
+from titaninfra import RLTrainer
 from titaninfra.config import CriticConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig
-from titaninfra.rl import RLResult, RLTrainer
+from titaninfra.rl import RLResult
 ```
 
 `RLConfig` 内嵌上文所述的同一份 `ModelConfig` 与 `TrainConfig`，外加冻结的
@@ -199,7 +202,7 @@ GRPO/DAPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（支持成对 I
 rollout 预算、[GPU 分配](rl-settings.md#5-资源)
 （`ColocatedGPUConfig` 或 `DisjointGPUConfig`）、
 vLLM 服务（`RLGeneratorConfig`）、权重传输
-（`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
+（`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 在构造时只记录请求。
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
 
@@ -411,7 +414,7 @@ for message, weight in zip(messages, weights, strict=True):
 sample = {"messages": messages}
 ```
 
-`to_ir_messages` 重新构造 `blocks`。`full_preload` 训练流只使用二值监督。`auto` 把助手的正权重归为 1，并保留显式零权重。普通交叉熵读取移位后的标签，忽略 `-100`。只要有受监督位置的有效权重不为 1，加载器就会拒绝该打包行。
+`to_ir_messages` 重新构造 `blocks`。本例使用二值监督。`auto` 把助手的正权重归为 1，并保留显式零权重。移位后，普通交叉熵忽略标为 `-100` 的位置。
 
 ```python
 import json
@@ -443,7 +446,7 @@ print(n, len(valid), encoded.positions[:5])
 
 `-100` 表示忽略的标签。长度检查失败时，缩短对话或调高 `seq_len`，再核对显存和 token 预算。若所有标签都被忽略，先检查助手文本和权重再打包。
 
-**可选的独立编码检查。** 复用上文的分词器和样本，在副本上观察 `manual` 如何编码分数权重，原训练样本保持二值。普通 `full_preload` 交叉熵不支持按分数权重训练。编码或 token 统计成功仅能验证数据处理。
+**可选的独立编码检查。** 复用上文的分词器和样本，在副本上观察 `manual` 如何编码分数权重，原训练样本保持二值。编码或 token 统计成功仅能验证数据处理。
 
 ```python
 from copy import deepcopy

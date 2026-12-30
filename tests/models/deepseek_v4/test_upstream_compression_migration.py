@@ -6,12 +6,12 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("torchtitan.models.common.attention")
 
 from torchtitan.models.base.module import Module  # noqa: E402
-from torchtitan.models.deepseek_v4.attention import (  # noqa: E402
+
+from titaninfra.models.deepseek_v4.attention import (  # noqa: E402
     CompressedSparseAttention,
     HeavilyCompressedAttention,
 )
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer  # noqa: E402
-
+from titaninfra.models.deepseek_v4.compressor import InnerIndexer  # noqa: E402
 from titaninfra.models.deepseek_v4.config_registry import model_registry  # noqa: E402
 
 

@@ -29,8 +29,6 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from titaninfra.rl.backends.vllm.errors import VLLMResponseError
-
 if TYPE_CHECKING:
     from titaninfra.config import ExpertReplayConfig
 
@@ -91,6 +89,8 @@ def decode_routed_experts(
     ``(rows, num_route_layers, top_k)`` shape and the ``[0, num_experts)``
     ID range. Every violation raises :class:`VLLMResponseError`.
     """
+    from titaninfra.rl.backends.vllm.errors import VLLMResponseError
+
     if not isinstance(value, str) or not value:
         raise VLLMResponseError(
             f"routed_experts must be a non-empty base64 string, got {value!r}"

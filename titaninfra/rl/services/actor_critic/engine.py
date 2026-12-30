@@ -367,7 +367,7 @@ class ActorCriticChunkedLossWrapper(ChunkedLossWrapper):
 class ActorCriticEngineMixin:
     """Shared value-head integration for the synchronous trainer engine.
 
-    Composed with ``TitanInfraTrainingEngine`` (or a fake superclass in
+    Composed with ``TrainingEngine`` (or a fake superclass in
     tests). Construction re-checks the non-pipeline, non-context-parallel,
     non-tensor-parallel boundary (the root config rejects critic x PP/CP/TP
     first; this is the engine-seam defense, mirroring the expert-replay
@@ -630,31 +630,27 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
 
 
 try:
-    from titaninfra.engine import train_step as _train_step
-except ImportError:  # pragma: no cover - titaninfra.engine unavailable
-    _train_step = None
+    from titaninfra.engine.train_step import TrainingEngine
+except ImportError:  # pragma: no cover - TorchTitan unavailable
+    TrainingEngine = None
 
-_BaseTitanInfraEngine = (
-    getattr(_train_step, "TitanInfraTrainingEngine", None) if _train_step is not None else None
-)
+if TrainingEngine is not None:
 
-if _BaseTitanInfraEngine is not None:
-
-    class ActorCriticTrainingEngine(ActorCriticEngineMixin, _BaseTitanInfraEngine):
-        """TitanInfraTrainingEngine with the shared value head (gae arm).
+    class ActorCriticTrainingEngine(ActorCriticEngineMixin, TrainingEngine):
+        """TrainingEngine with the shared value head (gae arm).
 
         Selected by the RL trainer service only for
         ``PPOConfig(advantage_estimator="gae")``; every other arm keeps the
-        plain TitanInfraTrainingEngine (or the expert-replay subclass) with
+        plain TrainingEngine (or the expert-replay subclass) with
         the exact legacy behavior. Synchronous non-PP/non-CP eager path only:
         PP/CP fail loudly at construction and tuple/MTP inputs in the value
         pre-pass.
         """
 
     class ActorCriticExpertReplayTrainingEngine(
-        ActorCriticExpertReplayEngineMixin, _BaseTitanInfraEngine
+        ActorCriticExpertReplayEngineMixin, TrainingEngine
     ):
-        """TitanInfraTrainingEngine with the shared value head AND R3 replay.
+        """TrainingEngine with the shared value head AND R3 replay.
 
         Selected by the RL trainer service only for the gae arm with
         ``algorithm.expert_replay.enabled``: the training microbatch path

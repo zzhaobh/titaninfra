@@ -497,7 +497,6 @@ def test_mini_long_document_resume(tmp_path):
             global_batch_size=1,
             steps=3,
             shuffle=False,
-            num_workers=0,
             scheduler={
                 "warmup_steps": 1,
             },
@@ -690,3 +689,11 @@ def test_mini_input_budget():
     for policy, total in [("exact", 16383), ("cumulative", 15359), ("cumulative", 17408)]:
         with pytest.raises(ValueError, match="input budget"):
             check_budget(policy, 2048, 8192, 2, total)
+
+    # Two groups of two eight-token rows at width 10. The next group would tie at 48.
+    layout = (2, 1, 1)
+    check_budget("cumulative", 10, 20, 2, 32, group_layout=layout)
+    check_budget("cumulative", 10, 20, 2, 30, group_layout=layout)
+    for policy, total, group in [("cumulative", 32, ()), ("cumulative", 50, layout), ("exact", 32, layout)]:
+        with pytest.raises(ValueError, match="input budget"):
+            check_budget(policy, 10, 20, 2, total, group_layout=group)

@@ -445,6 +445,8 @@ class SessionScore:
     # Simulation steps actually executed can differ from model decisions.
     physical_steps: int | None = field(default=None, kw_only=True)
     initial_state_digest: str | None = field(default=None, kw_only=True)
+    # Optional binding to the last tool PNG in the final prompt.
+    observation_sha256: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

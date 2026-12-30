@@ -21,6 +21,7 @@ from titaninfra.config._moe_balance import resolve_coefficients
 from titaninfra.config._pipeline import validate_context_parallel_model, validate_ep_backend, validate_pipeline_model
 from titaninfra.config._regions import region_remat_config, validate_region_model
 from titaninfra.config.kernels import KernelConfig
+from titaninfra.config.lora import LoRAConfig
 
 _KNOWN_MOE_PATTERNS = (
     "A3B",
@@ -55,8 +56,17 @@ class ModelConfig(ConfigModel):
         description="Registered model name in 'family/flavor' form, such as 'kimi_k2_7/Kimi-VL-A3B'.",
     )
 
-    dp_shard: int = Field(default=-1, description="FSDP shard count. Use -1 for automatic sizing or a positive count.")
-    dp_replicate: int = Field(default=1, ge=1, description="Number of data-parallel replicas.")
+    dp_shard: int = Field(
+        default=-1,
+        description=(
+            "FSDP shards per replica. Use -1 to infer the count from the mesh or set a positive count. "
+            "Grain uses the resolved dp_shard * dp_replicate as the data-parallel degree (DP)."
+        ),
+    )
+    dp_replicate: int = Field(
+        default=1, ge=1,
+        description="Number of replicas of the sharded model. Each replica contributes dp_shard data-parallel ranks.",
+    )
 
     tp: int = Field(
         default=1, ge=1, description="Tensor parallelism degree. Keep 1 for Gemma4, GPT-OSS and Inkling-2 Mini."
@@ -135,8 +145,9 @@ class ModelConfig(ConfigModel):
         strict=True,
         ge=1,
         description=(
-            "Microbatches in each pipeline schedule invocation. Use one without pipeline parallelism. "
-            "More microbatches can reduce pipeline bubbles and increase the minimum global batch."
+            "Microbatches per pipeline schedule invocation. Use 1 without pipeline parallelism. "
+            "Each adds DP * train.local_batch_size rows to a complete Grain group. Increasing this count "
+            "can reduce pipeline bubbles and increases the minimum capacity for complete groups."
         ),
     )
     pipeline_parallel_layers_per_stage: int | None = Field(
@@ -287,7 +298,8 @@ class ModelConfig(ConfigModel):
     attn_backend: Literal["flex", "varlen"] = Field(
         ...,
         description=(
-            "Full-attention backend. Standard context-parallel decoders require 'flex'. 'varlen' handles "
+            "Full-attention backend. To share a row, documents need verified boundaries in the Flex mask "
+            "or Varlen offsets. Standard context-parallel decoders require 'flex'. 'varlen' handles "
             "variable lengths. Kimi K3 uses a separate KDA kernel. Gemma4 and DeepSeek V4 require 'flex'. "
             "Training gpt_oss with varlen and "
             "attention sink gradients requires FA4 hardware or a PyTorch nightly from 2026-11-25 or later."
@@ -296,9 +308,11 @@ class ModelConfig(ConfigModel):
     attn_mask_type: Literal["causal", "block_causal"] = Field(
         ...,
         description=(
-            "Use 'block_causal' for packed documents and 'causal' for one document per row. Grain checks "
-            "this policy against the stream. For packed Qwen3 and Kimi-VL inputs, full_preload resets positions "
-            "per document. Selecting 'causal' does not enable attention across those boundaries."
+            "Keep the model recipe's mask unless changing document visibility. Use 'block_causal' "
+            "for causal visibility within each packed document and 'causal' for one "
+            "document per row. Every sequence operation must respect the same boundaries. "
+            "Kimi-VL Flex also accepts the historical 'causal' spelling with sequential hard_truncate "
+            "text. Position resets still isolate documents in these packed rows."
         ),
     )
 
@@ -340,50 +354,16 @@ class ModelConfig(ConfigModel):
         default=None,
         ge=0,
         description=(
-            "Per-document auxiliary loss weight for DeepSeek V3/V4 in-memory training. "
+            "Per-document auxiliary loss weight for DeepSeek V3/V4. Grain supports eager block-causal Flex "
+            "and AdamW without model parallelism. V4 hash routing needs checkpoint support first. "
             "None or zero leaves it disabled. Omit this field in RL. "
             "Other built-in families reject explicit coefficients, including zero."
         ),
     )
 
-    lora_rank: int | None = Field(
+    lora: LoRAConfig | None = Field(
         default=None,
-        gt=0,
-        description=(
-            "Set a positive rank to freeze base weights and train LoRA adapters. None enables full training. "
-            "GroupedLinear requires a multiple of 8. Provide a base checkpoint for the frozen weights."
-        ),
-    )
-    lora_alpha: float = Field(
-        default=16.0,
-        gt=0,
-        description=(
-            "LoRA scaling numerator. The adapter output is multiplied by lora_alpha / lora_rank. Typical values "
-            "range from 16 to 64."
-        ),
-    )
-    lora_target_modules: list[str] | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Match LoRA targets by fully qualified name suffix. None selects all supported projections. Supply "
-            "at least one suffix to override the default, for example ['wqkv', 'wo', 'w13', 'w2'] for attention "
-            "and MoE experts."
-        ),
-    )
-    lora_trainable_modules: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Module configuration paths to keep fully trainable with LoRA. For example, ['vision_encoder'] "
-            "trains the entire vision tower while applying adapters to the language model."
-        ),
-    )
-    lora_expert_adapter_layout: Literal["per_expert", "shared_outer"] = Field(
-        default="per_expert",
-        description=(
-            "Adapter layout for routed MoE experts. 'per_expert' gives each expert its own A and B factors. "
-            "'shared_outer' replicates the model-side factors across EP ranks, sharing A for w13 and B for w2."
-        ),
+        description="Omit for full training. Load verified base weights when training low-rank adapters.",
     )
 
     @model_validator(mode="after")
@@ -416,16 +396,46 @@ class ModelConfig(ConfigModel):
     def from_manifest(
         cls, fields: Mapping[str, object], *, model_execution: Mapping[str, object] | None = None
     ) -> "ModelConfig":
-        """Migrate only inactive defaults. For ambiguous options supply model_execution from the same run.json."""
+        """Read the model section after the caller verifies the original manifest envelope.
+
+        For ambiguous settings supply model_execution from the same run.json.
+        Bind execution to the archived fields before translating a flat LoRA recipe.
+        """
         data = dict(fields)
         for name in ("fsdp_explicit_prefetch", "enable_async_tensor_parallel"):
             if data.get(name) is False:
                 del data[name]
         if data.get("ac_memory_budget") == 0.5:
             del data["ac_memory_budget"]
+        legacy_keys = (
+            "lora_rank",
+            "lora_alpha",
+            "lora_target_modules",
+            "lora_trainable_modules",
+            "lora_expert_adapter_layout",
+        )
+        legacy = {key: data.pop(key) for key in legacy_keys if key in data}
+        if legacy and "lora" in data:
+            raise ValueError("archived model mixes flat LoRA fields with model.lora")
         model = cls.model_validate(data)
         validate_model_execution(model, fields, model_execution)
-        return model
+        if not legacy:
+            return model
+
+        # Pin the historical defaults even for archives that omitted inactive settings.
+        defaults = {
+            "lora_alpha": 16.0,
+            "lora_target_modules": None,
+            "lora_trainable_modules": [],
+            "lora_expert_adapter_layout": "per_expert",
+        }
+        if legacy.get("lora_rank") is None:
+            for key, default in defaults.items():
+                if legacy.get(key, default) != default:
+                    raise ValueError(f"archived {key} requires a positive lora_rank")
+            return model
+        adapter = {key.removeprefix("lora_"): value for key, value in (defaults | legacy).items()}
+        return model.model_copy(update={"lora": adapter})
 
     @model_validator(mode="before")
     @classmethod
@@ -455,7 +465,7 @@ class ModelConfig(ConfigModel):
             raise ValueError("pipeline_parallel_schedule requires a nonempty schedule name without surrounding spaces")
         return value
 
-    @field_validator("kernel_impls", "lora_target_modules", "lora_trainable_modules")
+    @field_validator("kernel_impls")
     @classmethod
     def validate_module_names(cls, value: list[str] | None) -> list[str] | None:
         if value is not None:
@@ -470,16 +480,6 @@ class ModelConfig(ConfigModel):
         if name not in self.model_fields_set:
             return False
         return getattr(self, name) != type(self).model_fields[name].get_default(call_default_factory=True)
-
-    @model_validator(mode="after")
-    def validate_lora_config(self) -> "ModelConfig":
-        if self.lora_rank is None:
-            for name in ("lora_alpha", "lora_target_modules", "lora_trainable_modules", "lora_expert_adapter_layout"):
-                if self._overrides_default(name):
-                    raise ValueError(f"{name} requires a positive lora_rank, got lora_rank=None")
-        if self.lora_expert_adapter_layout == "shared_outer" and not self.is_moe_model():
-            raise ValueError(f"lora_expert_adapter_layout='shared_outer' requires MoE experts, got name={self.name!r}")
-        return self
 
     @model_validator(mode="after")
     def validate_ep_config(self) -> "ModelConfig":
@@ -623,7 +623,7 @@ class ModelConfig(ConfigModel):
 
     @property
     def needs_packing(self) -> bool:
-        """Needs packing."""
+        """Legacy visibility hint. Grain checks actual document isolation on the worker."""
         return self.attn_mask_type == "block_causal"
 
     def parse_name(self) -> tuple[str, str]:

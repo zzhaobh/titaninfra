@@ -657,6 +657,15 @@ def _make_config(tmp_path: Path, dataset_path=_DATASET_PATH, **overrides) -> RLC
     return RLConfig(**kwargs)
 
 
+def test_lora_requires_merged_publication_before_runtime_allocation(tmp_path, monkeypatch):
+    from titaninfra.config import LoRAConfig
+
+    recipe = _make_config(tmp_path, model=_model().model_copy(update={"lora": LoRAConfig(rank=8)}))
+    monkeypatch.setattr(RLTrainer, "_bind_allocation", lambda *_: pytest.fail("allocated before publication check"))
+    with pytest.raises(ValueError, match="verified merged policy publisher"):
+        RLTrainer(recipe).run()
+
+
 def _run_trainer(config, runtime):
     factory = _FakeRuntimeFactory(runtime)
     trainer = RLTrainer(config, hf_ckpt_path=_HF_CKPT_PATH, runtime_factory=factory)
@@ -4037,7 +4046,8 @@ def test_global_evaluation_is_one_ordered_frozen_snapshot(tmp_path, seed):
         assert len(set(runtime.ids.values())) == 14
 
 
-def test_seeded_replay_evaluation_keeps_compact_single_turn_evidence(tmp_path):
+@pytest.mark.parametrize("geometry", [None, "tasks", "split_tasks"])
+def test_seeded_replay_evaluation_keeps_compact_single_turn_evidence(tmp_path, geometry):
     from types import SimpleNamespace
 
     from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
@@ -4051,12 +4061,15 @@ def test_seeded_replay_evaluation_keeps_compact_single_turn_evidence(tmp_path):
 
     runtime = Runtime([], rollout_test_results=[_empty_step(0), _empty_step(1)])
     runtime.ids, runtime.seed = {}, 7
+    evaluation = config.evaluation
+    if geometry is not None:
+        evaluation = evaluation.model_copy(update={"dataset": f"titaninfra.rl.datasets.geometry3k:{geometry}"})
     settings = SimpleNamespace(
-        evaluation=config.evaluation,
+        evaluation=evaluation,
         algorithm=SimpleNamespace(
             group_size=_GROUP_SIZE,
             num_prompts_per_step=_NUM_PROMPTS,
-            expert_replay=SimpleNamespace(record_artifacts=True),
+            expert_replay=SimpleNamespace(record_artifacts=geometry is None),
         ),
     )
     evaluator = _FixedEvaluator(settings, runtime, _evaluation_snapshot(config))

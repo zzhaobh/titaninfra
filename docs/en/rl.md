@@ -2,9 +2,9 @@
 
 [简体中文](../zh-CN/rl.md) · [README](../../README.md) · [API reference](api.md) · [Training](training.md) · [RL settings](rl-settings.md)
 
-Use `Trainer` for pretraining, SFT and CPT. Choose `RLTrainer` when the
+Use `OfflineTrainer` for pretraining, SFT and CPT. Choose `RLTrainer` when the
 policy must generate the replies used for learning. Both APIs share
-`ModelConfig` and `TrainConfig`. Import all configuration types from `titaninfra.config` and the RL runtime from `titaninfra.rl`.
+`ModelConfig` and `TrainConfig`. Import configuration types from `titaninfra.config`. Use `from titaninfra import OfflineTrainer, RLTrainer` and call `.run()` to start the selected trainer.
 
 ## Follow one Kimi-VL rollout
 
@@ -73,10 +73,10 @@ including those with a response that hit the length limit. Follow the
 benchmark's scoring protocol. The RL rule does not change how SFT or
 pretraining handles data truncation, padding, packing or loss masks.
 
-**Omit `train.data_loading` for RL.** Both explicit ordinary modes, including
-the default `"streaming"`, fail validation. `RLConfig` leaves the shared
-`TrainConfig` unchanged and uses zero ordinary loader workers in the RL recipe.
-The trainer receives rollout batches directly. Omit loader prefetch settings.
+**Omit `train.data_loading` for RL.** Any explicit value, including
+the default `"streaming"`, fails validation. `RLConfig` leaves the shared
+`TrainConfig` unchanged. The trainer receives rollout batches directly without
+starting Grain workers. Omit loader prefetch settings.
 Export and reload the entire `RLConfig` to keep the field absent.
 
 `dataset_mode="stream"` controls prompt traversal. The
@@ -105,8 +105,8 @@ from titaninfra.config import preflight
 plan = preflight(rl=config, cluster=cluster)
 trace = plan.explain(rl=config)
 assert trace.data_loading.requested is None
-assert trace.data_loading.resolved == "rollout" and trace.num_workers.resolved == 0
-print(trace.data_loading, trace.num_workers, trace.dp, trace.ep)
+assert trace.data_loading.resolved == "rollout" and not trace.grain_pools
+print(trace.data_loading, trace.dp, trace.ep)
 print(config.train.optimizer.lr, trace.learning_rates)
 print(config.environment.rollout_fn, config.rubric.fn)
 ```
@@ -848,6 +848,8 @@ Check gradient-norm clipping separately.
 
 `train.logging.rl.parity.mode` defaults to `off`. `native` checks finite selected FP32 logprobs per rank across the packed step: default maximum floored ULP 2³⁰, mean absolute gap ≤ 0.05 and at most 10% of gaps above 0.1. `bitwise` requires identical FP32 bits, including signed zero. A failing rank stops the update before the optimizer.
 
+Use `report` for a token-weighted comparison across ranks. It records each rank’s exceeded native limits in `native_limit_failures`. Nonfinite selected logprobs, invalid packed masks and disagreement about the global token count still stop the update. Pool raw counts and excess absolute differences before taking averages. Keep any strict per-rank failures in the report.
+
 ### Earlier Kimi-VL serving results
 
 With Kimi-VL-A3B-Instruct, vLLM `0.34.0` matched all 128 greedy token IDs
@@ -975,6 +977,19 @@ On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA
 
 ## Inkling 2 Mini (experimental)
 
+### Mini Base image GRPO
+
+The [Mini recipe](../../recipes/inkling2_mini/grpo.py) includes an experimental
+`geometry3k_config` for an ordered list of 4–80 screened training IDs in groups
+of four. Supply the local Geometry3K root, IDs and a fresh output directory.
+`run_geometry3k` requires a verified floating-point Base SFT export, its receipt
+SHA-256, the matching raw configuration and a private staging directory.
+This path uses one image turn, four replies per question, Base EOS 199999,
+eight colocated GPUs, DP8/EP8, frozen vision, DistMuon and ordered R3.
+Leave `fixed_actions` unset for online training. A diagnostic capture only
+supports one fresh draw. Its checkpoint cannot resume an online run.
+Image updates, publication and recovery still need joint hardware verification.
+
 ### Mini GRPO
 
 Start with [the GRPO recipe](../../recipes/inkling2_mini/grpo.py). Edit
@@ -1017,7 +1032,7 @@ trimming and pre-W2 constraints. Configuration checks alone cannot establish
 GPU compatibility, update parity or throughput.
 
 For a custom controller, point `TITANINFRA_INKLING2_RAW` at the original
-snapshot and pass the converted directory to `RLTrainer(config, hf_ckpt_path=hf)`.
+snapshot and set `hf` to the converted directory. Start the controller with `RLTrainer(config, hf_ckpt_path=hf).run()`.
 Set `TITANINFRA_INKLING2_VLLM` only to override the vLLM executable.
 Sampling stops at token `200006`. The marker `<|end_message|>` separates blocks.
 
@@ -1031,8 +1046,8 @@ uses the smaller of the prompt cap and the context minus the reserved response.
 The renderer budgets image cells after counting the native text and wrappers.
 Its receipt includes the applied sizes, grids, counts and image digests.
 
-Public `RLConfig` still rejects a configured renderer budget and
-`generator.image_inputs` for Inkling. Kimi-VL keeps its existing image
+`RLConfig` rejects an Inkling renderer budget. Inkling image inputs require
+the [Mini Base image recipe](#mini-base-image-grpo). Kimi-VL keeps its existing image
 behavior and has no new sizing adapter. Budgeted renderers reject prefix reuse,
 and verified RL-to-SFT replay requires the original image evidence. The direct
 `MessageCenter` API also clamps its image prompt limit to the generation

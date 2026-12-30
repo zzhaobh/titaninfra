@@ -7,7 +7,8 @@ from functools import lru_cache
 from importlib.metadata import version
 
 from titaninfra.rl.environments.renderer import KimiVLRenderer
-from titaninfra.rl.rubrics.math import _canonical_boxed_value, _extract_last_boxed, _rollout_text
+from titaninfra.rl.rubrics._text import rollout_text
+from titaninfra.rl.rubrics.math import _canonical_boxed_value, _extract_last_boxed
 from titaninfra.rl.types import Completion, RubricOutput, Sample
 
 # The geometry labels below are not algebra. In particular, treating prose as
@@ -69,7 +70,7 @@ async def geometry3k_reward(sample: Sample, completion: Completion) -> RubricOut
     gold = answer.strip()
     kind = _validate_gold(gold)
     reason = completion.finish_reason
-    box = _extract_last_boxed(KimiVLRenderer.answer_text(_rollout_text(completion))) if reason == "stop" else None
+    box = _extract_last_boxed(KimiVLRenderer.answer_text(rollout_text(completion))) if reason == "stop" else None
     reward = 0.0
     if box and box.strip():
         if kind == "label":

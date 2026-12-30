@@ -34,7 +34,14 @@ def test_varlen_cannot_enter_the_flex_cp_transform(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["qwen3_5/4B", "qwen3_5/debugmodel_moe_titaninfra", "qwen3_8_flash_next/debugmodel", "kimi_k3_1/debugmodel"]
+    "name",
+    [
+        "qwen3_5/4B",
+        "qwen3_5/debugmodel_moe_titaninfra",
+        "qwen3_8_flash_next/debugmodel",
+        "qwen4/35B-A3B",
+        "kimi_k3_1/debugmodel",
+    ],
 )
 @pytest.mark.parametrize("balancer", ["ptrr", "headtail", None])
 def test_unmapped_inner_kernels_cannot_be_fixed_by_balancing(name, balancer):
@@ -76,7 +83,7 @@ def test_hybrid_linear_attention_needs_an_explicit_cp_balancer_choice(name):
 
 @pytest.mark.parametrize("stage", ["pretrain", "rl"])
 def test_headtail_pairs_flattened_microbatch_positions(stage):
-    train = make_test_train_config(data_loading="full_preload", seq_len=18)
+    train = make_test_train_config(seq_len=18)
     model = make_test_model_config(name="qwen3/8B", cp=2, context_parallel_load_balancer="headtail")
     with pytest.raises(ValueError, match=r"headtail.*18 tokens.*2 \* model.cp \(4\)"):
         validate_pipeline_batch(model, train, stage=stage)
@@ -89,7 +96,7 @@ def test_custom_cp_models_keep_their_own_backend_and_balancer_contracts():
     model = make_test_model_config(
         name="custom/decoder", cp=2, attn_backend="varlen", context_parallel_load_balancer="headtail"
     )
-    validate_pipeline_batch(model, make_test_train_config(data_loading="full_preload", seq_len=18))
+    validate_pipeline_batch(model, make_test_train_config(seq_len=18))
     assert model.attn_backend == "varlen"
     assert make_test_model_config(name="qwen3/8B", attn_backend="varlen").cp == 1
 
@@ -116,19 +123,24 @@ def test_v4_cp_preflight_matches_every_registered_attention():
     pytest.importorskip("torchtitan")
     from torchtitan.config.validation import validate_context_parallel
     from torchtitan.models.common.attention import SlidingWindowFlexInnerAttention
-    from torchtitan.models.deepseek_v4.attention import CompressedSparseAttention, HeavilyCompressedAttention
 
     from titaninfra.engine.pretrain import _apply_attn_backend, _apply_context_parallel_transform, _load_model_spec
+    from titaninfra.models.deepseek_v4.attention import CompressedSparseAttention, HeavilyCompressedAttention
     from titaninfra.models.deepseek_v4.config_registry import deepseek_v4_configs
 
     parallelism = make_test_model_config(name="deepseek_v4/debugmodel", cp=2).to_torchtitan_parallelism_config()
     for flavor in deepseek_v4_configs:
         names = [f"deepseek_v4/{flavor}{suffix}" for suffix in ("", "_titaninfra")]
-        spec = _load_model_spec("deepseek_v4", flavor, parallelism=parallelism)
+        spec = _load_model_spec("deepseek_v4", flavor)
         spec = _apply_attn_backend(spec, "flex")
         kernels = {type(layer.attention.inner_attention) for layer in spec.layers}
         if kernels & {CompressedSparseAttention.Config, HeavilyCompressedAttention.Config}:
-            with pytest.raises(ValueError, match="No CP inner attention configured for .*Compressed.*Attention"):
+            if getattr(spec, "released_layout", False):
+                with pytest.raises(NotImplementedError, match="Context parallelism"):
+                    _load_model_spec("deepseek_v4", flavor, parallelism=parallelism)
+            with pytest.raises(
+                ValueError, match="No CP inner attention configured for .*(Compressed|SlidingWindow).*Attention"
+            ):
                 _apply_context_parallel_transform(spec)
             for name in names:
                 assert make_test_model_config(name=name).cp == 1
@@ -136,6 +148,7 @@ def test_v4_cp_preflight_matches_every_registered_attention():
                     make_test_model_config(name=name, cp=2)
         else:
             assert kernels == {SlidingWindowFlexInnerAttention.Config}, flavor
+            spec = _load_model_spec("deepseek_v4", flavor, parallelism=parallelism)
             validate_context_parallel(_apply_context_parallel_transform(spec), parallelism)
             for name in names:
                 assert make_test_model_config(name=name, cp=2).cp == 2

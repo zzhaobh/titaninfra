@@ -6,6 +6,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file, save_file
 
+from titaninfra.speculative import checkpoint
 from titaninfra.rl import inkling2_draft_export as export
 from titaninfra.rl.inkling2_draft import MINI_DRAFT_TENSOR_COUNT, _draft_shapes
 from titaninfra.rl.inkling2_dspark import Inkling2DSparkDecoder
@@ -231,13 +232,13 @@ def test_snapshot_hash_covers_all_hf_assets_once_and_is_mount_independent(tmp_pa
     files = _target_directory(a)
     _target_directory(b)
     visited = []
-    original = export._file_receipt
+    original = checkpoint._file_receipt
 
     def counted(path, **kwargs):
         visited.append(path.name)
         return original(path, **kwargs)
 
-    monkeypatch.setattr(export, "_file_receipt", counted)
+    monkeypatch.setattr(checkpoint, "_file_receipt", counted)
     expected = export.target_model_sha256(
         {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
     )
@@ -267,7 +268,7 @@ def test_snapshot_hash_rejects_symlink_and_changes_during_hash(tmp_path, monkeyp
         export.hash_target_snapshot(converted)
     tokenizer.unlink()
     tokenizer.write_text("{}")
-    original = export._file_receipt
+    original = checkpoint._file_receipt
 
     def mutate(path, **kwargs):
         result = original(path, **kwargs)
@@ -275,7 +276,7 @@ def test_snapshot_hash_rejects_symlink_and_changes_during_hash(tmp_path, monkeyp
             path.write_text('{"changed":true}')
         return result
 
-    monkeypatch.setattr(export, "_file_receipt", mutate)
+    monkeypatch.setattr(checkpoint, "_file_receipt", mutate)
     with pytest.raises(ValueError, match="changed during hashing"):
         export.hash_target_snapshot(converted)
 

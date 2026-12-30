@@ -94,6 +94,7 @@ from titaninfra.config import (
     RepetitionDetectionConfig,
     VectorEnvironmentConfig,
 )
+from titaninfra.config.task_pair import GEOMETRY_BASE_DATASET_PATH
 from titaninfra.monitoring.resources import observed
 from titaninfra.rl.environments.actor import VectorActorMessageEnv
 from titaninfra.rl.environments.function import run_function_rollout
@@ -210,6 +211,14 @@ class RolloutService:
         self._group_reward_fn = group_reward_fn
         self._closed = False
         self._request_topology = request_topology
+        self._mini_base_images = (
+            isinstance(self._config, MessageEnvironmentConfig) and self._config.dataset == GEOMETRY_BASE_DATASET_PATH
+        )
+        if self._mini_base_images and request_topology is not None and request_topology[0] is not None:
+            # Both Mini Base learners number the fixed screen as one global
+            # sequence. Only request IDs (and their seeds) use this logical
+            # worker count. Actor concurrency and replica leases stay local.
+            self._request_topology = (request_topology[0], 1)
         self._request_serial = 0
         self._inflight_request_ids: set[str] = set()
 
@@ -467,6 +476,10 @@ class RolloutService:
                         f"sample {sample.sample_id!r} completion request mismatch: "
                         f"requested {turn_request_id!r}, received {completion.request_id!r}"
                     )
+                if self._mini_base_images:
+                    from titaninfra.rl.inkling_base_routes import check_mini_image_capture
+
+                    check_mini_image_capture(completion, prompt_length=len(prompt_ids))
                 return completion
             finally:
                 env_start = time.monotonic()

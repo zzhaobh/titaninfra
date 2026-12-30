@@ -10,7 +10,7 @@ are ``@concurrent_endpoint``.
 
 The actor surfaces mirror the landed services exactly:
 
-* ``TrainerActor`` follows ``titaninfra.rl.services.trainer.TrainerService``:
+* ``TrainerActor`` follows ``titaninfra.rl.services.trainer.RLTrainerService``:
   ``initialize`` / ``train(groups, expected_version)`` /
   ``train_with_metrics(groups, expected_version)`` /
   ``publish_weights(version)`` / ``save_checkpoint`` / ``resume_state`` /
@@ -793,7 +793,7 @@ def _worker_lifecycle(role):
 
 @_worker_lifecycle("trainer")
 class TrainerActor(Actor):
-    """Expose ``titaninfra.rl.services.trainer.TrainerService`` through Monarch endpoints.
+    """Expose ``titaninfra.rl.services.trainer.RLTrainerService`` through Monarch endpoints.
 
     Multi-rank spawn passes a picklable factory (recognized by ``build()``
     without the service's ``initialize``) and each rank constructs its own

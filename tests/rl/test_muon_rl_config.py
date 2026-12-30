@@ -48,7 +48,8 @@ def test_mini_rl_dist_muon_uses_the_full_matrix_container(tmp_path, monkeypatch,
     from titaninfra.optimizers.inkling2_dist_muon_container import Inkling2DistMuonContainer
 
     config = build_config(
-        tmp_path, saturated=True, ep=ep, dist_muon_compile_ns=compiled, muon_lr=5e-6, dist_muon_ns_backend=backend
+        tmp_path, saturated=True, ep=ep, optimizer_name="DistMuon",
+        dist_muon_compile_ns=compiled, muon_lr=5e-6, dist_muon_ns_backend=backend
     )
     # Offline admission derives the shard from trainer_gpus, even when a
     # driver environment inherited a different world from the launcher.
@@ -80,13 +81,17 @@ def test_mini_grpo_preserves_the_original_optimizer_and_requires_an_explicit_rat
     assert control.train.optimizer.name == "MuonAdamW" and control.train.optimizer.muon_lr == 1e-4
     assert "dist_muon_compile_ns" not in control.train.optimizer.model_dump()
     with pytest.raises(ValueError, match="muon_lr"):
-        build_config(tmp_path, dist_muon_compile_ns=False)
+        build_config(tmp_path, optimizer_name="DistMuon")
+    eager = build_config(tmp_path, optimizer_name="DistMuon", muon_lr=5e-6)
+    assert eager.train.optimizer.name == "DistMuon" and eager.train.optimizer.dist_muon_compile_ns is None
+    with pytest.raises(ValueError, match="optimizer_name"):
+        build_config(tmp_path, dist_muon_compile_ns=False, muon_lr=5e-6)
     with pytest.raises(ValueError, match="dist_muon_compile_ns"):
         build_config(tmp_path, dist_muon_ns_backend="torchtitan")
     with pytest.raises(ValidationError, match="EP8.*eager BF16"):
-        build_config(tmp_path, dist_muon_compile_ns=True, muon_lr=5e-6)
+        build_config(tmp_path, optimizer_name="DistMuon", dist_muon_compile_ns=True, muon_lr=5e-6)
     with pytest.raises(ValidationError, match="EP4.*2x4"):
-        build_config(tmp_path, gpus=4, dist_muon_compile_ns=False, muon_lr=5e-6)
+        build_config(tmp_path, gpus=4, optimizer_name="DistMuon", dist_muon_compile_ns=False, muon_lr=5e-6)
 
 
 @pytest.mark.parametrize(
@@ -103,18 +108,18 @@ def test_mini_grpo_preserves_the_original_optimizer_and_requires_an_explicit_rat
 def test_mini_grpo_dist_muon_refuses_incompatible_edits(tmp_path, changes, match):
     from examples.rl.inkling2_mini_grpo import build_config
 
-    config = build_config(tmp_path, saturated=True, dist_muon_compile_ns=False, muon_lr=5e-6)
+    config = build_config(tmp_path, saturated=True, optimizer_name="DistMuon", muon_lr=5e-6)
     with pytest.raises(ValidationError, match=match):
         config.model_copy(update=changes)
 
 
-def test_dist_muon_rejects_unimplemented_layout(tmp_path):
+def test_vlm_dist_muon_rejects_incomplete_matrix_settings(tmp_path):
     config = make_kimi_math_config(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
     optimizer = {**config.train.optimizer.model_dump(), "name": "DistMuon"}
     train = config.train.model_copy(update={"optimizer": optimizer})
     assert config.model.family == "kimi_k2_7"
     assert train.optimizer.muon_scale_factor == 0.2 and train.optimizer.muon_include_router is True
-    error = "DistMuon.*kimi_k3.*kimi_k2_7"
+    error = "DistMuon.*explicit Muon settings.*muon_min_ndim_size=4096"
     with pytest.raises(ValidationError, match=error):
         config.model_copy(update={"train": {"optimizer": optimizer}})
     with pytest.raises(ValidationError, match=error):

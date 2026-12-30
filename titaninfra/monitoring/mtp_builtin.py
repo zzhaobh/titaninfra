@@ -7,13 +7,28 @@ from copy import copy
 # witness is replicated across that mesh when global counts are available.
 _LOSS = "_builtin_mtp/objective/mean"
 _ACTIVE = "_builtin_mtp/supervised/max"
+_DRAFT_DETAILS = ("mtp/depth-", "mtp/optimizer/")
+
+
+def draft_details(metrics):
+    """Keep per-depth supervision and effective rates local to the current log point."""
+    return {
+        key: value
+        for key, value in metrics.items()
+        if key.startswith(_DRAFT_DETAILS) or key in ("mtp/updated", "mtp/grad_norm")
+    }
 
 
 class BuiltinMTPMetrics:
-    def __init__(self):
+    def __init__(self, *, frozen_target=False):
         self.journal = None
+        self.frozen_target = frozen_target
 
     def log(self, metrics, step):
+        if self.frozen_target:
+            # TorchTitan's throughput window is valid, its 6P estimate is not.
+            metrics.pop("tflops", None)
+            metrics.pop("mfu(%)", None)
         value = metrics.pop(_LOSS, None)
         active = metrics.pop(_ACTIVE, None)
         if active is None:
@@ -23,7 +38,7 @@ class BuiltinMTPMetrics:
         details = {
             key: metrics.pop(key)
             for key in tuple(metrics)
-            if key.startswith(("mtp/main/", "mtp/depth-"))
+            if key.startswith(("mtp/main/", *_DRAFT_DETAILS)) or key in ("mtp/updated", "mtp/grad_norm")
         }
         if "validation_metrics/loss" in metrics:
             return
@@ -94,7 +109,7 @@ def bind_builtin_mtp_metrics(trainer) -> bool:
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.models.common.mtp import MTPCrossEntropyLoss as UpstreamMTPLoss
 
-    from titaninfra.models.deepseek_v3.mtp import MTPCrossEntropyLoss
+    from titaninfra.speculative.builtin import MTPCrossEntropyLoss
 
     loss = engine.loss_fn
     chunked = type(loss) is ChunkedLossWrapper

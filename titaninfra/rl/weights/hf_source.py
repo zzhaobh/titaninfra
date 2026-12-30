@@ -189,13 +189,6 @@ def _owners_of(value: Any) -> tuple[int, ...] | None:
     return owners or None
 
 
-def _materialize_full(value: Any) -> Any:
-    """``full_tensor()`` for FSDP/EP shards (a collective among owners), the
-    value itself for plain tensors. Mirrors vLLM's ``materialize_full_tensor``."""
-    full_tensor = getattr(value, "full_tensor", None)
-    return full_tensor() if callable(full_tensor) else value
-
-
 def _materialize_component(values: dict[str, Any]) -> dict[str, Any]:
     """Gather a whole component's shards in one coalesced communication.
 

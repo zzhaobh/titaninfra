@@ -44,8 +44,7 @@ def recipe(root):
         compile=False,
     )
     config = TrainConfig(
-        data_loading="streaming",
-        grain_end_policy="cycle",
+        grain_end_policy="infinite",
         use_torchtitan_npu=True,
         torchtitan_overrides=["torchtitan_npu.override.common.rope.workaround"],
         tokenizer_path=str(root / "assets"),
@@ -73,7 +72,6 @@ def recipe(root):
         ckpt_interval=2,
         async_checkpoint="disabled",
         seed=42,
-        num_workers=0,
         freeze_params=["vision_encoder"],
     )
     stream = StreamConfig(
@@ -89,10 +87,10 @@ def recipe(root):
 def train(root):
     import torch_npu  # noqa: F401
 
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
 
     model, config, streams = recipe(root)
-    print(Trainer(model=model, train=config, streams=streams))
+    print(OfflineTrainer(model=model, train=config, streams=streams).run())
 
 
 if __name__ == "__main__":

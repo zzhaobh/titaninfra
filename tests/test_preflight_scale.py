@@ -240,7 +240,7 @@ def test_generic_grain_moe_uses_ep1_only_for_complete_legacy_schedules():
     train = make_test_train_config(
         global_batch_size=8,
         seq_len=2048,
-        grain_end_policy="cycle",
+        grain_end_policy="infinite",
         steps=3,
         scheduler={
             "warmup_steps": 0,

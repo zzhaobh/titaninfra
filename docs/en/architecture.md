@@ -3,40 +3,41 @@
 [README](../../README.md) · [API reference](api.md) · [Configuration reference](config.md) · [Research rationale](research.md)
 
 Pretraining, supervised fine-tuning (SFT) and mixed continued pretraining
-(CPT) share the `Trainer` entry point. Native RL uses `RLTrainer` to generate
+(CPT) share the `OfflineTrainer` entry point. Native RL uses `RLTrainer` to generate
 and score rollouts before the optimizer sees them. Both paths share the model, optimizer and distributed settings in
 `titaninfra.config`.
 
 ## Data streams as the composition boundary
 
-For the 16B Kimi-VL MoE, start with the model and training settings in the
-[four-GPU tutorial](kimi-vl-5d.md). Keep `data_loading="full_preload"` and
-replace its single stream with these two inputs. Pass `streams=streams`
-to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
+For a Kimi-VL CPT example, use the [four-GPU layout](kimi-vl-5d.md).
+Omit `train.data_loading` for Grain and set `grain_budget_policy="cumulative"`
+for variable-length conversations. Pass `streams=streams` to `OfflineTrainer`.
+Check the exact model, optimizer and stream combination before launch.
 
 ```python
 from titaninfra.config import PackStrategy, StreamConfig
 
 streams = [
     StreamConfig(
-        local="/data/general.jsonl",  # Read the text field in each JSON object.
+        local="/data/general.jsonl", stream_id="text",  # Read each text field.
         family="kimi_vl", tokenizer_name="kimi_vl",  # Match the Kimi-VL tokenizer.
         data_type="text",  # Use next-token targets across the text.
         pack_strategy=PackStrategy.HARD_TRUNCATE,  # Split long documents across rows.
-        proportion=0.7,  # Weight packed rows, independent of source file size.
+        proportion=0.7,  # Target nonpadding input tokens.
     ),
     StreamConfig(
-        local="/data/sft.parquet",  # Read the messages column.
+        local="/data/sft.parquet", stream_id="messages",  # Read the messages column.
         family="kimi_vl", tokenizer_name="kimi_vl",  # Render the native conversation format.
         data_type="messages",  # Apply role-aware supervision.
         pack_strategy=PackStrategy.FULL_SAMPLE,  # Keep each conversation together.
+        add_bos_eos=False,
         proportion=0.3,  # Adjust both weights together to change the mix.
     ),
 ]
 ```
 
 Text streams select pretraining, message streams select SFT and a mixture selects CPT.
-Native GRPO and PPO use `RLTrainer` from `titaninfra.rl`. The [RL guide](rl.md)
+Native GRPO and PPO use `RLTrainer` from `titaninfra`. The [RL guide](rl.md)
 covers sampling, task scheduling, expert replay, value learning, weight publication
 and the committed recovery barrier.
 
@@ -49,9 +50,10 @@ including [three optimizer choices and four schedulers](config.md#optimizer-and-
 1. [Preflight](config.md#plan-a-gpu-allocation-on-cpu) validates the original recipe on CPU.
    One candidate per node count describes trainer ranks, the mesh and the input budget.
    `plan.explain` compares those decisions with optional receipts without starting workers.
-2. [Trainer](../../titaninfra/trainer.py) checks the requested optimizer and binds any
-   launcher plan before opening stream bundles. It validates the actual mix and precision
-   before calling [run_train](../../titaninfra/engine/pretrain.py).
+2. Constructing `OfflineTrainer` records the request. Calling
+   [`OfflineTrainer.run()`](../../titaninfra/engine/train_step.py) checks the optimizer and
+   binds the launcher plan before opening stream bundles. It verifies the actual mix and
+   precision during [training setup](../../titaninfra/engine/pretrain.py).
 3. The [engine adapter](../../titaninfra/engine/_pretrain_helpers.py) builds the chosen
    loader and optimizer groups. The scheduler scales each group over the training horizon.
    [Trace a rate to a worker](training-settings.md#check-planned-and-observed-values) by
@@ -64,13 +66,12 @@ Choose the input route by the work the job needs to do.
 
 | Entry point | Source and scheduling | Input to the training engine |
 |---|---|---|
-| `Trainer` with `data_loading="streaming"` (default) | Indexed rows, per-stream packing and an elastic planner | Assigned rows reconstructed on each data-parallel rank |
-| `Trainer` with `data_loading="full_preload"` | Each rank reads the input and builds deterministic packed pools for the epoch | Each data-parallel rank takes its slice of the global microbatch |
+| `OfflineTrainer` | Grain reads indexed windows, packs each stream and plans global input budgets | Each DP rank reconstructs its assigned rows |
 | `RLTrainer` | `environment.dataset` supplies tasks. Rollout workers sample responses from vLLM and apply the rubric. | Admitted trajectories with sampled token IDs, behavior log probabilities and advantages |
 
-With `full_preload`, budget host memory for all input and packed pools per
-process. Grain and `full_preload` share native document encoders. Their
-scheduling and checkpoint cursors differ. For RL, omit `train.data_loading`.
+Omit `train.data_loading`. Ordinary training defaults to Grain. Existing
+`"streaming"` settings remain valid. Historical `full_preload` runs used
+different schedules and cursors. Keep those archives separate from new runs.
 The [RL controller](../../titaninfra/rl/trainer.py) owns prompt traversal and policy
 versions, even when a task reader opens a RecordV1 bundle.
 
@@ -172,7 +173,7 @@ and must be validated for the exact configuration.
 |---|---|---|
 | FSDP/HSDP | `dp_shard`, `dp_replicate` | Shard or replicate parameters and optimizer state. |
 | Tensor Parallel | `tp` | Shard large per-layer matrices. |
-| Pipeline Parallel | `pp`, `num_pp_microbatches` | Split layers and schedule microbatches on eligible `full_preload` training paths. |
+| Pipeline Parallel | `pp`, `num_pp_microbatches` | Check [stage and input constraints](config.md#parallelism-and-memory) before splitting the model. |
 | Context Parallel | `cp` | Split long sequences across ranks. |
 | Expert Parallel | `ep` | Distribute MoE experts. |
 

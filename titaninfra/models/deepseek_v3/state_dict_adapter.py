@@ -118,6 +118,8 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
             # pyrefly: ignore [missing-attribute]
             num_main_layers = len(self.model_config.layers)
             layer_idx = int(layer_num)
+            if layer_idx >= num_main_layers + len(self.model_config.mtp_layers):
+                raise ValueError(f"Unexpected DeepSeek V3 MTP layer {layer_idx}")
             if layer_idx >= num_main_layers:
                 new_key = new_key.replace("layers.{}.", "mtp_layers.{}.", 1)
                 layer_num = str(layer_idx - num_main_layers)
@@ -389,10 +391,22 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
                 + (" ..." if len(skipped_keys) > 16 else "")
             )
 
-        return self._native_fused_linears_from_hf(
+        native = self._native_fused_linears_from_hf(
             state_dict,
             fuse_routed_experts=True,
         )
+        # Only a full import carries the root tensors. Component-wise conversions
+        # need not include the prediction layers. Compare native keys after expert
+        # regrouping so a missing expert cannot silently drop an entire projection.
+        if num_mtp_layers and {"tok_embeddings.weight", "lm_head.weight", "norm.weight"} <= native.keys():
+            prefix = f"layers.{num_main_layers - 1}."
+            required = {key.removeprefix(prefix) for key in native if key.startswith(prefix)}
+            required.update({"enorm.weight", "hnorm.weight", "eh_proj.weight", "mtp_norm.weight"})
+            for depth in range(num_mtp_layers):
+                missing = {f"mtp_layers.{depth}.{suffix}" for suffix in required} - native.keys()
+                if missing:
+                    raise ValueError(f"Incomplete DeepSeek V3 MTP weights: {sorted(missing)[:8]}")
+        return native
 
 
 class KimiVLLanguageStateDictAdapter(DeepSeekV3StateDictAdapter):

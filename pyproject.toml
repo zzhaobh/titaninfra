@@ -17,6 +17,7 @@ version = "1.4.0"
 description = "A full-stack LM development framework with elastic data pipelines and unified Pretrain, SFT, CPT and RL"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "BSD-3-Clause"
+license-files = ["LICENSE", "LICENSE.torchtitan", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12"
 
 authors = [
@@ -233,10 +234,23 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["titaninfra*"]
-exclude = ["tests*", "venv*"]
+# The isolated engine packages shared types under torchtitan.models.
+exclude = [
+    "tests*", "venv*",
+    "titaninfra.models.base", "titaninfra.models.base.*",
+    "titaninfra.models.common", "titaninfra.models.common.*",
+]
 
 [tool.setuptools.package-data]
 titaninfra = ["py.typed"]
+"titaninfra.models" = [
+    "torchtitan_sources.json", "README.torchtitan.md",
+    "*/*.md", "*/*/*.md", "*/*.txt", "*/*/*.txt",
+]
+
+[tool.setuptools.exclude-package-data]
+# Also exclude non-package descendants included by a source manifest.
+"titaninfra.models" = ["base/*", "common/*"]
 
 # -------------------------------
 # tool.black - Code formatting

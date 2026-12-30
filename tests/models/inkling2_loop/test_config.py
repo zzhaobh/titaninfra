@@ -71,6 +71,51 @@ def test_raw_and_normalized_loop():
             cfg.validate_text_config(invalid)
 
 
+@pytest.mark.parametrize("key", ["rms_norm_eps", "mlp_gate_softcap", "mlp_up_softcap", "final_logit_softcapping"])
+def test_checkpoint_stability_settings_must_match_the_decoder(key):
+    cfg = _load_model_spec("inkling2_loop", "Mini")
+    header = {
+        "loop_config": dict(core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=False),
+        "rms_norm_eps": 1e-6,
+        "mlp_gate_softcap": 4.0,
+        "mlp_up_softcap": 25.0,
+        "final_logit_softcapping": 30.0,
+    }
+    cfg.validate_text_config(header)
+    with pytest.raises(ValueError, match=key):
+        cfg.validate_text_config({**header, key: header[key] * 2})
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_block_mix_rmsnorm_keeps_fp32_until_output_and_backpropagates(dtype):
+    cfg = _load_model_spec("inkling2_loop", "debugmodel")
+    norm = cfg.layers[0].attention_norm.build().bfloat16()
+    width = norm.weight.numel()
+    with torch.no_grad():
+        norm.weight.copy_(torch.linspace(0.5, 1.5, width))
+    x = (torch.linspace(-1, 1, width) * torch.tensor([[1e-4], [1.0], [1000.0]])).to(dtype).requires_grad_()
+    actual = norm(x)
+    promoted = x.float()
+    normalized = promoted * torch.rsqrt(promoted.square().mean(-1, keepdim=True) + 1e-6)
+    expected = (normalized * norm.weight.float()).to(dtype)
+    assert actual.dtype == dtype and torch.equal(actual, expected)
+    params = (x, norm.weight)
+    grads = torch.autograd.grad(actual.sum(), params)
+    reference = torch.autograd.grad(expected.sum(), params)
+    for left, right in zip(grads, reference, strict=True):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
+def test_different_message_or_block_norm_epsilon_is_rejected():
+    cfg = _load_model_spec("inkling2_loop", "debugmodel")
+    block = cfg.layers[cfg.loop.start]
+    for name in ("attention_norm", "ffn_norm", "message_gate"):
+        layers = list(cfg.layers)
+        layers[cfg.loop.start] = replace(block, **{name: replace(getattr(block, name), eps=1e-3)})
+        with pytest.raises(ValueError, match="RMS normalization"):
+            replace(cfg, layers=layers)
+
+
 def test_adapter():
     cfg = _load_model_spec("inkling2_loop", "debugmodel")
     model = cfg.build()
@@ -195,8 +240,10 @@ def test_mini_debug_width_rejects_deepep_before_buffer_allocation():
 
 def test_reject_attention_and_loop_overrides():
     cfg = _load_model_spec("inkling2_loop", "Mini")
-    with pytest.raises(ValueError, match="flex"):
+    with pytest.raises(ValueError, match="inkling2_loop.*attn_backend='varlen'"):
         _load_model_spec("inkling2_loop", "Mini", attn_backend="varlen")
+    with pytest.raises(ValueError, match="requires flex attention"):
+        cfg.validate_training_config(seq_len=2048, attn_backend="varlen", enable_compile=False)
     with pytest.raises(ValueError, match="passes"):
         replace(cfg, loop=replace(cfg.loop, passes=2))
 

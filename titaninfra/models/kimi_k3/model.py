@@ -26,6 +26,7 @@ from torchtitan.models.common.attention import AttentionMetadata, AttentionMetad
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
+    loss_kwarg_sharding,
     token_id_placement,
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
@@ -43,6 +44,9 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from .attention import KimiMLAAttention
+
+# The shared K3.1 configuration refers to the DSA indexer's local compile regions.
+from .dsa import KimiSparseAttention
 from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
 from .vision_encoder import KimiK3VisionEncoder
@@ -65,7 +69,7 @@ class AttentionResidual(Function[torch.Tensor]):
 
     # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
     @local_compile(
-        "attention_residual", batch_invariant=True, dynamic=True
+        "attention_residual", is_batch_invariant=True, is_bitwise=False, dynamic=True
     )
     def __call__(
         self,
@@ -235,10 +239,28 @@ class KimiK3Model(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "attention_residual",
+                    "attn_output_gate",
                     "mla_kv",
+                    "score_scale",
+                    "indexer_teacher",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )
+
+        def validate_training_config(
+            self, *, seq_len: int | None, attn_backend: str, enable_compile: bool
+        ) -> None:
+            # K3.1's sparse gather consumes cumulative document lengths. Ordinary
+            # MLA still uses the requested backend supplied to its own builder.
+            attention = self.first_full_attention
+            if (
+                attention is not None
+                and isinstance(attention.inner_attention, KimiSparseAttention.Config)
+                and attn_backend != "varlen"
+            ):
+                raise ValueError("Kimi sparse attention requires attn_backend='varlen'.")
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -386,7 +408,7 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         }
         if "vision_bank_indices_T" in input_dict:
             input_shardings["vision_bank_indices_T"] = token_id_placement()
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(loss_kwarg_sharding(loss_kwargs, input_shardings["labels"]))
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(

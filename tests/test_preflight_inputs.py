@@ -35,15 +35,22 @@ def test_dense_pipeline_counts_rows_and_accumulation_separately(monkeypatch):
         plan.rows_per_step = 1
 
 
-def test_dense_automatic_budget_preserves_sentinel_and_explicit_fields():
+@pytest.mark.parametrize("legacy", [False, True], ids=["grain", "legacy-rows"])
+def test_dense_automatic_budget_preserves_sentinel_and_explicit_fields(legacy):
     model = _model(pp=2, num_pp_microbatches=4)
-    train = make_test_train_config(data_loading="full_preload", local_batch_size=2)
+    options = {"data_loading": "full_preload"} if legacy else {}
+    train = make_test_train_config(local_batch_size=2, **options)
     before = train.model_dump_json(), train.model_fields_set.copy()
     for dp in (1, 3):
         plan = plan_inputs(model, train, dp=dp)
-        assert plan.rows_per_step == 2 * dp * 4
-        assert plan.gradient_accumulation_steps == 1
-        assert plan.microbatches_per_step == 4
+        if not legacy:
+            assert plan.kind == "grain"
+            assert plan.token_target == 2 * dp * 4 * train.seq_len
+            assert plan.rows_per_step is plan.gradient_accumulation_steps is plan.microbatches_per_step is None
+        else:
+            assert plan.rows_per_step == 2 * dp * 4
+            assert plan.gradient_accumulation_steps == 1
+            assert plan.microbatches_per_step == 4
     assert before == (train.model_dump_json(), train.model_fields_set)
     assert train.global_batch_size == -1
 
@@ -99,6 +106,22 @@ def test_grain_preserves_logical_budget_across_dp_resize():
     assert train.global_batch_size == -1
 
 
+def test_grain_pipeline_capacity_does_not_multiply_a_saved_or_explicit_target():
+    model = _model(pp=2, num_pp_microbatches=4)
+
+    def budget(global_rows=-1, saved=None):
+        train = make_test_train_config(seq_len=128, local_batch_size=2, global_batch_size=global_rows)
+        plan = plan_inputs(model, train, dp=3, saved_target=saved)
+        assert plan.tokens_per_microbatch_per_dp_rank == 256
+        return plan.token_target
+
+    assert budget() == 128 * 2 * 3 * 4
+    assert budget(saved=768) == 768
+    assert budget(global_rows=48) == 48 * 128
+    with pytest.raises(ValueError, match="conflicts with saved_target"):
+        budget(global_rows=48, saved=768)
+
+
 def test_grain_explicit_target_may_cross_row_groups_but_must_match_checkpoint():
     train = make_test_train_config(seq_len=128, local_batch_size=2, global_batch_size=3)
     model = _model()
@@ -106,8 +129,9 @@ def test_grain_explicit_target_may_cross_row_groups_but_must_match_checkpoint():
     assert (plan.token_target, plan.target_source) == (384, "explicit")
     with pytest.raises(ValueError, match=r"train.global_batch_size=3.*saved_target=512.*global_batch_size=-1"):
         plan_inputs(model, train, dp=4, saved_target=512)
-    with pytest.raises(ValueError, match="streaming.*model.pp=1"):
-        plan_inputs(_model(pp=2, num_pp_microbatches=2), train, dp=4)
+    pipeline = plan_inputs(_model(pp=2, num_pp_microbatches=2), train, dp=4)
+    assert pipeline.token_target == plan.token_target and pipeline.target_source == "explicit"
+    assert pipeline.gradient_accumulation_steps is None
 
 
 @pytest.mark.parametrize("saved", [False, True, -1, 0, 1.5, "256"])
@@ -121,13 +145,29 @@ def test_saved_target_is_grain_only_and_honors_its_budget_policy():
     dense = make_test_train_config(data_loading="full_preload")
     with pytest.raises(ValueError, match="saved_target.*streaming"):
         plan_inputs(model, dense, dp=2, saved_target=128)
-    cycle = make_test_train_config(steps=3, seq_len=128, grain_end_policy="cycle")
-    with pytest.raises(ValueError, match="cycle.*divisible"):
-        plan_inputs(model, cycle, dp=2, saved_target=129)
+    looping = make_test_train_config(steps=3, seq_len=128, grain_end_policy="infinite")
+    replay = looping.model_copy(update={"accelerator_graph": "all_groups"})
+    with pytest.raises(ValueError, match="accelerator_graph.*divisible"):
+        plan_inputs(model, replay, dp=2, saved_target=129)
     cumulative = make_test_train_config(seq_len=128, grain_budget_policy="cumulative")
     with pytest.raises(ValueError, match="cumulative.*train.seq_len"):
         plan_inputs(model, cumulative, dp=2, saved_target=127)
     assert plan_inputs(model, cumulative, dp=2, saved_target=256).budget_policy == "cumulative"
+
+
+def test_infinite_whole_row_budget_follows_the_bound_streams():
+    from titaninfra.config import StreamConfig
+
+    train = make_test_train_config(steps=3, seq_len=128, grain_end_policy="infinite")
+    hard = StreamConfig(local="books", pack_strategy="hard_truncate")
+    short = StreamConfig(local="notes", pack_strategy="full_sample")
+    for streams in ([hard], [hard, hard.model_copy(update={"local": "code"})]):
+        with pytest.raises(ValueError, match="hard_truncate.*divisible"):
+            plan_inputs(_model(), train, dp=2, saved_target=129, streams=streams)
+    # A partial row is legal for full_sample. The end policy on its own
+    # supplies no proof of whole rows when source metadata is pending.
+    for streams in (None, [short], [hard, short]):
+        assert plan_inputs(_model(), train, dp=2, saved_target=129, streams=streams).token_target == 129
 
 
 @pytest.mark.parametrize("path_field", ["resume_from", "initial_load_path"])

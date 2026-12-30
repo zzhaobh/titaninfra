@@ -57,6 +57,10 @@ load_only = LoggingConfig(
 
 只关闭一个输出端时，用 `TensorBoardConfig(enabled=False)`、`WandbConfig(enabled=False)` 或 `TrackioConfig(enabled=False)` 分别配置 `tensorboard`、`wandb`、`trackio`。TensorBoard 默认开启。W&B 和 Trackio 需单独启用。设 `metrics.enabled=False` 可跳过训练标量上报，已启用的独立探针仍可运行。有 MTP 训练头时，标量上报默认包含 `mtp/loss`。隐藏指标不会改变训练目标。
 
+Grain 验证的 `validation_metrics/throughput(tps)` 沿用 TorchTitan 的单卡口径。
+先统计上下文分片前本地执行的位置数，包含 padding，再除以耗时和非数据并行组的大小。
+验证日志另列全局有效输入和监督 token 数。计算验证 loss 时使用全局监督 token 数作为分母。
+
 ## 修改配方
 
 在最外层配置上调用 `model_copy(update=...)`，一次修改相互依赖的设置。
@@ -100,7 +104,7 @@ assert trial.global_batch_size == previous
 ### 核对计划与实际运行值
 
 1. **先看输入。** 在仓库根目录导入[四卡 Kimi-VL SFT 配方](../assets/kimi_vl/train_sft.py)。
-   `train.optimizer.lr` 是 AdamW 分组前的峰值。`train.data_loading` 决定加载器和批量单位。
+   `train.optimizer.lr` 是 AdamW 分组前的峰值。本例省略 `train.data_loading`，使用 Grain。
    下例只查看原始配方，不使用上一段的 `trial`。
 2. **离线解析。** `preflight` 根据候选节点数解析网格和输入预算，`plan.explain` 复用同一个候选。
    传入原配方，改了学习率、规则顺序或加载方式就重新生成计划。
@@ -111,24 +115,25 @@ from titaninfra.config import ClusterConfig, preflight
 
 plan = preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=4))
 trace = plan.explain(model=model, train=train)
-print(trace.data_loading, trace.num_workers)
+print(trace.data_loading, trace.grain_pools)
 print(trace.global_batch_size, trace.batch_unit, trace.dp, trace.ep)
 for group in trace.learning_rates:
     print(group.optimizer_type, group.rule, group.initial_lr, group.step_lr.status)
 ```
 
-本例 `full_preload` 每进程使用 0 个加载 worker，DP 和 EP 都是 4，每次更新共 4 行。
+Grain 启动时分配加载进程，预检阶段还没有进程池实测数据。本例 DP 和 EP 都是 4。每步目标为 `4 × 8,192 = 32,768` 个输入 token。
+Grain 按完整行对齐累计进度，实际行数可以变化。
 基础学习率为 `1e-5`，前四层和词嵌入的峰值分别为 `5e-6` 和 `1e-6`。
 每个字段保留 `requested`、`resolved`、`source` 和 `observed`。省略的加载选项可显示
 `requested=None`。没有观测证据的字段显示 `pending`。
 
-3. **追踪执行。** [Trainer](../../titaninfra/trainer.py) 在绑定数据包前核对启动计划，
+3. **追踪执行。** [`OfflineTrainer.run()`](../../titaninfra/engine/train_step.py) 在绑定数据包前核对启动计划，
    再检查实际数据流和精度。[训练引擎](../../titaninfra/engine/pretrain.py) 构建加载器，
    [优化器适配器](../../titaninfra/engine/_pretrain_helpers.py) 按规则生成参数组并绑定调度。
    查看实际 worker 的网格、加载器和更新前的优化器组，区别于配方中的请求值。
 4. **用已有记录核验。** 以下函数读取 [Grain](../../titaninfra/engine/grain.py) 的
    `run.json` 中的 `grain` 段。传入同一次流式训练的计划、原配方、节点数和写出记录的 rank。
-   上面的全量预加载示例没有这个数据段。
+   缺少实际运行记录时，观测值保留为 `pending`。
 
 ```python
 from titaninfra.planning.resolution import RuntimeReceipt
@@ -139,19 +144,22 @@ def check_grain(plan, model, train, run, *, nodes, rank):
     physical = grain["physical"]
     observed = RuntimeReceipt(
         rank=rank,
-        data_loading="streaming",
         token_target=grain["target"],
         dp=physical["dp"],
-        num_workers=physical["num_workers"],
+        grain_pools=physical.get("worker_pools"),
     )
     return plan.explain(model=model, train=train, nodes=nodes, observed=observed)
 ```
 
-`RuntimeReceipt` 是观测记录。只填实际读取的值。预加载用 `rows_per_step`，
+`RuntimeReceipt` 是观测记录。只填实际读取的值。历史预加载实验用 `rows_per_step`，
 流式训练用全局输入 token 目标 `token_target`，RL 用过滤前的 `rollout_slots`。
 `global_batch_size=-1` 时，先查 `source`，弹性计划或恢复可能沿用已有预算。
 观测相符的字段变为 `verified`，值、单位或训练网格不符会抛出 `ValueError`。
 `plan.explain` 不开启监控，也不读文件或修改已保存的计划。
+
+**核对有限配额的 `no_pack` 消息批量。** 对[按顺序交付的对话](data.md#为自己的数据选择预算)，
+检查 `global_batch_size / (DP × local_batch_size)` 是否为正整数。这个值就是每个 rank 每步累积的微批数。
+用所有遍次的入选记录条次除以 `global_batch_size`，核对推导出的更新步数。允许跨遍组批，合计条次须整除。
 
 **核对学习率。** 若有完整参数组记录，在同一个 `RuntimeReceipt` 中填写从 1 开始的
 `update_step` 及 `optimizer_groups` 元组。每个 `OptimizerGroupReceipt`（同模块）
@@ -163,7 +171,7 @@ def check_grain(plan, model, train, run, *, nodes, rank):
 
 基础组和分层学习率组默认使用 `role="standard"`。独立的 PPO 价值头使用
 `role="value_head"` 和 `rule=None`，其 AdamW 初始学习率要乘以
-`rl.algorithm.critic.lr_multiplier`。`full_preload` 中学习率为零的冻结组使用
+`rl.algorithm.critic.lr_multiplier`。历史 `full_preload` 检查点中学习率为零的冻结组使用
 `role="freeze"`，`rule` 填写 `train.freeze_params` 中的原始正则表达式。
 流式训练和 RL 在创建优化器前排除冻结参数。
 
@@ -189,7 +197,7 @@ def check_grain(plan, model, train, run, *, nodes, rank):
 | 旧清单中的字段 | 当前访问路径 |
 |---|---|
 | `data_backend="grain"` | 普通训练对应 `train.data_loading="streaming"`。RL 拒绝该归档设置。 |
-| `data_backend="in_memory"` 或 `"torchtitan"` | 普通训练对应 `train.data_loading="full_preload"`。RL 配方省略该字段，读取时传入整个归档配方。 |
+| `data_backend="in_memory"` 或 `"torchtitan"` | 读取历史离线训练归档时保留 `train.data_loading="full_preload"`。新 Grain 配方省略该字段，历史 RL 配方使用完整配方读取器。 |
 | `optimizer_name`、`optimizer_implementation`、`optimizer_state_dtype` | `train.optimizer.name`、`train.optimizer.implementation`、`train.optimizer.state_dtype` |
 | `lr`、`beta1`、`beta2`、`eps`、`weight_decay`、`layer_lr_overrides` 及适用的 Muon 字段 | `train.optimizer` 下同名字段 |
 | `lr_decay_type` | `train.scheduler.name` |
@@ -249,7 +257,8 @@ def read_archived_recipe(attempt: Path) -> RLConfig:
 
 普通训练也先核对摘要，再调用 `TrainConfig.from_manifest(fields["train"])`。
 历史 Grain 输入沿用 `"streaming"`，历史内联加载沿用 `"full_preload"`。
-新旧字段混用或与原输入冲突时会报错。保留原始数据顺序、加载游标和检查点标识。
+新旧字段混用或与原输入冲突时会报错。该接口只还原配置。保留原始数据顺序、加载游标和检查点标识。
+跨加载方式迁移时请先[核对恢复条件](data.md#选择训练数据加载方式)。
 模型配置使用 `ModelConfig.from_manifest(fields["model"], model_execution=run.get("model_execution"))`。
 以下三种配置在旧版中可能被忽略，因此需要原训练器的运行记录。
 
@@ -366,13 +375,45 @@ W&B 摘要在 `final/` 下记录各项指标最后一次观测值，`elapsed_sec
 
 - `MetricsConfig.interval=10` 控制标量更新间隔，对应 `log_interval`。`flush_interval_seconds=5.0` 控制支持该设置的写入器刷新频率。缩短刷新间隔会增加 I/O，不会增加样本。
 - `PeriodicDiagnosticsConfig.interval=100` 为 `moe_health`、`sv_entropy` 和 `weight_norm` 提供默认周期。三者共享 `ProbeConfig` 的 `enabled=False`、`interval=None` 和 `offset=0`。启用后按 `step % effective_interval == offset` 采样，周期为正且 `0 ≤ offset < effective_interval`。周期 100、偏移 5 时采样第 5、105、205 步。可用偏移避开保存开销。
-- `MoEHealthConfig.mode="sample"` 统计采样步，`"window"` 持续累积整个窗口。`ep_reduce_interval=0` 关闭全局归约请求，正值在自身的整数倍步数触发，不受偏移控制。Inkling 要求 TP=CP=PP=1，即使请求 EP 归约也只给出 rank 本地数据。
+- `MoEHealthConfig.mode="sample"` 统计采样步，`"window"` 累积已提交的更新，计划末步提交时也上报未满的窗口。`ep_reduce_interval=0` 关闭全局归约请求，正值在自身的整数倍步数触发，不受偏移控制。窗口模式下，末步未满的全局窗口也归约一次。Inkling 要求 TP=CP=PP=1，即使请求 EP 归约也只给出 rank 本地数据。
   - Inkling Mini 启用 MoE 健康监控后，`moe_local/loop_set_drift_0_1` 和 `moe_local/loop_set_drift_1_2` 分别记录第一轮到第二轮、第二轮到第三轮的专家替换比例。在同一次前向中，按同一物理层、同一 token 比较 Top‑8 集合。仅换序记 0，替换两个专家记 0.25。循环间发生变化很正常，不能据此判定后端数值不一致。
   - 每次前向按固定步长最多抽取 64 个位置，再排除 padding。`moe_local/loop_sampled_tokens` 是报告期内的有效采样 token 数。按有效 token 和循环层数加权，采样全为空时省略这三项。原有负载统计仍覆盖全部有效 token。
 - `SVEntropyConfig.max_layers=4` 限制采样矩阵数量。`asynchronous=False` 默认同步计算。开启异步后由 CPU worker 执行 SVD，收集与复制快照仍需时间。建议先保留 `max_pending=1` 和 `max_snapshot_bytes=268435456`（256 MiB）。仅支持 `on_busy="skip"`。忙碌、超预算或保存时可能缺样。延迟返回的结果应按来源步解读。
 - `weight_norm` 直接使用 `ProbeConfig`。全模型范数需访问多个 rank 的权重。由于流水线各阶段持有不同模型部分，定期范数、奇异值和 MoE 探针要求 PP=1。
 
 `MoEHealthConfig.loop_drift` 默认开启。Mini 仅需专家负载时，使用 `MoEHealthConfig(enabled=True, loop_drift=False)`，跳过相邻轮次的缓冲和比较，保留全部有效 token 的负载统计。
+
+## 比较各数据流的损失
+
+预训练、CPT 或 SFT 可将 `train.logging.metrics` 设为
+`MetricsConfig(stream_loss=True, interval=10)`。为每个数据流指定
+`stream_id`，如 `books` 或 `code`，省略时取 `local` 的最后一级路径名。
+训练集和验证集分别解析，各自内部的名称必须唯一。
+
+Grain 要求标准主交叉熵和 `pp=tp=1`。符合固定形状要求的稠密文本训练
+还可显式选择 `all_groups` 或 `per_group` 图回放。每组从图中返回各流计数和损失和，
+只有成功提交的更新计入窗口。验证和带权样本使用即时执行。此选项不适用于
+RL 或 TorchTitan NPU 路径。省略开关（`None`）时跳过单流，仅在已验证的多流路径
+自动开启。目前请显式启用。设为 `stream_loss=False`、关闭标量或关闭日志均会
+跳过采集。分块诊断另行控制。
+
+已启用的 W&B、TensorBoard 和 Trackio 使用优化器更新步作为横轴。每个训练窗口
+仅汇总成功更新，涵盖各微批及不同的数据和上下文分片。末尾不足一个窗口时
+上报一次。仅计入移位后监督权重为正的有效主目标。普通文本权重为 1，
+排除辅助损失和草稿预测。
+
+| 数据流 `s` 的指标 | 含义 |
+|---|---|
+| `loss_stream/{s}` | 该流有效目标的未加权平均交叉熵。 |
+| `tokens_stream/{s}` | 窗口内该流的有效目标数，未出现时为零。 |
+| `ratio_stream/{s}` | 该流占全部有效目标的比例。 |
+| `input_ratio_stream/{s}` | 该流在窗口内占全部非填充输入的比例，包括不计入损失的提示词。 |
+| `data_epoch_stream/{s}` | 窗口结束时该流已提交的遍历进度。仅在可核实时上报，见[不同加载器的计数方式](data.md#混合与调度)。 |
+| `loss_contribution_stream/{s}` | 该流的加权交叉熵之和除以窗口内全局主损失归一化分母之和，每次更新的分母只计一次。 |
+| `eval_loss_stream/{s}` | 验证时该验证流的未加权平均交叉熵。 |
+
+分母为零时省略相应指标。各流贡献相加可还原该窗口的加权主交叉熵。
+核对时应使用相同窗口的汇总值，最后一步的数据配比可能不同。
 
 ## 控制主机诊断开销
 

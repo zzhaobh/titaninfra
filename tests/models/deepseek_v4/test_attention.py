@@ -1,16 +1,4 @@
-"""Tests for DeepSeek V4 attention (dense/sliding-window + CSA/HCA compressed).
-
-Skips cleanly on machines without triton (e.g. macOS dev): torchtitan's
-top-level import succeeds, but ``torchtitan.models.common.attention`` (which
-model.py imports) pulls in triton via FlexInnerAttention/EP kernels. importorskip
-the actual dependency so this module skips instead of erroring.
-
-Post-migration (see docs/torchtitan_upgrade_plan_2026-11.md §39): flat
-``(T, ...)`` token-stream tensors, no leading batch dim -- matching upstream's
-rope.py convention and every other migrated family. The old xfail(strict=True)
-this file carried ("upstream rope.py now requires flat query/positions...")
-is RESOLVED: model.py now builds that exact flat convention directly.
-"""
+"""DeepSeek V4 sliding-window and compressed attention on flat token streams."""
 
 import pytest
 
@@ -135,3 +123,39 @@ def test_compressed_attention_short_seq_degeneracy(layer_type, compress_rate, in
         out = attn(x, attention_metadata, positions)
     assert out.shape == (T, _DIM)
     assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("ratio", [4, 8])
+def test_packed_compressed_attention_isolates_outputs_and_gradients(ratio):
+    from titaninfra.models.deepseek_v4.config_registry import (
+        _debugmodel_csa_attn_config,
+        _debugmodel_hca_attn_config,
+    )
+
+    cfg = _debugmodel_csa_attn_config(index_topk=8) if ratio == 4 else _debugmodel_hca_attn_config(compress_rate=ratio)
+    attn = cfg.build().train()
+    attn.init_states(buffer_device=torch.device("cpu"))
+    # The first document leaves a partial group. Never finish that group
+    # with the next document's prefix, even though 32 is divisible by both ratios.
+    positions = torch.cat((torch.arange(13), torch.arange(19)))
+    metadata = cfg.inner_attention.build_attention_metadata(positions)
+    assert metadata.cu_seq_q.tolist() == [0, 13, 32]
+    assert metadata.cu_seq_compressed.tolist() == [0, 13 // ratio, 13 // ratio + 19 // ratio]
+    assert metadata.group_start[13 // ratio].item() == 13
+    assert metadata.group_first[13 // ratio].item()
+
+    x = torch.randn(32, cfg.dim, requires_grad=True)
+    out = attn(x, metadata, positions)
+    assert out.shape == x.shape and torch.isfinite(out).all()
+    with torch.no_grad():
+        changed = attn(torch.cat((-x[:13], x[13:])), metadata, positions)
+        assert not torch.equal(changed[:13], out[:13])
+        torch.testing.assert_close(changed[13:], out[13:])
+
+    out[13:].square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert x.grad[:13].count_nonzero() == 0
+    assert x.grad[13:].count_nonzero() > 0
+    for projection in (attn.wq_a, attn.wo_b, attn.compressor.kv_proj):
+        grad = projection.weight.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.count_nonzero() > 0

@@ -1,8 +1,8 @@
-"""Build interleaved multimodal Pretrain documents from raw samples.
+"""Build interleaved multimodal Pretrain documents from decoded images and text.
 
 For each image position, emit vision_start, N image_pad tokens with label -100,
-and vision_end before the next text segment. decode_pool preprocesses images in
-parallel, while pixel values are concatenated and grid metadata is preserved.
+and vision_end before the next text segment. Concatenate pixels and preserve
+the grids in insertion order.
 
 Invariant: N = grid_thw.prod() // merge^2 must agree with the offline estimate
 and preprocess_image's internal validation.
@@ -10,20 +10,14 @@ and preprocess_image's internal validation.
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
-from titaninfra.data.multimodal.vision_tokens import _grid_to_n_tokens, _resolve_vision_token_ids
+from titaninfra.data.multimodal.vision_tokens import _grid_to_n_tokens
 from titaninfra.data.packer import MMDoc
-from titaninfra.data.schema import InvalidSampleError, sample_identity
-
-logger = logging.getLogger(__name__)
+from titaninfra.data.schema import InvalidSampleError
 
 if TYPE_CHECKING:
     from torchtitan.components.tokenizer import BaseTokenizer
-
-    from titaninfra.data.multimodal.decode_pool import ImageDecodePool
 
 
 def _build_interleaved_doc(
@@ -92,48 +86,3 @@ def _build_interleaved_doc(
 
     pixel_values_cat = torch.cat(pixel_values_parts, dim=0)
     return MMDoc(tokens=tokens, images=(pixel_values_cat, grid_thw_all))
-
-
-def _make_multimodal_pretrain_doc_iter(
-    streaming_ds,
-    tokenizer: BaseTokenizer,
-    decode_pool: ImageDecodePool,
-    *,
-    spatial_merge_size: int = 2,
-    add_bos_eos: bool = True,
-    seq_len: int | None = None,
-) -> Iterator[MMDoc]:
-    """Yield multimodal MMDoc values from an ordered sample iterable.
-
-    Every invocation creates a fresh generator and a new decode-pool lifetime,
-    allowing the consumer to restart iteration safely.
-    """
-    vision_ids = _resolve_vision_token_ids(tokenizer)
-    if vision_ids[1] == 200054:
-        spatial_merge_size = 1
-
-    def _images_of(sample: dict) -> list[bytes]:
-        return list(sample.get("images", []) or [])
-
-    excluded = 0
-    with decode_pool:
-        for sample, decoded in decode_pool.map_docs(iter(streaming_ds), _images_of):
-            text_segments = list(sample.get("text_segments", []) or [])
-            image_positions = list(sample.get("image_positions", []) or [])
-            doc = _build_interleaved_doc(
-                text_segments,
-                image_positions,
-                decoded,
-                tokenizer,
-                vision_ids,
-                spatial_merge_size=spatial_merge_size,
-                add_bos_eos=add_bos_eos,
-            )
-            length = len(doc.tokens) if doc else 0
-            if length < 2 or (seq_len is not None and length > seq_len + 1):
-                excluded += 1
-                logger.warning("id=%s excluded=%d: pretrain length=%d limit=%s grid=%s",
-                               sample_identity(sample), excluded, length, seq_len + 1 if seq_len else None,
-                               doc.images[1] if doc else [])
-                continue
-            yield doc

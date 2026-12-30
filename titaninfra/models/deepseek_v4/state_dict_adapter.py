@@ -8,26 +8,9 @@
 Bidirectional weight-name (and MoE-layout) mapping between HuggingFace
 ``transformers.models.deepseek_v4`` and titaninfra's native V4 model.
 
-**NOT the upstream torchtitan adapter** (deliberate, see
-docs/torchtitan_upgrade_plan_2026-11.md §35): upstream's
-``torchtitan/models/deepseek_v4/state_dict_adapter.py`` targets a DIFFERENT,
-non-HF checkpoint convention (bare ``layers.{}.attn.*``/``embed.weight``, no
-``model.`` prefix) that is the RAW published Hub safetensors layout for
-``deepseek-ai/DeepSeek-V4-Flash`` -- NOT what loading through the real
-``transformers.models.deepseek_v4.DeepseekV4ForCausalLM`` Python class
-produces. titaninfra's compressor.py/indexer.py test suites instantiate that
-real class directly for their HF-oracle parity checks, so THIS adapter must
-keep targeting that class's own ``state_dict()`` key convention
-(``model.layers.{}.self_attn.*``, confirmed by direct instantiation of
-``transformers`` 5.20.2's real class -- not assumed) to stay consistent with
-them. Verified this round by instantiating the real class with a small debug
-config and diffing its full ``state_dict()`` key list against both
-conventions.
-
-Structural correspondence (re-verified this round against the real
-transformers class, see above; unchanged across the model-space migration
-for the pieces NOT discussed below -- compressor.py/indexer.py's own
-submodule structure is untouched, §34.5):
+The released Flash/Pro layouts use the original DeepSeek inference keys
+and separate per-expert weights. The following mapping only describes
+legacy TitanInfra models built against the Transformers checkpoint layout.
 
 * MLA:        HF ``self_attn.{q_a_proj,q_a_norm,q_b_proj,kv_proj,kv_norm,
               o_a_proj,o_b_proj,sinks}`` ↔ titaninfra ``attention.{wq_a,q_norm,
@@ -74,16 +57,19 @@ submodule structure is untouched, §34.5):
               STACK fusion as dense FFN — shared experts are a
               ``DenseFeedForward``, not routed, so they use the stack/unbind
               convention, not the routed-experts reshape convention above).
-* MTP:        titaninfra has ``mtp.N.*`` blocks (structural only); HF
-              inference checkpoints carry no MTP weights. from_hf leaves them to
-              param_init (skipped); to_hf drops them (not exported).
+* MTP:        disabled models keep the historical structural blocks. Active
+              predictors use the original ``mtp.N.*`` extension because the
+              Transformers inference class has no prediction modules.
 """
 
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
+
+from .mtp_weights import PredictionWeights, has_mtp_weights
 
 if TYPE_CHECKING:
     from .model import DeepSeekV4Model
@@ -180,7 +166,20 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         model_config: "DeepSeekV4Model.Config",
         hf_assets_path: str | None = None,
     ):
-        super().__init__(model_config, hf_assets_path)
+        released = getattr(model_config, "released_layout", False)
+        super().__init__(model_config, None if released else hf_assets_path)
+        self._released = None
+        if released:
+            from ._released_weights import ReleasedWeights
+
+            self._released = ReleasedWeights(model_config, None)
+            self.hf_assets_path = hf_assets_path
+            if hf_assets_path:
+                from ._storage import logical_index
+
+                self.fqn_to_index_mapping = logical_index(Path(hf_assets_path))
+            return
+        self._prediction_weights = PredictionWeights(model_config) if model_config.mtp_layers else None
         self._to_hf_layer_map = {v: k for k, v in _FROM_HF_LAYER_MAP.items()}
         self._to_hf_global_map = {v: k for k, v in _FROM_HF_GLOBAL_MAP.items()}
         # Hash-routed MoE layers: HF registers e_score_correction_bias ONLY on
@@ -200,10 +199,28 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
             if layer_id is not None and layer_id < num_hash:
                 self._hash_layer_ids.add(str(idx))
 
+    def get_hf_storage_reader(self, path: str, from_quantized: bool = False, *, thread_count: int | None = None):
+        if self._released is None:
+            if from_quantized:
+                raise ValueError("Legacy DeepSeek V4 layouts do not support quantized checkpoints")
+            return super().get_hf_storage_reader(path, thread_count=thread_count)
+        from ._storage import V4StorageReader
+
+        return V4StorageReader(path, self.model_config, from_quantized=from_quantized, thread_count=thread_count)
+
+    def finalize_hf_export(self, path: Path) -> None:
+        """Normalize only the unpublished copy of the source configuration."""
+        if self._released is not None:
+            from ._storage import finalize_export
+
+            finalize_export(path, self.model_config, self.hf_assets_path)
+
     # ---- from_hf: HF checkpoint → titaninfra state_dict --------------------
     def from_hf(
         self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
     ) -> dict[str, Any]:
+        if self._released is not None:
+            return self._released.from_hf(hf_state_dict, is_quantized_layout=is_quantized_layout)
         if is_quantized_layout:
             raise ValueError(
                 f"{type(self).__name__} does not support loading quantized HF checkpoints."
@@ -214,7 +231,11 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         # then stack into the fused w13 Parameter.
         gate_up_halves: dict[str, dict[str, Any]] = {}
 
+        mtp = {}
         for key, value in hf_state_dict.items():
+            if key.startswith("mtp."):
+                mtp[key] = value
+                continue
             # MoE routed experts (batched, fused): pure reshape, no split.
             if key.endswith("mlp.experts.gate_up_proj"):
                 layer = re.search(r"layers\.(\d+)\.", key).group(1)
@@ -269,21 +290,29 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
                 f"Unmapped: {skipped[:16]}" + (" ..." if len(skipped) > 16 else "")
             )
 
+        if self._prediction_weights is not None:
+            complete = "tok_embeddings.weight" in state_dict and "lm_head.weight" in state_dict
+            state_dict.update(self._prediction_weights.restore(mtp, complete=complete))
+        elif mtp:
+            raise ValueError("Enable DeepSeek V4 MTP before loading prediction weights")
         return state_dict
 
     # ---- to_hf: titaninfra state_dict → HF checkpoint ----------------------
     def to_hf(
         self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
     ) -> dict[str, Any]:
+        if self._released is not None:
+            return self._released.to_hf(state_dict, to_quantized_layout=to_quantized_layout)
         if to_quantized_layout:
             raise ValueError(
                 f"{type(self).__name__} does not support loading quantized HF checkpoints."
             )
         hf_state_dict: dict[str, Any] = {}
 
+        mtp = {}
         for key, value in state_dict.items():
-            # MTP blocks: structural-only, not exported to HF.
             if key.startswith("mtp."):
+                mtp[key] = value
                 continue
 
             # MoE routed experts → recombine (pure reshape, no split/concat).
@@ -327,4 +356,9 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
                 raise KeyError(f"to_hf: titaninfra global key not in mapping: {key}")
             hf_state_dict[hf] = value
 
+        if self._prediction_weights is not None:
+            complete = "tok_embeddings.weight" in state_dict and "lm_head.weight" in state_dict
+            hf_state_dict.update(self._prediction_weights.export(mtp, complete=complete))
+        elif has_mtp_weights(self.model_config, mtp, hf=False):
+            raise ValueError("Enable DeepSeek V4 MTP before exporting prediction weights")
         return hf_state_dict

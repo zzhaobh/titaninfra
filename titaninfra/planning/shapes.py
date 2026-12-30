@@ -1,4 +1,4 @@
-"""Static decoder geometry and physical parameter layouts, without building a model."""
+"""Offline decoder geometry and physical parameter layouts without allocating weights."""
 
 from __future__ import annotations
 
@@ -18,8 +18,10 @@ from titaninfra.config._pipeline import (
 )
 
 if TYPE_CHECKING:
-    from titaninfra.config import ModelConfig
+    from titaninfra.config import ModelConfig, RLConfig, TrainConfig
     from titaninfra.config._inkling2 import _Shape
+
+    from .ownership import ParameterOwnership
 
 type _Dims = tuple[int, ...]
 type _Ranges = tuple[tuple[int, int], ...]
@@ -77,6 +79,105 @@ class ShapeReport:
     aliases: tuple[tuple[str, str], ...] = ()
     layouts: tuple[ParameterLayout, ...] = ()
     pending: tuple[str, ...] = ()
+    lora: dict[str, object] | None = None
+
+
+def _physical_shapes(report: ShapeReport) -> dict[str, _Dims] | None:
+    """Require complete, consistent storage before assigning costs to individual owners."""
+    shards = len(report.local_parameters)
+    if not report.layouts or not shards:
+        return None
+    aliases = dict(report.aliases)
+    seen: dict[str, ParameterLayout] = {}
+    physical: dict[str, _Dims] = {}
+    local = [0] * shards
+    for layout in report.layouts:
+        if len(layout.first_axis) != shards or (layout.matrix_rows and len(layout.matrix_rows) != shards):
+            return None
+        count = 0
+        for name in layout.names:
+            if name in seen:
+                return None
+            seen[name] = layout
+            if name not in aliases:
+                physical[name] = layout.shape
+                count += 1
+        for shard in range(shards):
+            local[shard] += prod(layout.local_shape(shard)) * count
+    for alias, owner in report.aliases:
+        if owner not in physical:
+            return None
+        if alias in seen and seen[alias]._replace(names=()) != seen[owner]._replace(names=()):
+            return None
+    if tuple(local) != report.local_parameters or sum(local) != report.global_parameters:
+        return None
+    if sum(map(prod, physical.values())) != report.global_parameters:
+        return None
+    return physical
+
+
+def needs_preload_freeze_check(train: TrainConfig) -> bool:
+    """An existing optimizer can override a fresh freeze even with model-only initialization."""
+    return (
+        train.data_loading == "full_preload"
+        and bool(train.freeze_params)
+        and "optimizer" not in train.exclude_from_loading
+    )
+
+
+def parameter_ownership(
+    model: ModelConfig, train: TrainConfig, shapes: ShapeReport, *, rl: RLConfig | None = None
+) -> ParameterOwnership | None:
+    """Project the same freeze rules used at binding onto a complete offline target inventory."""
+    from .ownership import RL_VISION_ROOTS, resolve_ownership_metadata
+
+    if model.lora is not None or shapes.lora is not None:
+        # Adapter ownership is inspected separately, without a physical shard trace.
+        return None
+    if needs_preload_freeze_check(train):
+        # Only the saved optimizer groups can distinguish historical zero-LR
+        # recipes from real freezes. Never guess the group layout on resume.
+        if train.resume_from or train.requires_loss_token_cursor:
+            return None
+        if train.initial_load_path and not train.initial_load_in_hf and not train.initial_load_model_only:
+            return None
+    physical = _physical_shapes(shapes)
+    if physical is None:
+        return None
+    frozen = set()
+    if model.freeze_router:
+        frozen.update(name for name in physical if name.endswith(".router.gate.weight"))
+        if not frozen:
+            raise ValueError("model.freeze_router did not match a router gate")
+    if train.vision_training is not None:
+        from titaninfra.models.vision_training import INKLING2_VISION_LAYOUT, resolve_vision_training
+
+        if model.family != "inkling2_loop":
+            return None
+        # Share each canonical name object with its aliases. The domain resolver
+        # checks physical identity across the tower, connector and language groups.
+        names = {name: name for name in physical}
+        for alias, owner in shapes.aliases:
+            names[alias] = names[owner]
+        vision = resolve_vision_training(
+            train.vision_training,
+            layout=INKLING2_VISION_LAYOUT,
+            named_parameters=names.items(),
+            stage="rl" if rl is not None else "sft",
+        )
+        if vision is None:
+            return None
+        for group in vision.groups:
+            if group.frozen:
+                frozen.update(group.parameter_names)
+    return resolve_ownership_metadata(
+        physical,
+        aliases=shapes.aliases,
+        frozen=frozen,
+        freeze_params=train.freeze_params or (),
+        vision_roots=RL_VISION_ROOTS if rl is not None else (),
+        draft_only=rl is None and getattr(train.speculative, "draft_only", False),
+    )
 
 
 # Role names are also consumed by the Mini DistMuon meta inventory.
@@ -254,7 +355,52 @@ def _trace(report: ShapeReport, inventory: _Inventory, shard: int, ep: int) -> S
     )
 
 
-def inspect_shapes(model: ModelConfig, *, dp_shard: int, layouts: bool = True) -> ShapeReport:
+def _lora_shapes(
+    report: ShapeReport, model: ModelConfig, train: TrainConfig | None, rl: RLConfig | None, layouts: bool
+) -> ShapeReport:
+    """Inspect real adapter ownership even if the decoder has no hand-written shard formula."""
+    if not layouts or train is None:
+        return replace(
+            report, pending=(*report.pending, "Inspect model.lora with a training recipe and analyze_shapes=True.")
+        )
+    assert model.lora is not None
+    try:
+        from titaninfra.engine.pretrain import build_model_spec
+        from titaninfra.lora import inspect_lora
+
+        # Inspect the same projections as the engine. Apply the adapter exactly once.
+        base = model.model_copy(update={"lora": None})
+        spec = (
+            build_model_spec(base, train, stage="rl", rl_mtp=rl.mtp)
+            if rl is not None else build_model_spec(base, train)
+        )
+        ownership = inspect_lora(spec, model.lora, freeze_params=train.freeze_params)
+    except ImportError as exc:
+        return replace(
+            report, pending=(*report.pending, f"Inspect model.lora with the training stack installed: {exc}")
+        )
+    # Counts on meta are global. The optimizer and parallel wrappers still have
+    # to establish local ownership and memory on the bound worker.
+    return replace(
+        report,
+        global_parameters=ownership["total_parameters"],
+        lora=ownership,
+        pending=(
+            *report.pending,
+            *ownership["unresolved"],
+            "Verify model.lora shard placements and optimizer ownership on workers.",
+        ),
+    )
+
+
+def inspect_shapes(
+    model: ModelConfig,
+    *,
+    dp_shard: int,
+    layouts: bool = True,
+    train: TrainConfig | None = None,
+    rl: RLConfig | None = None,
+) -> ShapeReport:
     """Check one proposed shard degree. Geometry alone needs no parameter inventory."""
     if type(dp_shard) is not int or dp_shard < 1:
         raise ValueError(f"model.dp_shard={dp_shard!r} is unresolved. Supply the positive trainer shard size.")
@@ -266,13 +412,28 @@ def inspect_shapes(model: ModelConfig, *, dp_shard: int, layouts: bool = True) -
     mini = MODEL_FLAVORS.get(flavor) if family == "inkling2_loop" else None
     extra_layers = 0
     s = decoder_shape(model)
+    if rl is not None:
+        train = rl.train
+    mtp = rl.mtp if rl is not None else getattr(train, "mtp", None)
+    builtin = mtp is not None and not mtp.detached
+    qwen_policy = rl is not None and family == "qwen3_5" and s is not None
+    if builtin or qwen_policy:
+        from ._mtp import decoder_geometry
+
+        s = decoder_geometry(model, s)
+        # All currently registered families ship a single predictor. Full
+        # analysis uses the depth of the transformed spec below.
+        extra_layers = int(builtin)
     if mini is not None:
         validate_inkling2_parallelism(
             tp=model.tp, cp=model.cp, pp=model.pp, ep=model.ep, dp_shard=dp_shard, num_experts=mini.num_experts
         )
         extra_layers = (mini.loop.end - mini.loop.start) * (mini.loop.passes - 1)
     if s is None:
-        return ShapeReport(pending=(f"model.name={model.name!r} needs registered decoder dimensions and shard rules.",))
+        report = ShapeReport(
+            pending=(f"model.name={model.name!r} needs registered decoder dimensions and shard rules.",)
+        )
+        return _lora_shapes(report, model, train, rl, layouts) if model.lora is not None else report
 
     # Qwen3 uses fused KV groups. Local Qwen3.5 reshapes the sharded K/V
     # projections into complete heads in local_head_split. MLA has no GQA split.
@@ -307,11 +468,17 @@ def inspect_shapes(model: ModelConfig, *, dp_shard: int, layouts: bool = True) -
         tied_embeddings=s.tied,
         aliases=(("lm_head.weight", "tok_embeddings.weight"),) if s.tied else (),
     )
+    if model.lora is not None:
+        return _lora_shapes(report, model, train, rl, layouts)
     if not layouts:
         return report
-    if model.lora_rank is not None:
-        return replace(report, pending=("model.lora_rank needs resolved adapter targets and parameter shapes.",))
-    if mini is not None:
+    if (builtin or (qwen_policy and s.tied)) and model.tp == model.cp == model.pp == 1:
+        from ._mtp import training_inventory
+
+        assert train is not None
+        inventory, depth = training_inventory(model, train, rl, report)
+        report = replace(report, effective_layers=s.layers + depth)
+    elif mini is not None:
         inventory = _inkling_language(mini) | _inkling_vision(mini.dim, debug=flavor != "Mini")
     elif family == "qwen3" and model.tp == model.cp == model.pp == 1:
         inventory = _qwen3_inventory(s, vocab=2048 if flavor.startswith("debugmodel") else 151936)

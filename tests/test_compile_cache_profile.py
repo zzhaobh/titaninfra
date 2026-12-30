@@ -22,7 +22,7 @@ from tests.rl.public_config_fixtures import (
 )
 from titaninfra.compile_cache import profile
 from titaninfra.compile_cache.profile import recipe_profile
-from titaninfra.config import FusedSwiGLU, KernelConfig
+from titaninfra.config import FusedSwiGLU, KernelConfig, MTPConfig
 
 
 def _trainer(*, world_size=4, model=None, **train):
@@ -37,6 +37,22 @@ def _trainer(*, world_size=4, model=None, **train):
 def _rl(**updates):
     config = _make_config(**updates)
     return recipe_profile(config.model, config.train, rl=config, world_size=config.resources.trainer_gpus, role="rl")
+
+
+def _private_fused_profile(model):
+    config = _make_config(model=model)
+    config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
+    return recipe_profile(config.model, config.train, rl=config, world_size=config.resources.trainer_gpus, role="rl")
+
+
+def test_grain_profile_distinguishes_unbound_auto_from_eager():
+    from tests.grain_train_support import recipe
+
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
+    for request, planned in (("auto", "pending"), ("off", "off"), ("all_groups", "all_groups")):
+        train = recipe(steps=3, accelerator_graph=request, grain_end_policy="infinite")
+        result = recipe_profile(model, train, world_size=1, role="trainer")
+        assert json.loads(result["compiler"])["planned_graph"] == planned
 
 
 def test_restart_ignores_run_and_input_identity():
@@ -147,10 +163,11 @@ def test_profile_requires_no_accelerator_runtime():
             "-c",
             """
 import sys
-from tests.test_compile_cache_profile import _trainer, _rl
+from tests.test_compile_cache_profile import _dense, _private_fused_profile, _trainer, _rl
 _trainer()
 assert 'titaninfra.rl' not in sys.modules
 _rl()
+_private_fused_profile(_dense())
 assert not {'torch', 'torchtitan', 'vllm', 'triton'} & sys.modules.keys()
 """,
         ],
@@ -203,17 +220,35 @@ def test_revision_scopes_rl_precision_and_draft_code(monkeypatch):
     original = Path.read_bytes
     trainer = _trainer()
     rl = _rl()
-    draft = profile._revision(reinforcement=True, mtp=True)
-    for module in ("numerics", "inkling2_dspark", "inkling2_markov", "draft_supervision"):
-        target = profile._PACKAGE / "rl" / f"{module}.py"
+    builtin, draft = MTPConfig(), MTPConfig(raw_model_path="/models/mini")
+    variants = [(serving, config) for serving in (True, False) for config in (builtin, draft)]
+    baseline = [profile._revision(reinforcement=rl_mode, mtp=config) for rl_mode, config in variants]
+    for module in (
+        "rl/numerics",
+        "speculative/targets",
+        "speculative/objective",
+        "speculative/anchors",
+        "speculative/dspark",
+        "speculative/draft",
+        "speculative/checkpoint",
+    ):
+        target = profile._PACKAGE / f"{module}.py"
+        assert target.is_file()
 
         def changed(path, target=target):
             return original(path) + (b"# changed" if path == target else b"")
 
         monkeypatch.setattr(Path, "read_bytes", changed)
         assert _trainer() == trainer
-        assert (_rl()["revision"] != rl["revision"]) == (module == "numerics")
-        assert profile._revision(reinforcement=True, mtp=True) != draft
+        assert (_rl()["revision"] != rl["revision"]) == (module == "rl/numerics")
+        for (rl_mode, config), before in zip(variants, baseline, strict=True):
+            affected = (
+                (rl_mode and module == "rl/numerics")
+                or module in ("speculative/targets", "speculative/objective")
+                or (config.detached and module in ("speculative/draft", "speculative/anchors", "speculative/dspark"))
+            )
+            assert (profile._revision(reinforcement=rl_mode, mtp=config) != before) == affected
+
 
 
 @pytest.mark.parametrize(
@@ -266,6 +301,43 @@ def test_rl_kernel_identity_does_not_admit_a_private_pair():
     assert selected["numerics"]["generator_dtype"] == "bfloat16"
     with pytest.raises(ValueError, match="model.kernels"):
         config.generator_for_replica()
+
+
+@pytest.mark.parametrize(("constant", "field"), [("WORKER_CLS", "worker"), ("IMPLEMENTATION", "implementation")])
+def test_cache_binds_the_selected_worker_and_kernel_only(monkeypatch, constant, field):
+    from titaninfra.rl.backends.vllm import qwen3_swiglu
+
+    plain, paired = _rl(model=_dense()), _private_fused_profile(_dense())
+    assert paired["revision"] == profile._revision(reinforcement=True, generator_override=True)
+    replacement = f"{getattr(qwen3_swiglu, constant)}_replacement"
+    monkeypatch.setattr(qwen3_swiglu, constant, replacement)
+    changed = _private_fused_profile(_dense())
+    assert {key for key in changed if changed[key] != paired[key]} == {"operators"}
+    assert json.loads(changed["operators"])["generator_kernel"][field] == replacement
+    assert _rl(model=_dense()) == plain
+
+
+def test_private_fused_cache_distinguishes_equal_depth_layouts():
+    small = _private_fused_profile(make_test_model_config(name="qwen3/0.6B"))
+    larger = _private_fused_profile(make_test_model_config(name="qwen3/1.7B"))
+    a, b = (json.loads(item["shapes"])["decoder"] for item in (small, larger))
+    assert a["layers"] == b["layers"]
+    assert a["dim"] != b["dim"]
+    assert a["ffn"] != b["ffn"]
+
+
+def test_private_fused_cache_rejects_incomplete_trainer_binding(monkeypatch):
+    from titaninfra.planning import kernel_overrides
+
+    resolve = kernel_overrides.resolve_kernel_overrides
+
+    def incomplete(model):
+        (binding,) = resolve(model)
+        return (replace(binding, paths=binding.paths[:-1]),)
+
+    monkeypatch.setattr(kernel_overrides, "resolve_kernel_overrides", incomplete)
+    with pytest.raises(ValueError, match="matching trainer and generator kernels"):
+        _private_fused_profile(_dense())
 
 
 def test_auto_reopens_kimi_after_an_unused_generator_edit(tmp_path, monkeypatch):

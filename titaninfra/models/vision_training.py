@@ -47,6 +47,8 @@ class VisionParameterLayout:
         return backbone, connector
 
 
+INKLING2_VISION_LAYOUT = VisionParameterLayout("vision_encoder", "vision_encoder.merger")
+
 VisionGroup = Literal["backbone", "connector"]
 VisionStage = Literal["sft", "rl"]
 _GROUPS = frozenset(("backbone", "connector"))

@@ -30,6 +30,7 @@ _OPTIONAL_FIELDS = (
     "loss_weight",
     "block_ids",
     "response_spans",  # Host diagnostics carried unchanged through a pad-only trim.
+    "lance_spans",  # Shifted document ranges on the same host leaf.
 )
 _VISION_PAYLOADS = {"image_files", "image_file_sizes", "pixel_values", "grid_thw"}
 _MODEL_FIELDS = _VISION_PAYLOADS | {

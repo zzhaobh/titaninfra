@@ -2,7 +2,10 @@
 
 # ruff: noqa: E402
 
+import hashlib
+import json
 from collections import Counter
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
@@ -20,8 +23,9 @@ from torchtitan.components.optim import AdamW
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.flex_shard import Owned
 from torchtitan.distributed.flex_shard.dist_muon import _apply_muon_update
-from torchtitan.models.kimi_k2_7.flavors import build_model_config
 
+from titaninfra.models.kimi_k2_7.flavors import build_model_config
+from titaninfra.optimizers.dist_muon_container import DistMuonContainer
 from titaninfra.optimizers.kimi_vl_dist_muon import (
     KimiParameter,
     KimiVLDistMuon,
@@ -44,14 +48,19 @@ _ROUTER = "layers.1.feed_forward.router.gate.weight"
 
 def test_pinned_meta_inventory_and_frozen_vision_optimizer_ownership():
     config = build_model_config(
-        "Kimi-VL-A3B", seq_len=32768, parallelism=ParallelismConfig(expert_parallel_degree=2),
+        "Kimi-VL-A3B",
+        seq_len=32768,
+        parallelism=ParallelismConfig(expert_parallel_degree=2),
     )
     with torch.device("meta"):
         model = config.build()
     model.vision_encoder.requires_grad_(False)
     inventory = kimi_vl_parameter_inventory()
     assert Counter(entry.role for entry in inventory.values()) == {
-        "dense": 162, "expert": 52, "adamw": 110, "vision": 443,
+        "dense": 162,
+        "expert": 52,
+        "adamw": 110,
+        "vision": 443,
     }
     for name, shape, local_shape in (
         (_DENSE_W13, (2, 11264, 2048), (2, 5632, 2048)),
@@ -62,7 +71,9 @@ def test_pinned_meta_inventory_and_frozen_vision_optimizer_ownership():
         assert inventory[name].local_shape == local_shape
     assert inventory[_DENSE_W13].resolved_compute_placements() == {"dp_replicate": Replicate(), "dp_shard": Owned()}
     assert inventory[_EXPERT_W13].resolved_compute_placements() == {
-        "dp_replicate": Replicate(), "edp_shard": Replicate(), "ep": Shard(0),
+        "dp_replicate": Replicate(),
+        "edp_shard": Replicate(),
+        "ep": Shard(0),
     }
     assert inventory["layers.0.attention.inner_attention.wkv_b.weight"].shape == (4096, 512)
 
@@ -97,7 +108,8 @@ def test_complete_dense_owner_rejects_partial_and_duplicate_matrix_batches():
         _dense_owner(_DENSE_W13, shape, (complete, _partition(3, shape, offset=(0, 0, 0))))
     with pytest.raises(ValueError, match="divides or duplicates"):
         _dense_owner(
-            _DENSE_W13, shape,
+            _DENSE_W13,
+            shape,
             (_partition(2, (1, 4, 6), offset=(0, 0, 0)), _partition(3, (1, 4, 6), offset=(1, 0, 0))),
         )
     with pytest.raises(ValueError, match="no complete"):
@@ -129,8 +141,12 @@ def test_lr_multiplier_and_logical_matrix_scale_leave_decay_on_group_lr():
     local = torch.full((3, 12), 2.0)
     direction = torch.ones_like(local)
     _apply_muon_update(
-        local, direction, lr=group_lr, weight_decay=decay,
-        adjust_lr_fn="match_rms_adamw", compute_matrix_shape=logical_shape,
+        local,
+        direction,
+        lr=group_lr,
+        weight_decay=decay,
+        adjust_lr_fn="match_rms_adamw",
+        compute_matrix_shape=logical_shape,
     )
     expected = 2 * (1 - group_lr * decay) - group_lr * 0.2 * 12**0.5
     torch.testing.assert_close(local, torch.full_like(local, expected))
@@ -158,6 +174,27 @@ def test_checkpoint_restores_exact_adamw_next_step_and_checks_scheduler(tmp_path
     first = config.build(model_parts=[source], parallelism_context=context)
     second = config.build(model_parts=[target], parallelism_context=context)
     monkeypatch.undo()
+    assert isinstance(first, DistMuonContainer)
+    assert (first.dist_muon_layout, first.ns_backend, first.compile_ns) == ("kimi_vl", "titaninfra", False)
+    legacy = (
+        "kimi-vl-a3b-hsdp2x2-ep2-full-matrix-v1",
+        "titaninfra-eager-bf16-quintic-match_rms_adamw",
+        {
+            "optimizers": [],
+            "adamw": asdict(config.adamw),
+            "layer_lr_overrides": {"^weight$": 0.5},
+            "muon_lr": 0.02,
+            "muon_weight_decay": 0.1,
+            "muon_momentum": 0.95,
+            "muon_nesterov": True,
+            "muon_ns_steps": 5,
+        },
+        [("adamw", 0.01, ("weight",))],
+        (),
+        [("weight", (2, 3), "adamw")],
+    )
+    encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    assert first._checkpoint_digest == hashlib.sha256(encoded).hexdigest()
     install_preserve_state_dtype_on_load_compat()
     schedule = LRSchedulersContainer.Config(warmup_steps=0)
     first_schedule = schedule.build(optimizers=first, training_steps=3)
@@ -187,18 +224,31 @@ def test_checkpoint_restores_exact_adamw_next_step_and_checks_scheduler(tmp_path
         torch.testing.assert_close(
             first.optimizers[0].state[source.weight][key],
             second.optimizers[0].state[target.weight][key],
-            atol=0, rtol=0,
+            atol=0,
+            rtol=0,
         )
 
 
-@pytest.mark.parametrize("rank", [0, 1, 2, 3])
-def test_pinned_planner_reassembles_dense_and_keeps_each_ep2_expert_local(rank, monkeypatch):
-    # Execute the real CPU planning and ownership checks. Mock only CUDA residency
-    # and cross-rank plan validation because this process represents one fake rank.
-    from titaninfra.optimizers import kimi_vl_dist_muon
+def test_pinned_planner_reassembles_dense_and_keeps_each_ep2_expert_local():
+    # Equal mesh shapes on successive fake ranks can reuse DTensor dispatch
+    # results with an old process group. Keep one mesh lifetime per process.
+    torch.multiprocessing.spawn(_planner_worker, nprocs=4, join=True)
+
+
+def _planner_worker(rank):
+    torch.set_num_threads(1)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _check_planner(rank, monkeypatch)
+
+
+def _check_planner(rank, monkeypatch):
+    # Exercise the real container and planner on one fake rank. Supply CPU
+    # meshes and isolate CUDA residency and cross-rank plan validation.
+    from titaninfra.optimizers import kimi_vl_dist_muon, kimi_vl_dist_muon_container
 
     inventory = {_DENSE_W13: KimiParameter((2, 8, 6), "dense"), _EXPERT_W13: KimiParameter((8, 2, 4, 6), "expert")}
     monkeypatch.setattr(kimi_vl_dist_muon, "kimi_vl_parameter_inventory", lambda: inventory)
+    monkeypatch.setattr(kimi_vl_dist_muon_container, "kimi_vl_parameter_inventory", lambda: inventory)
     monkeypatch.setattr(kimi_vl_dist_muon, "_validate_cuda_storage", lambda *args: None)
     monkeypatch.setattr(KimiVLDistMuon, "_validate_plan_across_ranks", lambda self: None)
     dist.init_process_group("fake", store=FakeStore(), rank=rank, world_size=4)
@@ -209,18 +259,58 @@ def test_pinned_planner_reassembles_dense_and_keeps_each_ep2_expert_local(rank, 
         dense.requires_grad_(True)
         contract = inventory[_EXPERT_W13]
         expert = DTensor.from_local(
-            torch.zeros(contract.local_shape), expert_mesh, (Replicate(), _StridedShard(0, split_factor=2), Shard(0)),
+            torch.zeros(contract.local_shape),
+            expert_mesh,
+            (Replicate(), _StridedShard(0, split_factor=2), Shard(0)),
         ).requires_grad_(True)
-        optimizer = KimiVLDistMuon(
-            [(_DENSE_W13, dense), (_EXPERT_W13, expert)], dense_mesh=dense_mesh, expert_mesh=expert_mesh,
-            transport_meshes=(), lr=0.03, weight_decay=0.1, momentum=0.9, nesterov=True, ns_steps=3,
+        monkeypatch.setattr(kimi_vl_dist_muon_container, "resolve_fsdp_mesh", lambda _: (dense_mesh, None))
+        monkeypatch.setattr(kimi_vl_dist_muon_container, "resolve_sparse_fsdp_mesh", lambda _: (expert_mesh, None))
+        model = torch.nn.Module()
+        for fqn, tensor in ((_DENSE_W13, dense), (_EXPERT_W13, expert)):
+            owner = model
+            path, _, name = fqn.rpartition(".")
+            for child in path.split("."):
+                if child not in owner._modules:
+                    owner.add_module(child, torch.nn.Module())
+                owner = owner._modules[child]
+            owner.register_parameter(name, torch.nn.Parameter(tensor))
+        context = SimpleNamespace(dp_replicate=2, dp_shard=2, ep=2, tp=1, pp=1, cp=1)
+        config = KimiVLDistMuonContainer.Config(
+            adamw=AdamW.Config(pattern=".*", fused=False),
+            muon_lr=0.03,
+            muon_momentum=0.9,
+            muon_ns_steps=3,
+        )
+        assert tuple(model.get_parameter(_DENSE_W13).device_mesh.get_coordinate()) == (rank // 2, rank % 2)
+        assert tuple(model.get_parameter(_EXPERT_W13).device_mesh.get_coordinate()) == (rank // 2, 0, rank % 2)
+        container = config.build(model_parts=[model], parallelism_context=context)
+        (optimizer,) = container
+        assert isinstance(optimizer, KimiVLDistMuon)
+        assert (optimizer.dist_muon_layout, optimizer.ns_backend, optimizer.compile_ns) == (
+            "kimi_vl",
+            "titaninfra",
+            False,
         )
         assert optimizer._compute_shapes[_DENSE_W13] == ((2, 8, 6) if rank % 2 == 0 else (0, 8, 6))
         assert optimizer._compute_shapes[_EXPERT_W13] == (4, 2, 4, 6)
+        flat = container.state_dict()
+        assert flat["kimi_vl_dist_muon_container_recipe_sha256"] == container._checkpoint_digest
+        key = f"state.{_EXPERT_W13}.momentum_buffer"
+        assert flat[key].placements == expert.placements and flat[key].dtype == torch.float32
+        assert flat[f"param_groups.{_EXPERT_W13}.lr"] == 0.03
+        with pytest.raises(ValueError, match="changed field"):
+            container.load_state_dict({**flat, key: torch.zeros(expert.shape)})
+        install_preserve_state_dtype_on_load_compat()
+        container.load_state_dict(flat)
+        assert container.state_dict().keys() == flat.keys()
         bad_expert = DTensor.from_local(
-            torch.zeros(8, 1, 4, 6), expert_mesh, (Replicate(), Replicate(), Shard(1)),
+            torch.zeros(8, 1, 4, 6),
+            expert_mesh,
+            (Replicate(), Replicate(), Shard(1)),
         ).requires_grad_(True)
         with pytest.raises(ValueError, match="unsupported Kimi placements"):
             _validate_storage(_EXPERT_W13, bad_expert, contract, expert_mesh)
+        with pytest.raises(ValueError, match="changed field"):
+            container.load_state_dict({**flat, key: bad_expert.detach()})
     finally:
         dist.destroy_process_group()

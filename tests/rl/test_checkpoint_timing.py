@@ -65,12 +65,12 @@ def _service(monkeypatch, root, monitor=None, *, omit=None, rank=0, interval=1):
         monitoring_output=SimpleNamespace(monitor=monitor),
     )
     service._save_checkpoint_locked = MethodType(
-        trainer.TrainerService._save_checkpoint_locked, service
+        trainer.RLTrainerService._save_checkpoint_locked, service
     )
     return service, step
 
 
-def _pending_save(service, *, optimizer_updated=True, serial=1):
+def _pending_save(service, *, optimizer_updated=True, serial=1, force=False):
     state = {
         "state": "committed",
         "schema_version": 1,
@@ -85,7 +85,7 @@ def _pending_save(service, *, optimizer_updated=True, serial=1):
         "weight_verification": {"policy_version": 1, "weight_version": "1", "changed_keys": ["a"]}
         if optimizer_updated else None,
     }
-    return trainer.TrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated)
+    return trainer.RLTrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated, force=force)
 
 
 def _save(service, **kwargs):
@@ -154,6 +154,25 @@ def test_cancelled_checkpoint_waits_for_writer_and_skips_commit(monkeypatch, tmp
         assert not (step / "rl_state.json").exists()
 
     asyncio.run(exercise())
+
+
+def test_final_empty_draw_persists_unsaved_published_version_exactly_once(monkeypatch, tmp_path):
+    service, step = _service(monkeypatch, tmp_path, None, interval=10)
+    assert not _save(service)
+    assert not _save(service, optimizer_updated=False, serial=2)
+    assert not step.exists()
+    assert _save(service, optimizer_updated=False, serial=3, force=True)
+    original = json.loads((step / "rl_state.json").read_bytes())
+    assert original["step_serial"] == original["data_cursor"] == 3
+    assert original["policy_version"] == original["weight_receipt"]["policy_version"] == 1
+    assert original["totals"] == {"accepted": 1, "excluded": 2, "pending": 0}
+    assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+    assert _save(service, optimizer_updated=False, serial=4, force=True)
+    current = json.loads((step / "rl_state.json").read_bytes())
+    assert current["checkpoint_integrity"] == original["checkpoint_integrity"]
+    assert current["data_cursor"] == 4
+    assert service._engine.save_checkpoint.call_count == 1
+    assert service._engine.checkpointer.interval == 10
 
 
 def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(monkeypatch, tmp_path):
@@ -418,10 +437,10 @@ def test_checkpoint_binds_opt_in_dynamic_flex_and_refuses_an_empty_mode_change(m
     assert service._resume_state.value["deterministic_flex_dynamic"] is True
     mirror = dict(service._resume_state.value)
     service._resume_state.loaded = mirror
-    assert trainer.TrainerService._restore_joint_state(service, service._engine)["deterministic_flex_dynamic"] is True
+    assert trainer.RLTrainerService._restore_joint_state(service, service._engine)["deterministic_flex_dynamic"] is True
     service._resume_state.loaded = {key: value for key, value in mirror.items() if key != "deterministic_flex_dynamic"}
     with pytest.raises(trainer.TrainerStateError, match="deterministic_flex_dynamic"):
-        trainer.TrainerService._restore_joint_state(service, service._engine)
+        trainer.RLTrainerService._restore_joint_state(service, service._engine)
     service._resume_state.loaded = mirror
     assert _save(service, optimizer_updated=False, serial=2)
     committed = sidecar.read_bytes()

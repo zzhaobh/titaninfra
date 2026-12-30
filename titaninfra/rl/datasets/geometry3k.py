@@ -20,6 +20,19 @@ _SPLITS = {
     "test": (601, "86d76af5feffd642dac209acb9ea31ecbd6b0fdcd87004f501c272a39eabdb5c"),
 }
 _INSTRUCTION = "\nGive your final answer in \\boxed{...}."
+# The offline audit for the revision and shard hashes above found precisely
+# these two exclusions. Re-audit all shards before changing the pins.
+_TRAIN_EXCLUSIONS = {
+    "geometry3k:train:867": "geometry3k:test:231",
+    "geometry3k:train:1033": "geometry3k:train:289",
+}
+
+
+def is_geometry3k_dataset(value: object) -> bool:
+    """Recognize the two public import paths that require image and validation receipts."""
+    from titaninfra.config.task_pair import GEOMETRY_READERS
+
+    return isinstance(value, str) and value in GEOMETRY_READERS
 
 
 def _rows(root: Path, split: str) -> Iterator[dict]:
@@ -69,6 +82,25 @@ def _message(problem: str, raw: bytes) -> dict:
     return {"role": "user", "blocks": blocks}
 
 
+def _checked_rows(root: Path, split: str) -> Iterator[tuple[str, str, bytes, dict]]:
+    for ordinal, row in enumerate(_rows(root, split)):
+        sample_id = f"geometry3k:{split}:{ordinal}"
+        problem, raw, answer = _validate(row, sample_id)
+        image_sha = hashlib.sha256(raw).hexdigest()
+        identity = json.dumps([problem, image_sha], ensure_ascii=False, separators=(",", ":"))
+        metadata = {
+            "source": GEOMETRY3K_DATASET,
+            "revision": GEOMETRY3K_REVISION,
+            "split": split,
+            "ordinal": ordinal,
+            "answer": answer,
+            "image_sha256": image_sha,
+            "parquet_sha256": _SPLITS[split][1],
+            "content_sha256": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+        }
+        yield sample_id, problem, raw, metadata
+
+
 def _scan(path: str, *, selected: str | None = None, limit: int | None = None) -> tuple[dict, list[Sample]]:
     root = Path(path)
     provenance = {"source": GEOMETRY3K_DATASET, "revision": GEOMETRY3K_REVISION}
@@ -78,12 +110,8 @@ def _scan(path: str, *, selected: str | None = None, limit: int | None = None) -
     seen: dict[str, tuple[str, str, str]] = {}
     # Heldout content takes precedence. Among train duplicates, keep the first original row.
     for split in ("validation", "test", "train"):
-        for ordinal, row in enumerate(_rows(root, split)):
-            sample_id = f"geometry3k:{split}:{ordinal}"
-            problem, raw, answer = _validate(row, sample_id)
-            image_sha = hashlib.sha256(raw).hexdigest()
-            identity = json.dumps([problem, image_sha], ensure_ascii=False, separators=(",", ":"))
-            content_sha = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        for sample_id, problem, raw, metadata in _checked_rows(root, split):
+            content_sha, answer = metadata["content_sha256"], metadata["answer"]
             if content_sha in seen:
                 prior_split, prior_id, prior_answer = seen[content_sha]
                 if prior_answer != answer:
@@ -102,21 +130,7 @@ def _scan(path: str, *, selected: str | None = None, limit: int | None = None) -
             seen[content_sha] = split, sample_id, answer
             sample_ids[split].append(sample_id)
             if split == selected and (limit is None or len(samples) < limit):
-                samples.append(
-                    Sample(
-                        sample_id=sample_id,
-                        messages=(_message(problem, raw),),
-                        metadata={
-                            **provenance,
-                            "split": split,
-                            "ordinal": ordinal,
-                            "answer": answer,
-                            "image_sha256": image_sha,
-                            "parquet_sha256": _SPLITS[split][1],
-                            "content_sha256": content_sha,
-                        },
-                    )
-                )
+                samples.append(Sample(sample_id=sample_id, messages=(_message(problem, raw),), metadata=metadata))
     manifest = {
         **provenance,
         "splits": {split: {"rows": count, "sha256": sha} for split, (count, sha) in _SPLITS.items()},
@@ -144,3 +158,68 @@ def tasks(
     if max_samples is not None and len(samples) != max_samples:
         raise ValueError(f"Geometry3K {split} has {len(samples)} usable rows, fewer than max_samples={max_samples}")
     return iter(samples)
+
+
+def split_audit(*, path: str, train_ids: list[str] | tuple[str, ...] | None = None) -> dict:
+    """Bind actual train order to the pinned shards without opening any held-out files."""
+    samples = split_tasks(path=path, split="train", train_ids=train_ids)
+    return {
+        "source": GEOMETRY3K_DATASET,
+        "revision": GEOMETRY3K_REVISION,
+        "splits": {name: {"rows": n, "sha256": sha} for name, (n, sha) in _SPLITS.items()},
+        "sample_ids": {
+            "train": [sample.sample_id for sample in samples],
+            "validation": [f"geometry3k:validation:{i}" for i in range(_SPLITS["validation"][0])],
+        },
+        "exclusions": [{"sample_id": sid, "duplicate_of": other} for sid, other in _TRAIN_EXCLUSIONS.items()],
+    }
+
+
+def split_tasks(
+    *,
+    path: str,
+    split: Literal["train", "validation"],
+    train_ids: list[str] | tuple[str, ...] | None = None,
+) -> Iterator[Sample]:
+    """Read one pinned shard using the sealed overlap audit.
+
+    By default, yield all retained rows in source order. An explicit training
+    selection is consumed once in the supplied order, using original sample IDs.
+    Always validate the entire selected shard before exposing the first row.
+    """
+    if split not in ("train", "validation"):
+        raise ValueError("Geometry3K split must be train or validation")
+    source_ids = (f"geometry3k:{split}:{i}" for i in range(_SPLITS[split][0]))
+    retained = tuple(sid for sid in source_ids if sid not in _TRAIN_EXCLUSIONS)
+    if train_ids is not None:
+        if split != "train" or not isinstance(train_ids, (list, tuple)) or not train_ids:
+            raise ValueError("train_ids must be a nonempty ordered list or tuple for the train split")
+        if any(not isinstance(sid, str) for sid in train_ids) or len(set(train_ids)) != len(train_ids):
+            raise ValueError("train_ids must contain unique sample ID strings")
+        if not set(train_ids).issubset(retained):
+            raise ValueError("train_ids must be retained Geometry3K training sample IDs")
+    order = retained if train_ids is None else tuple(train_ids)
+    selected = set(order)
+    seen: dict[str, tuple[str, str]] = {}
+    samples: dict[str, Sample] = {}
+    accepted = []
+    for sid, problem, raw, metadata in _checked_rows(Path(path), split):
+        content_sha, answer = metadata["content_sha256"], metadata["answer"]
+        prior = seen.get(content_sha)
+        expected = _TRAIN_EXCLUSIONS.get(sid)
+        if expected is not None and expected.startswith("geometry3k:train:"):
+            if prior != (expected, answer):
+                raise ValueError(f"{sid}: expected duplicate of {expected} with the same answer")
+            continue
+        if prior is not None:
+            raise ValueError(f"{sid}: unexpected duplicate of {prior[0]}")
+        seen[content_sha] = sid, answer
+        if expected is not None:
+            # The train shard hash and ordinal bind the test overlap. Never open test here.
+            continue
+        accepted.append(sid)
+        if sid in selected:
+            samples[sid] = Sample(sample_id=sid, messages=(_message(problem, raw),), metadata=metadata)
+    if tuple(accepted) != retained:
+        raise ValueError(f"Geometry3K {split} retained sample IDs disagree with the pinned audit")
+    return (samples[sid] for sid in order)

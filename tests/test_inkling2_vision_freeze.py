@@ -286,7 +286,6 @@ def test_mini_grain_eight_rank_sft_freeze_allows_exact_vision_policy_only(tmp_pa
             "grain_end_policy": "infinite",
             "deterministic_training": True,
             "shuffle": False,
-            "num_workers": 0,
         }
     )
     monkeypatch.setenv("WORLD_SIZE", "8")

@@ -10,9 +10,9 @@ This document is the complete public specification for the current Message IR,
 native encoding path, and RecordV1 integration. Exact signatures are also listed in
 the [API reference](api.md#message-format-conversion-apis).
 
-**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `full_preload` training. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
+**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights in this example. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
 
-For SFT, Grain and `full_preload` check the entire encoded conversation before packing. With either `full_sample` or `no_pack`, up to `seq_len + 1` tokens fit because the final token is a target only. Both loaders skip longer conversations in full. Message streams reject `hard_truncate` and `sentence_boundary`.
+For SFT, Grain checks the entire encoded conversation before packing. With either `full_sample` or `no_pack`, up to `seq_len + 1` tokens fit because the final token is a target only. Grain skips longer conversations in full. Message streams reject `hard_truncate` and `sentence_boundary`.
 
 ## 1. Scope and design principles
 
@@ -255,7 +255,7 @@ only exception.
 
 ### `sft_mask_mode="manual"`
 
-The encoder preserves per-message weights in `[0, 1]`. For ordinary `full_preload` cross-entropy, use 0 to mask a reply and 1 to supervise it. After shifting, the loader rejects any label other than `-100` whose effective weight differs from 1. The [standalone encoder example](api.md#to_ir_messages) inspects fractional weights without training.
+The encoder preserves per-message weights in `[0, 1]`. For binary supervision, use 0 to mask a reply and 1 to supervise it. Check the shifted labels and ignore `-100`. The [standalone encoder example](api.md#to_ir_messages) inspects fractional weights without training.
 
 ### `train_on_inputs=True`
 
@@ -268,7 +268,7 @@ Qwen3 `message_mask` uses native `tokenize_sample` validation for thinking setti
 
 Qwen3 multiplies the effective assistant weight by the multiplier for text, reasoning content and each complete tool call. Explicit block `weight` (0–1) wins over `type_overrides.text`, `.thinking` or `.tool_use` (default 1; finite nonnegative multipliers such as 3 are supported). `manual` respects message weights; `auto` resolves them by role. Zero masks labels. Reasoning markers and stops retain message weight. Merged same-type text blocks require equal multipliers.
 
-**Grain data check only.** Keep this example out of `full_preload` training. For single-turn Grain `kimi_vl`, set `sft_mask_mode="manual"` and `message_mask={}` on the stream to enable sample overrides. In the record below, an assistant message weight of 0.5 and a text multiplier of 0.5 give the answer weight 0.25. The stop retains weight 0.5. This example uses Grain's dedicated reply handling. Direct `tokenize_sample` and multi-turn Kimi text require a unit text multiplier.
+**Grain data check only.** For single-turn Grain `kimi_vl`, set `sft_mask_mode="manual"` and `message_mask={}` on the stream to enable sample overrides. In the record below, an assistant message weight of 0.5 and a text multiplier of 0.5 give the answer weight 0.25. The stop retains weight 0.5. This example uses Grain's dedicated reply handling. Direct `tokenize_sample` and multi-turn Kimi text require a unit text multiplier.
 
 ```json
 {
@@ -617,11 +617,33 @@ Do not bypass these checks by rendering a string outside the native pipeline.
 
 ### Kimi-VL plain text
 
-Use this single-turn example with `family="kimi_vl"` and manual masking. Weight 1 keeps the answer supervised. The other examples in this section illustrate the shared schema for encoders that support those blocks.
+Use this single-turn example with `family="kimi_vl"` and manual masking. Weight 1 keeps the answer supervised.
 
 ```json
 {"messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4", "weight": 1.0}]}
 ```
+
+### Single-turn reasoning SFT for Kimi-VL
+
+Give the assistant a `ThinkingBlock` followed by a `TextBlock`. Supply only the contents. The stream adds `◁think▷…◁/think▷` and rejects the entire sample if it already contains these markers or `<think>…</think>`.
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "Solve 2+2."},
+    {"role": "assistant", "blocks": [
+      {"type": "thinking", "text": "Two pairs make four."},
+      {"type": "text", "text": "\\boxed{4}"}
+    ]}
+  ]
+}
+```
+
+For a single-example check, set `data_type="messages"`, `family="kimi_vl_thinking_2506"`, `tokenizer_name="kimi_vl"`, `pack_strategy="no_pack"`, `sft_mask_mode="manual"`, `message_mask={}` and `add_bos_eos=False` in `StreamConfig`. Grain encodes records through [`process_window` and `_kimi_chat`](../../titaninfra/data/grain_documents.py).
+
+Training accepts binary masks only. This example masks the user prompt and assistant header and supervises reasoning, the answer and one `<|im_end|>`. Use `message_mask={"type_overrides": {"thinking": 0}}` to keep reasoning and its markers in the input while masking their labels.
+
+`family` selects the message format. `hf_ckpt_path` selects the initial weights. Training `Kimi-VL-A3B-Instruct` to use this reasoning format is experimental. For subsequent GRPO, render prompts with `kimi_vl` and preserve the original sampled IDs and per-token behavior logprobs. Extract the final answer only for scoring.
 
 ### Reasoning SFT
 

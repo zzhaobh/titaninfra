@@ -22,7 +22,10 @@ def _validate(group, *, scalars=False, first=1.0, steps=2):
         def __iter__(self):
             for value in (first, 2.0):
                 self.index += 1
-                yield NS(to_input_dict=lambda device, x=value: torch.tensor(x, device=device))
+                yield NS(
+                    labels=torch.tensor([1, -100]),
+                    to_input_dict=lambda device, x=value: torch.tensor(x, device=device),
+                )
 
         def close(self):
             self.closed = True
@@ -39,7 +42,7 @@ def _validate(group, *, scalars=False, first=1.0, steps=2):
     dl.group = group
     model = Model()
     model.weight = torch.nn.Parameter(torch.ones(()))
-    processor = Mock(scalars_enabled=scalars)
+    processor = Mock(scalars_enabled=scalars, ntokens_since_last_log=0)
     loss = Mock(side_effect=lambda x, y: (x * y, {}))
     validator = NS(
         dl_config=NS(build=lambda **kwargs: dl),
@@ -57,11 +60,20 @@ def _validate(group, *, scalars=False, first=1.0, steps=2):
     )
     try:
         DenseValidator.validate(validator, [model], 17)
+        return processor
     finally:
         assert dl.closed and model.training
         assert dl.index == loss.call_count == 2
         if not scalars:
-            assert not processor.mock_calls
+            assert not processor.mock_calls and processor.ntokens_since_last_log == 0
+
+
+def test_validation_tps_counts_local_slots_without_changing_supervision():
+    processor = _validate(Group(), scalars=True)
+    assert processor.ntokens_since_last_log == 4
+    processor.log_validation.assert_called_once_with(
+        loss=1.5, step=17, extra_metrics={"validation_metrics/weight_sum": 2.0}
+    )
 
 
 def test_validation_without_scalars_reads_only_one_finite_flag(monkeypatch):

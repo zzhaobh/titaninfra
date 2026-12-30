@@ -1,5 +1,6 @@
 """Unified training entry point for Pretrain, SFT, and RL."""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -45,19 +46,21 @@ def _validate_training_request(model: ModelConfig, train: TrainConfig) -> None:
     validate_muon_layout(train, model)
 
 
-def _bind_training_plan(model: ModelConfig, train: TrainConfig) -> "tuple[Candidate, str] | None":
+def _bind_training_plan(
+    model: ModelConfig, train: TrainConfig, streams: list[StreamConfig],
+) -> "tuple[Candidate, str] | None":
     """Bind the requested recipe before any stream metadata is replaced."""
     from titaninfra.planning.admission import bind_report
     from titaninfra.utils.distributed import worker_world_size
 
-    return bind_report(model=model, train=train, world_size=worker_world_size())
+    return bind_report(model=model, train=train, streams=streams, world_size=worker_world_size())
 
 
 def _build_training_inputs(
     train: TrainConfig, streams: list[StreamConfig]
 ) -> tuple[TrainConfig, list[StreamConfig]]:
     """Resolve training and validation bundles without editing the caller's recipe."""
-    from titaninfra.engine.grain import bind_bundle
+    from titaninfra.data.grain_processors import bind_bundle
 
     bound = [bind_bundle(stream) for stream in streams]
     if train.val_streams:
@@ -67,11 +70,19 @@ def _build_training_inputs(
 
 def _validate_training_inputs(model: ModelConfig, train: TrainConfig, streams: list[StreamConfig]) -> None:
     """Validate the actual stream mix and the requested optimizer precision."""
-    from titaninfra.config.data import validate_scheduling_combination, validate_streams_mixing_mode
+    from titaninfra.config.data import validate_scheduling_combination
+    from titaninfra.monitoring.stream_loss import resolve_stream_loss
 
-    validate_streams_mixing_mode(streams)
     validate_scheduling_combination(streams, train)
     train.validate_optimizer_precision(model.param_dtype)
+    for validation in (False, True):
+        if validation and not train.val_streams:
+            continue
+        policy = resolve_stream_loss(streams, train, model, validation=validation)
+        if policy.reason:
+            logging.getLogger(__name__).info(
+                "Skipping %s stream loss (%s)", "validation" if validation else "training", policy.reason
+            )
 
 
 def Trainer(
@@ -83,36 +94,9 @@ def Trainer(
     task_name: str | None = None,
     _batch_validator: Callable | None = None,
 ) -> TrainResult:
-    """Run Pretrain, SFT, or CPT using the TorchTitan-backed engine.
+    """Compatibility entry point. Existing calls still execute and return TrainResult."""
+    from titaninfra.engine.train_step import OfflineTrainer
 
-    Args:
-        model: Model architecture and parallel strategy.
-        train: Optimizer, scheduler, checkpoint, and runtime configuration.
-        streams: Text and/or message streams for the loader selected by train.data_loading.
-        hf_ckpt_path: Optional Hugging Face or DCP checkpoint path.
-        task_name: Optional output-directory suffix.
-
-    Returns:
-        TrainResult describing the completed run.
-    """
-    _validate_training_request(model, train)
-    resolved_task_name = task_name or train.task_name
-    binding = _bind_training_plan(model, train)
-
-    from titaninfra.compile_cache.launch import training_cache
-
-    with training_cache(model, train):
-        train, streams = _build_training_inputs(train, streams)
-        _validate_training_inputs(model, train, streams)
-
-        from titaninfra.engine.pretrain import run_train
-
-        return run_train(
-            model,
-            train,
-            streams,
-            hf_ckpt_path,
-            resolved_task_name,
-            _batch_validator=_batch_validator,
-            **({"_binding": binding} if binding is not None else {}),
-        )
+    return OfflineTrainer(
+        model, train, streams, hf_ckpt_path=hf_ckpt_path, task_name=task_name, _batch_validator=_batch_validator,
+    ).run()

@@ -18,7 +18,7 @@ def test_publish_sparse_dispatch(mode, monkeypatch):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
     from titaninfra.rl.weights import nccl_fanout
 
     patches = [object()]
@@ -44,13 +44,13 @@ def test_publish_sparse_dispatch(mode, monkeypatch):
     if mode == 'failure':
         send.side_effect = RuntimeError('failed fanout')
         with pytest.raises(RuntimeError, match='failed fanout'):
-            TrainerService._publish_sparse(service, 1, {})
+            RLTrainerService._publish_sparse(service, 1, {})
         for engine in engines:
             engine.client.finish_weight_update.assert_not_called()
             engine.send_weight_chunk.assert_not_called()
         return
 
-    TrainerService._publish_sparse(service, 1, {})
+    RLTrainerService._publish_sparse(service, 1, {})
     if mode == 'fanout':
         send.assert_called_once_with(engines, patches)
     else:
@@ -283,7 +283,7 @@ def _regression_worker(rank, rendezvous, failure):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import distribute_tensor
 
-    from titaninfra.rl.services.trainer import TrainerService
+    from titaninfra.rl.services.trainer import RLTrainerService
     from titaninfra.rl.weights import sparse_delta
 
     dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2,
@@ -322,7 +322,7 @@ def _regression_worker(rank, rendezvous, failure):
             ):
                 error = 'another trainer rank' if rank else 'failed chunk 2'
                 with pytest.raises(RuntimeError, match=error), s.publish_transaction():
-                    TrainerService._publish_sparse(service, 0, {})
+                    RLTrainerService._publish_sparse(service, 0, {})
                 assert send.call_count == (0 if rank else 2)
                 assert counts.call_count == 1 and gather.call_count == 4
                 assert reduce.call_count == 6  # start, component, two build/send pairs

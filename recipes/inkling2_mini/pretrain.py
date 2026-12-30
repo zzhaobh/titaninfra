@@ -1,13 +1,13 @@
-"""Continue pretraining on packed text from converted Mini weights."""
+"""Train Mini on packed text with full-matrix DistMuon on eight GPUs."""
 
 import math
 import sys
 
 from titaninfra.config import (
-    AdamWConfig,
     CheckpointSchedule,
     ClusterConfig,
     CosineSchedulerConfig,
+    DistMuonConfig,
     LoggingConfig,
     MetricsConfig,
     ModelConfig,
@@ -22,11 +22,14 @@ if __name__ == "__main__" and len(sys.argv) > 1:
     raise SystemExit(f"{sys.argv[0]} accepts no script arguments. Edit the Python recipe.")
 
 hf = "/models/mini-hf"
-preview = ClusterConfig(nodes=1, gpus_per_node=1)
+# Use None for text pretraining from scratch. In that case hf supplies only
+# the tokenizer and the frozen, untrained visual stack is unsuitable for SFT.
+initial_weights = hf
+preview = ClusterConfig(nodes=1, gpus_per_node=8)
 cluster = torchrun_cluster() if __name__ == "__main__" else preview
 shard = cluster.gpus_per_node
 
-loop = inkling2_loop_settings("Mini", loop_lr_multiplier=0.5)
+loop = inkling2_loop_settings("Mini")  # Shared layers use half of each group's scheduled rate.
 model = ModelConfig(
     name="inkling2_loop/Mini",
     dtype="bf16",
@@ -60,14 +63,13 @@ logging = LoggingConfig(
 )
 
 train = TrainConfig(
-    data_loading="streaming",
     grain_budget_policy="exact",
     grain_end_policy="strict",
     seq_len=2048,
-    local_batch_size=1,
-    global_batch_size=-1,
+    local_batch_size=2,
+    global_batch_size=16,
     steps=20,
-    optimizer=AdamWConfig(
+    optimizer=DistMuonConfig(
         state_dtype="bf16",
         lr=1e-5,
         layer_lr_overrides=loop.layer_lr_overrides,
@@ -75,7 +77,19 @@ train = TrainConfig(
         beta2=0.95,
         eps=1e-8,
         weight_decay=0.1,
+        muon_lr=1e-5,
+        muon_momentum=0.95,
+        muon_nesterov=True,
+        muon_ns_steps=5,
+        muon_weight_decay=0.01,
+        muon_min_ndim_size=4096,
+        muon_scale_factor=0.2,
+        muon_ns_dtype="bf16",
+        muon_gather_mode=True,
+        muon_include_router=False,
+        dist_muon_compile_ns=False,
     ),
+    freeze_params=["vision_encoder"],
     max_grad_norm=1.0,
     scheduler=CosineSchedulerConfig(
         warmup_steps=5,
@@ -84,18 +98,18 @@ train = TrainConfig(
     chunked_loss=True,
     loss_num_chunks=8,
     seed=42,
-    shuffle=True,
+    deterministic_training=True,
+    shuffle=False,
     shuffle_seed=42,
-    num_workers=1,
     logging=logging,
-    dump_folder="/runs/mini-pretrain",
+    dump_folder="/runs/mini-cpt-dist-muon" if initial_weights else "/runs/mini-scratch-dist-muon",
     tokenizer_path=hf,
-    initial_load_path=hf,
-    initial_load_in_hf=True,
+    initial_load_path=initial_weights,
+    initial_load_in_hf=initial_weights is not None,
 )
 
 if __name__ == "__main__":
-    preflight(model=model, train=train, cluster=cluster).require_valid()
-    from titaninfra import Trainer
+    preflight(model=model, train=train, streams=streams, cluster=cluster).require_valid()
+    from titaninfra import OfflineTrainer
 
-    Trainer(model=model, train=train, streams=streams)
+    OfflineTrainer(model=model, train=train, streams=streams).run()

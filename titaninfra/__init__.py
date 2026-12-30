@@ -1,9 +1,16 @@
 """Public entry points for Pretrain, SFT, CPT and reinforcement learning.
 
-Trainer reads streams through the configured loader. For Kimi-VL-A3B,
-use the registry name "kimi_k2_7/Kimi-VL-A3B", the "kimi_vl" encoder and
-data_loading="full_preload". Trainer starts the job when called.
+Use OfflineTrainer(...).run() or RLTrainer(...).run() to start training.
+The Kimi-VL-A3B tutorials use Grain with
+the registry name "kimi_k2_7/Kimi-VL-A3B" and encoder "kimi_vl".
+The separate four-rank DistMuon SFT candidate uses Grain with Instruct weights
+(see recipes/kimi_vl/sft_dist_muon.py). The eight-rank Mini candidates live
+in recipes/inkling2_mini/ alongside the earlier optimizer recipes.
+
 titaninfra.rl.RLTrainer builds a controller whose run() method starts RL.
+The Kimi-VL image GRPO candidate uses four trainers and four separate vLLM
+GPUs. The Mini GRPO recipe shares eight GPUs. Its image path requires a
+verified Base SFT export and the corresponding image replay layout.
 
 See docs/assets/kimi_vl/ for complete runnable recipes and docs/en/public-api.md
 for the roles, input formats and return values of the exported helpers.
@@ -22,8 +29,10 @@ except PackageNotFoundError:
 if TYPE_CHECKING:
     from titaninfra.convert import from_hf, to_hf
     from titaninfra.data.templates import get_template, list_templates, register_template
+    from titaninfra.engine.train_step import OfflineTrainer
     from titaninfra.message_center import MessageCenter
     from titaninfra.monitoring import MoEHealthPlugin
+    from titaninfra.rl import RLTrainer
     from titaninfra.tools import compare_losses, diagnose_hf_checkpoint, download_hf_assets
     from titaninfra.trainer import Trainer, TrainResult
 
@@ -40,11 +49,15 @@ _LAZY_EXPORTS = {
     "download_hf_assets": "titaninfra.tools",
     "TrainResult": "titaninfra.trainer",
     "Trainer": "titaninfra.trainer",
+    "OfflineTrainer": "titaninfra.engine.train_step",
+    "RLTrainer": "titaninfra.rl",
 }
 
 __all__ = [
     "MessageCenter",
     "MoEHealthPlugin",
+    "OfflineTrainer",
+    "RLTrainer",
     "TrainResult",
     "Trainer",
     "compare_losses",

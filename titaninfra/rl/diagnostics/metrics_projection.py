@@ -560,13 +560,15 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
             "score_eligible",
             "scored_eligible",
             "positive_eligible",
-            "accepted_trajectories",
             "multi_scored_groups",
             "multi_scored_zero_variance_groups",
             "answer_extraction_observed",
             "answer_extracted",
         ):
             scalars[f"reward/{field}"] = signals[field]
+        # Older journals did not record admission. Missing is distinct from zero.
+        if "accepted_trajectories" in signals:
+            scalars["reward/accepted_trajectories"] = signals["accepted_trajectories"]
         scalars["reward/missing_eligible"] = signals["score_eligible"] - signals["scored_eligible"]
         for numerator, denominator, ratio in (
             ("scored_eligible", "score_eligible", "scored_eligible_ratio"),

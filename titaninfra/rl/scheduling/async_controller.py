@@ -426,9 +426,15 @@ class AsyncController(SyncController):
         if self._group_mode is not None and self._group_mode.selection is not None:
             return self._group_mode.selection
         if self._drop:
-            slots = sum(len(g.rollouts) for g in groups)
-            return _BatchSelection((), 0, slots, {"stale_policy": slots})
+            return self._reject_selection(groups, "stale_policy")
         return super()._classify(groups)
+
+    def _reject_selection(self, groups: Sequence[RolloutGroup], reason: str) -> _BatchSelection:
+        slots = sum(len(group.rollouts) for group in groups)
+        return _BatchSelection(
+            (), 0, slots, {reason: slots},
+            lance_rejections=tuple((reason,) * len(g.rollouts) for g in groups) if self._lance_admission else None,
+        )
 
     async def _train_admitted(self, admitted):
         mode = self._group_mode
@@ -528,7 +534,7 @@ class AsyncController(SyncController):
                 force_checkpoint=force_checkpoint,
             )
             if self._drain_failure is not None:
-                cause, (trained, metrics) = self._drain_failure
+                cause, (trained, metrics, _) = self._drain_failure
                 failed = replace(result, policy_age=age, trained_version=trained, training_metrics=metrics)
                 raise AsyncDrainError(self._with_event_loop_lag(failed)) from cause
             if result.state is RunState.FAILED:
@@ -615,8 +621,25 @@ class AsyncController(SyncController):
         reasons = scored.selection.excluded_by_reason if reason is None else {reason: len(scored.group.rollouts)}
         for name, count in reasons.items():
             mode.excluded_by_reason[name] = mode.excluded_by_reason.get(name, 0) + count
+        if reason is not None and self._lance_admission:
+            # Staleness at consumption supersedes the earlier estimator decision.
+            scored = replace(scored, selection=self._reject_selection((scored.group,), reason))
         mode.rejected.append(scored)
         mode.release_group(scored.identity.position)
+
+    def _group_rejections(
+        self, audited: Sequence[_ScoredGroup], *, exhausted: int = 0,
+    ) -> tuple[tuple[str | None, ...], ...] | None:
+        if not self._lance_admission:
+            return None
+        rows: list[tuple[str | None, ...]] = []
+        for index, scored in enumerate(audited):
+            if index < exhausted:
+                rows.append(("input_exhausted",) * len(scored.group.rollouts))
+            else:
+                assert scored.selection.lance_rejections is not None
+                rows.append(scored.selection.lance_rejections[0])
+        return tuple(rows)
 
     async def _commit_next_groups(
         self, mode: _GroupMode, *, force_checkpoint: bool, timeout: float | None, wait_for_progress: bool,
@@ -684,6 +707,8 @@ class AsyncController(SyncController):
         failure = _attach_rollout_evidence(
             result, groups, include_groups=any(scored.include_group for scored in audited),
             excluded_by_reason={**mode.excluded_by_reason, "input_exhausted": unfinished},
+            lance_admitted=() if self._lance_admission else None,
+            lance_rejections=self._group_rejections(audited, exhausted=len(mode.selected)),
         )
         assert isinstance(failure, AsyncStepResult)
         failure = self._with_event_loop_lag(failure)
@@ -712,6 +737,7 @@ class AsyncController(SyncController):
         mode.selection = _BatchSelection(
             tuple(scored.selection.admitted[0] for scored in selected),
             accepted, excluded, reasons, length_metrics,
+            lance_rejections=self._group_rejections(audited),
         )
         mode.committing_positions = positions
         policy_ages = [self._version - scored.identity.behavior_version for scored in selected]
@@ -751,7 +777,7 @@ class AsyncController(SyncController):
         result = replace(result, policy_age=age, training_metrics=metrics)
         drain_failure = self._drain_failure
         if drain_failure is not None:
-            _, (trained, training_metrics) = drain_failure
+            _, (trained, training_metrics, _) = drain_failure
             result = replace(
                 result, trained_version=trained, training_metrics={**metrics, **(training_metrics or {})},
             )

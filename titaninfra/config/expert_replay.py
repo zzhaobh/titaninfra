@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic import ConfigDict, Field, model_serializer, model_validator
 
 from titaninfra.config._base import ConfigModel
-from titaninfra.config._pipeline import KIMI_VL_A3B_NUM_EXPERTS
+from titaninfra.config._decoder import KIMI_VL_REPLAY, ReplayLayout, replay_layout
 
 
 def _check_int(name: str, value: object) -> int:
@@ -89,9 +89,9 @@ class ExpertReplayConfig(ConfigModel):
             "Standalone clients without a policy start disabled."
         ),
     )
-    num_hidden_layers: int = Field(default=27, strict=True, ge=1)
-    top_k: int = Field(default=6, strict=True, ge=1)
-    num_experts: int = Field(default=KIMI_VL_A3B_NUM_EXPERTS, strict=True, ge=1)
+    num_hidden_layers: int = Field(default=KIMI_VL_REPLAY.decoder.layers, strict=True, ge=1)
+    top_k: int = Field(default=KIMI_VL_REPLAY.decoder.top_k, strict=True, ge=1)
+    num_experts: int = Field(default=KIMI_VL_REPLAY.decoder.experts, strict=True, ge=1)
     record_artifacts: bool = Field(
         default=False,
         strict=True,
@@ -136,43 +136,60 @@ class ExpertReplayConfig(ConfigModel):
             loop_passes=self.loop_passes,
         )
 
+    def _check_layout(self, model, layout: ReplayLayout, *, bound: bool) -> dict[str, int | None]:
+        """Check supplied constraints at resolution and every pinned field at worker binding."""
+        shape, loop = layout.decoder, layout.loop
+        if model.moe_top_k not in (None, shape.top_k):
+            raise ValueError(
+                f"model.moe_top_k={model.moe_top_k} changes the replay row width. "
+                f"Set model.moe_top_k={shape.top_k} or omit it to match algorithm.expert_replay.top_k."
+            )
+        expected = {
+            "num_hidden_layers": shape.layers,
+            "top_k": shape.top_k,
+            "num_experts": shape.experts,
+            "loop_start": loop.start if loop else None,
+            "loop_end": loop.end if loop else None,
+            "loop_passes": loop.passes if loop else None,
+        }
+        for key, value in expected.items():
+            if (bound or key in self.model_fields_set) and getattr(self, key) != value:
+                reason = "loop bounds" if key.startswith("loop_") else "topology"
+                raise ValueError(
+                    f"expert_replay {reason} for {model.name} require {key}={value}, got {getattr(self, key)}."
+                )
+        return expected
+
     def resolve_policy(self, model) -> ExpertReplayConfig:
-        """Resolve only omitted fields, leaving explicit topology for the root validator to check."""
+        """Pin the verified wire layout without treating standalone defaults as user overrides."""
         if "enabled" in self.model_fields_set and not self.enabled:
             return self
-        if model.name == "inkling2_loop/Mini":
-            from titaninfra.config._inkling2 import MODEL_FLAVORS
-
-            shape = MODEL_FLAVORS[model.flavor]
-            topology = {
-                "num_hidden_layers": shape.num_layers,
-                "top_k": shape.top_k,
-                "num_experts": shape.num_experts,
-                "loop_start": shape.loop.start,
-                "loop_end": shape.loop.end,
-                "loop_passes": shape.loop.passes,
-            }
-        elif model.name == "kimi_k2_7/Kimi-VL-A3B":
-            # The Kimi wire includes the leading dense layer.
-            topology = {}
-        elif (
-            self.enabled
-            or model.ep > 1
-            or model.is_moe_model()
-            or model.family in {"kimi_k2_7", "kimi_k3"}
-            or (model.family == "qwen3_5" and model.flavor in {"122B-A10B", "397B-A17B"})
-        ):
-            raise ValueError(
-                "algorithm.expert_replay supports only kimi_k2_7/Kimi-VL-A3B and inkling2_loop/Mini. "
-                f"No verified R3 topology for {model.name!r}"
-            )
-        else:
+        layout = replay_layout(model)
+        if layout is None:
+            if self.enabled or model.ep > 1 or model.is_moe_model():
+                raise ValueError(
+                    "algorithm.expert_replay supports only kimi_k2_7/Kimi-VL-A3B and inkling2_loop/Mini. "
+                    f"No verified R3 topology for {model.name!r}"
+                )
             if self.record_artifacts:
                 raise ValueError("expert_replay.record_artifacts requires a supported MoE policy")
             return self
+        topology = self._check_layout(model, layout, bound=False)
         if self.enabled and all(getattr(self, key) == value for key, value in topology.items()):
             return self
         return type(self).model_validate({**topology, **self.model_dump(exclude_unset=True), "enabled": True})
+
+    def verify_binding(self, model, *, layer_count: int, routed_slots: tuple[int, ...]) -> None:
+        """The transform validates each router and loop. Also check the dense prefix and both edges."""
+        layout = replay_layout(model)
+        if not self.enabled or layout is None:
+            raise ValueError(f"No enabled and verified R3 topology for {model.name!r}")
+        self._check_layout(model, layout, bound=True)
+        if layer_count != self.num_hidden_layers:
+            raise ValueError(f"expert_replay expected {self.num_hidden_layers} physical layers, got {layer_count}")
+        expected = tuple(range(layout.first_router, self.num_route_layers))
+        if routed_slots != expected:
+            raise ValueError(f"expert_replay expected routed slots {expected}, got {routed_slots}")
 
     @classmethod
     def from_model_config(

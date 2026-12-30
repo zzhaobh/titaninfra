@@ -4,16 +4,28 @@
 
 Choose one file. Edit its paths and Pydantic objects in place. Run the
 [shared launcher](../../scripts/tools/launch_multinode.sh) from the repository root.
-These three recipes reject arguments after the script path. The launcher
+The Mini recipes reject arguments after the script path. The launcher
 forwards arguments to custom scripts that define their own command line.
 
-Import all configuration types from `titaninfra.config`. Your IDE can show the available fields and jump to their definitions. Use `Trainer` from `titaninfra` for stream training and `RLTrainer` from `titaninfra.rl` for GRPO.
+Import configuration types from `titaninfra.config` and trainers from `titaninfra`. Use `OfflineTrainer(model=model, train=train, streams=streams).run()` for offline training and `RLTrainer(config, ...).run()` for GRPO. Your IDE can show the available fields and jump to their definitions.
 
 | Recipe | Edit first | Short run |
 | --- | --- | --- |
-| [pretrain.py](pretrain.py) | `hf`, `streams[0].local`, `train.dump_folder` | 20 AdamW updates on text, exact input budget |
-| [sft.py](sft.py) | `hf`, `streams[0].local`, `train.dump_folder` | 15 AdamW updates on conversations, cumulative input budget |
-| [grpo.py](grpo.py) | `hf`, `raw`, `output`, `resources`, `algorithm`, `rollout` | 2 math GRPO updates with colocated vLLM |
+| [pretrain.py](pretrain.py) | `hf`, `initial_weights`, `streams[0].local`, `train.dump_folder` | 20 text updates with an exact input budget |
+| [sft.py](sft.py) | `hf`, `streams[0].local`, `train.dump_folder` | 15 image or text updates with a cumulative input budget |
+| [grpo.py](grpo.py) | `hf`, `raw`, `output`, `resources`, `algorithm`, `rollout` | Two text GRPO draws with colocated vLLM |
+
+All three use DistMuon with a frozen vision encoder. The base learning
+rates for Muon matrices and AdamW groups are respectively `1e-5` and
+`1e-5` for pretraining, `5e-6` and `5e-6` for SFT, and `5e-6` and
+`1e-6` for GRPO. The shared loop uses a 0.5 multiplier. A repeated pass
+through the loop reuses each parameter and its optimizer state.
+
+For an existing run, keep its original optimizer and allocation. The
+earlier [pretraining](pretrain_adamw.py), [SFT](sft_adamw.py) and
+[MuonAdamW GRPO](grpo_muon_adamw.py) examples remain available.
+When switching optimizers, load model weights only in a fresh output
+directory. Full-state resume requires a matching optimizer.
 
 ```bash
 bash scripts/tools/launch_multinode.sh recipes/inkling2_mini/pretrain.py
@@ -29,8 +41,8 @@ revision with each run.
 ## Inspect the configuration on CPU
 
 Set `preview = ClusterConfig(nodes=..., gpus_per_node=...)` in the recipe
-to the allocation you want to check. The defaults describe one Grain rank
-or four logical GRPO GPUs. Importing the recipe builds the typed configuration
+to the allocation you want to check. All three previews use eight GPUs
+on one host. Importing the recipe builds the typed configuration
 without reading training data, initializing CUDA or launching workers.
 
 ```python
@@ -73,14 +85,18 @@ hf download nvidia/OpenMathInstruct-2 data/train_1M-00000-of-00003.parquet \
   --repo-type dataset --revision 469216e3f46f4dacf476b382e192485ea51a143e
 ```
 
-For pretraining, provide a JSONL corpus with a `text` field and enough
-inputs for the full schedule. For SFT, use one complete conversation per row.
+For pretraining, provide a local JSONL corpus with a `text` field and
+enough inputs for the full schedule. Set `initial_weights=None` to
+start from scratch. A frozen, randomly initialized vision encoder is
+unsuitable for image SFT. For SFT, use one complete conversation per
+Parquet row. For a text-only Parquet file, omit `resolution_policy`.
+An example text row looks like this.
 
 ```json
 {"messages":[{"role":"user","content":"What is 6 times 7?"},{"role":"assistant","content":"42"}]}
 ```
 
-For image conversations, replace the `streams` assignment in [sft.py](sft.py).
+The [SFT recipe](sft.py) already selects the image profile.
 
 ```python
 from titaninfra.config import ResolutionPolicy, StreamConfig
@@ -98,7 +114,7 @@ streams = [
 ]
 ```
 
-Use [Parquet or Lance with binary image blocks](../../docs/en/training.md).
+Use [Parquet with binary image blocks](../../docs/en/training.md).
 Inspect expanded image tokens, assistant labels and supervision weights.
 The SFT recipe freezes the vision encoder.
 
@@ -117,23 +133,24 @@ Enable host-wide cleanup only on dedicated workers.
   `NPROC_PER_NODE`, `GPUS_PER_NODE` and finally visible GPUs.
   The shard width is `LOCAL_WORLD_SIZE`. The replica count is
   `WORLD_SIZE // LOCAL_WORLD_SIZE`. EP divides the shard and expert count.
-  Three four-GPU pods give 12 data ranks, three replicas and EP4.
+  Use one eight-GPU pod with EP8 or two four-GPU pods with EP4.
+  The full-matrix optimizer checks the resolved mesh.
 - **Cluster allocation** comes from `PET_NNODES`, `PET_NODE_RANK` and
   `PET_MASTER_ADDR`, with `NNODES`, `NODE_RANK` and `MASTER_ADDR` as
   fallbacks. Pod-level `WORLD_SIZE` and `RANK` also work. For an elastic
   range such as `2:4`, supply a shared leader, a unique `JOB_ID` or
   `PET_RDZV_ID` and the same rendezvous port on every pod.
 - **GRPO** uses one controller on a single host. `--controller` lets
-  Monarch create the worker groups. Allocate an even number of GPUs.
+  Monarch create the worker groups. Allocate eight GPUs.
   `ColocatedGPUConfig(gpus=gpus, shared_gpu_memory_utilization=0.45)`
   shares each GPU between a trainer and a vLLM replica. The 45% target
   applies to vLLM. With `SyncConfig()`, replicas sleep before training
   and wake for weight updates. Keep `visual.*` on the server because
   the trainer publishes only language weights.
   Each pair of trainer ranks adds one prompt with four responses per step.
-  The EP degree is the greatest common divisor of the trainer count and
-  128 experts. Six ranks therefore use EP2. Check memory for the full
-  training and serving workload before choosing a smaller allocation.
+  The text recipe uses EP8. Image GRPO requires separate validation of
+  the Base tokenizer, rollout images and ordered routing. The current
+  Mini DistMuon recipe rejects image requests.
   The default `hard_math` pool contains eight distinct prompts.
   On eight GPUs the two updates consume all eight. Choose a larger dataset
   in `environment` for longer runs. Check for mixed rewards, eligible actions
@@ -179,10 +196,22 @@ For GRPO, set rollout recording under `logging.rl` and resource sampling
 under `logging.diagnostics.resources`. Use `config.resources` for GPU
 placement and runtime budgets.
 
-For a new Grain run, `global_batch_size=-1` uses one row per data rank.
-A restart reuses the saved token budget. Use a positive row count to
-compare different allocations at a fixed budget. For SFT, try
-`grain_trim_alignment=128` and compare labels, weights and executed slots.
+Both Grain recipes target `16 × 2048` input positions per update.
+Packing can change how many conversations fit. For one SFT epoch, set
+`repeat=1` on the stream, use `grain_end_policy="strict"` and omit
+`steps`. The cumulative planner derives the update count. Leave
+`grain_trim_alignment` unset for DistMuon.
+
+For a fixed sample order comparison, use a single finite message stream
+with `pack_strategy="no_pack"`, `repeat=1`, `shuffle=False` on the trainer,
+and the same strict cumulative settings. Omit `steps`. Eight DP ranks
+with two records each consume 16 examples per update. Check that the
+accepted count is divisible by 16 and start with a fresh cursor.
+For example, 1,392 records give 87 updates. Report this layout separately
+from [capacity packing](../../docs/en/data.md#elastic-grain-input-budgets).
+For Mini Base, the explicit `inkling2-base/geometry3k-shared-v3` profile
+supervises both original assistant blocks and EOS 199999. It requires
+a single image and does not enable Chat rendering or rollout parsing.
 
 To replay a specific Grain update in a fresh directory, set
 `initial_load_path` to a complete `checkpoints/step-N`,

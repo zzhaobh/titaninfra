@@ -128,7 +128,7 @@ Service contract pinned here:
 
 Responsibility boundary pinned here (no double commit):
 
-* ``TrainerService.publish_weights`` (``tests/rl/test_trainer_service.py``)
+* ``RLTrainerService.publish_weights`` (``tests/rl/test_trainer_service.py``)
   owns the ONE official weight-update transaction: HTTP metadata, NCCL
   rendezvous/transfer, and the server-side ``finish_weight_update(str(N))``
   labeling inside ``send_weights``. Its ``WeightPublishReceipt`` exists only
@@ -199,7 +199,7 @@ _PUBLIC_METHODS = frozenset(
 )
 
 # Weight-mutating calls the generator service must never make; the one
-# official send_weights transaction lives inside TrainerService.publish_weights.
+# official send_weights transaction lives inside RLTrainerService.publish_weights.
 _FORBIDDEN_WEIGHT_CALLS = frozenset(
     {"init_transfer_engine", "start_update", "update_weights", "finish_update", "reset_weights", "compare"}
 )
@@ -224,7 +224,7 @@ def _completion(request_id: str, policy_version: int) -> Completion:
 
 
 def _receipt(version: int) -> SimpleNamespace:
-    """Duck-typed stand-in for TrainerService's frozen WeightPublishReceipt."""
+    """Duck-typed stand-in for RLTrainerService's frozen WeightPublishReceipt."""
     return SimpleNamespace(
         policy_version=version,
         weight_version="default" if version == 0 else str(version),
@@ -471,7 +471,7 @@ def test_public_surface_matches_the_controller_seam_without_finish_update():
         if not name.startswith("_") and inspect.iscoroutinefunction(member)
     }
     assert actual == _PUBLIC_METHODS
-    # The update lifecycle belongs to TrainerService.publish_weights'
+    # The update lifecycle belongs to RLTrainerService.publish_weights'
     # single official send_weights transaction; exposing it here would
     # invite a second finish_weight_update = double commit.
     for banned in _FORBIDDEN_WEIGHT_CALLS:
@@ -1015,7 +1015,7 @@ def test_verify_never_sends_weight_updates_no_double_commit():
     names = {call[0] for call in fakes.weight.calls}
     assert names.isdisjoint(_FORBIDDEN_WEIGHT_CALLS), (
         "the generator service must leave the update lifecycle to "
-        f"TrainerService.publish_weights' single send_weights: {names & _FORBIDDEN_WEIGHT_CALLS}"
+        f"RLTrainerService.publish_weights' single send_weights: {names & _FORBIDDEN_WEIGHT_CALLS}"
     )
 
 
@@ -1665,7 +1665,7 @@ def test_real_verify_and_resume_and_probe_remote_case():
 
     Preconditions (run by the external GPU smoke harness in a later round):
     the locked native vLLM 0.35.0 server on a generator GPU disjoint from the trainer
-    mesh, the real TrainerService publishing v1 through the native
+    mesh, the real RLTrainerService publishing v1 through the native
     dense NCCL channel, and the pinned HF Kimi revision.
 
     Assertions (design doc §7.4, plan Task 4/5):

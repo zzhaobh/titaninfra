@@ -101,22 +101,30 @@ def test_rl_rejects_ordinary_embedding_noise_before_worker_start():
     assert recipe.train.neftune_noise_alpha is None
 
 
+@pytest.mark.parametrize("workers", [0, 2])
+def test_rl_rejects_removed_worker_request_in_recipes_and_edits(workers):
+    config = _make_config()
+    wire = config.model_dump(mode="json")
+    wire["train"]["num_workers"] = workers
+    with pytest.raises(ValidationError, match=r"Remove train\.num_workers"):
+        RLConfig.model_validate(wire)
+    with pytest.raises(ValidationError, match=r"Remove train\.num_workers"):
+        config.model_copy(update={"train": {"num_workers": workers}})
+    assert "num_workers" not in config.train.model_dump()
+
+
 @pytest.mark.parametrize("backend", [None, "in_memory"])
 def test_rl_uses_no_loader_workers_in_recipes_and_historical_exports(backend):
     config = _make_config()
-    assert config.train.num_workers == 0
-    with pytest.raises(ValidationError, match="num_workers=0"):
-        config.model_copy(update={"train": {"num_workers": 2}})
-    assert config.train.num_workers == 0
     old = config.model_dump(mode="json")
-    assert not {"data_loading", "data_backend"}.intersection(old["train"])
+    assert not {"data_loading", "data_backend", "num_workers"}.intersection(old["train"])
     old["train"].update(num_workers=1, persistent_workers=False, pin_memory=True)
     if backend is not None:
         old["train"]["data_backend"] = backend
     with pytest.raises(ValidationError, match="persistent_workers"):
         RLConfig.model_validate(old)
     restored = RLConfig.from_manifest(old)
-    assert restored.train.num_workers == 0
+    assert restored.train.model_dump() == config.train.model_dump()
     assert restored.train.receives_rollouts and not restored.train.uses_grain
     assert old["train"]["num_workers"] == 1
 
@@ -233,7 +241,7 @@ def test_rl_config_reuses_the_model_and_binds_a_separate_rollout_train_config():
     assert isinstance(config.train, TrainConfig)
     assert config.train.receives_rollouts and not config.train.uses_grain
     assert train.uses_grain and not train.receives_rollouts
-    assert (train.num_workers, config.train.num_workers) == (1, 0)
+    assert "num_workers" not in TrainConfig.model_fields
     assert train.model_fields_set == config.train.model_fields_set
     assert "data_loading" not in config.model_dump()["train"]
 
@@ -394,6 +402,55 @@ def test_dense_policy_does_not_inherit_kimi_expert_capture():
 def test_kimi_r3_rejects_an_explicit_topology_mismatch():
     with pytest.raises(ValueError, match="expert_replay topology"):
         _make_config(algorithm=_algorithm(expert_replay=ExpertReplayConfig(top_k=8)))
+
+
+@pytest.mark.parametrize("replay", [{}, {"enabled": True, "top_k": 6}, {"top_k": 4}])
+def test_kimi_policy_width_four_cannot_replay_six_routes(replay):
+    model = _model().model_copy(update={"moe_top_k": 4})
+    with pytest.raises(ValidationError, match=r"model\.moe_top_k=4.*model\.moe_top_k=6.*expert_replay\.top_k"):
+        _make_config(model=model, algorithm=_algorithm(expert_replay=replay))
+
+
+def test_kimi_replay_pin_survives_json_and_cannot_be_invalidated_by_an_edit():
+    partial = ExpertReplayConfig(top_k=6, record_artifacts=True)
+    assert json.loads(partial.model_dump_json()) == {"top_k": 6, "record_artifacts": True}
+    recipe = _make_config(
+        model=_model().model_copy(update={"moe_top_k": 6}),
+        algorithm=GRPOConfig.model_validate_json(_algorithm(expert_replay=partial).model_dump_json()),
+    )
+    restored = RLConfig.model_validate_json(recipe.model_dump_json())
+    spec = restored.algorithm.expert_replay
+    assert (spec.num_hidden_layers, spec.num_route_layers, spec.top_k, spec.num_experts) == (27, 27, 6, 64)
+    assert spec.enabled and spec.record_artifacts and restored.generator.enable_prefix_caching
+    with pytest.raises(ValidationError, match="model.moe_top_k=4"):
+        restored.model_copy(update={"model": {"moe_top_k": 4}})
+    assert restored.model.moe_top_k == 6
+
+
+def test_kimi_deepep_checks_the_resolved_switch_and_rejects_an_explicit_opt_out():
+    model = _model().model_copy(update={"ep": 2, "ep_backend": "deepep"})
+    recipe = _make_config(model=model)
+    assert recipe.algorithm.expert_replay.enabled and recipe.generator.enable_prefix_caching
+    with pytest.raises(ValidationError, match="DeepEP requires GRPO with ordered expert replay"):
+        _make_config(model=model, algorithm=_algorithm(expert_replay={"enabled": False}))
+
+
+@pytest.mark.parametrize("name,experts", [("kimi_k2_7/Kimi-VL-A3B", 64), ("qwen3/30B-A3B", 128)])
+def test_disabled_replay_cannot_hide_invalid_policy_ep(name, experts):
+    model = _model().model_copy(update={"name": name, "ep": 3})
+    with pytest.raises(ValidationError, match=rf"model.ep=3.*{experts} experts"):
+        _make_config(
+            model=model,
+            algorithm=_algorithm(expert_replay={"enabled": False, "num_experts": 63}),
+            resources=_resources(trainer_gpus=3),
+        )
+
+
+@pytest.mark.parametrize("name", ["kimi_vl/A3B", "inkling2_loop/debugmodel", "qwen3_5/122B-A10B"])
+def test_known_moe_dimensions_do_not_qualify_a_replay_worker(name):
+    model = _model().model_copy(update={"name": name})
+    with pytest.raises(ValueError, match="No verified R3 topology"):
+        ExpertReplayConfig().resolve_policy(model)
 
 
 def test_expert_replay_disabled_keeps_legacy_prefix_caching_default():

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 from titaninfra.config._pipeline import MINI_NUM_EXPERTS
 
+MINI_MAX_CONTEXT = 1_048_576
+
 
 @dataclass(kw_only=True, frozen=True)
 class Inkling2Loop:

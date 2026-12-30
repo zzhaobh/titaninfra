@@ -78,17 +78,20 @@ class Schedule(ConfigModel):
         probes = self.diagnostics
         moe = probes.moe_health
         save = self.checkpoint
+        # Local and reduced windows may end on different updates. Drain
+        # each on the last commit without arming an extra sampled probe.
+        last_window = final and self.enabled and moe.enabled and moe.mode == "window"
 
         def sampled(probe: ProbeConfig) -> bool:
             return self.enabled and probe.enabled and step % (probe.interval or probes.interval) == probe.offset
 
         return Due(
             metrics=self.enabled and self.metrics.enabled and step % self.metrics.interval == 0,
-            moe_health=sampled(moe),
+            moe_health=sampled(moe) or last_window,
             ep_reduce=self.enabled
             and moe.enabled
             and moe.ep_reduce_interval > 0
-            and step % moe.ep_reduce_interval == 0,
+            and (step % moe.ep_reduce_interval == 0 or last_window),
             sv_entropy=sampled(probes.sv_entropy),
             weight_norm=sampled(probes.weight_norm),
             checkpoint=save.enabled
@@ -134,6 +137,8 @@ def resolve_schedule(train: TrainConfig, *, effective: bool = True, rl: bool = F
     # RL historically emitted every committed update unless it had an explicit metrics schedule.
     interval = 1 if rl and log.metrics is None else _choose(metrics, train, "log_interval")
     metrics = metrics.model_copy(update={"enabled": active and metrics.enabled, "interval": interval})
+    if rl and effective and metrics.enabled and metrics.stream_loss:
+        raise ValueError("train.logging.metrics.stream_loss is only supported for pretraining, CPT and SFT")
     probes = log.diagnostics or PeriodicDiagnosticsConfig()
     independent = log.metrics is not None or log.diagnostics is not None
     moe = probes.moe_health
@@ -201,6 +206,12 @@ def validate_model_schedule(model: ModelConfig, train: TrainConfig) -> None:
     requested = getattr(getattr(train, "logging", None), "rl", None)
     if requested is not None and requested != RLDiagnosticsConfig():
         raise ValueError("train.logging.rl is only supported with RLConfig")
+
+    if plan.metrics.enabled and plan.metrics.stream_loss:
+        from titaninfra.monitoring.stream_loss import stream_loss_skip_reason
+
+        if reason := stream_loss_skip_reason(train, model):
+            raise ValueError(f"train.logging.metrics.stream_loss=True is unsupported. {reason}")
 
     probes = plan.diagnostics
     active = [name for name in ("moe_health", "sv_entropy", "weight_norm") if getattr(probes, name).enabled]

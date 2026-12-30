@@ -41,7 +41,6 @@ class TestCheckpointConfigMapping:
                 model_config=model_config,
                 ckpt_setup=ckpt_setup,
                 ckpt_dir="checkpoints",
-                build_quantization_config_fn=lambda mc: {},
             )
             return tt_config.checkpointer
         except ImportError:
@@ -100,7 +99,6 @@ class TestCheckpointConfigMapping:
                 model_config=make_test_model_config(name="qwen3/0.6B"),
                 ckpt_setup=ckpt_setup,
                 ckpt_dir="checkpoints",
-                build_quantization_config_fn=lambda mc: {},
             )
         except ImportError:
             pytest.skip("torchtitan not available")
@@ -130,7 +128,6 @@ class TestCheckpointConfigMapping:
                 model_config=make_test_model_config(name="qwen3/0.6B"),
                 ckpt_setup=ckpt_setup,
                 ckpt_dir="checkpoints",
-                build_quantization_config_fn=lambda mc: {},
             )
         except ImportError:
             pytest.skip("torchtitan not available")
@@ -140,12 +137,12 @@ class TestCheckpointConfigMapping:
     def test_lora_checkpoint_type_map_matches_native_upstream_contract(self):
         from torchtitan.components.checkpointer import CheckpointManager
 
+        from titaninfra.config import LoRAConfig
         from titaninfra.engine._pretrain_helpers import _build_lora_checkpoint_type_map
 
         model_config = make_test_model_config(
             name="qwen3/0.6B",
-            lora_rank=8,
-            lora_trainable_modules=["layers.0.attention"],
+            lora=LoRAConfig(rank=8, trainable_modules=["layers.0.attention"]),
         )
         type_map = _build_lora_checkpoint_type_map(model_config)
 

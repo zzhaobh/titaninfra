@@ -96,7 +96,8 @@ class WeightedCELoss(_AuxLossMixin):
             inner_loss_fn.loss_fn = WeightedCELoss(inner_loss_fn.loss_fn)
 
     def __call__(
-        self, pred, labels, global_loss_token_counts=None, loss_weights=None, block_type_ids=None, **loss_inputs
+        self, pred, labels, global_loss_token_counts=None, loss_weights=None, block_type_ids=None,
+        stream_ids=None, **loss_inputs,
     ):
         if self._chunked:
             # Native inner backwards finish the head before the router graph joins decoder backward.
@@ -104,12 +105,20 @@ class WeightedCELoss(_AuxLossMixin):
                 loss_inputs["loss_weights"] = loss_weights
             if block_type_ids is not None:
                 loss_inputs["block_type_ids"] = block_type_ids
+            if stream_ids is not None:
+                # TorchTitan chunks every tensor in loss_inputs along the label axis.
+                loss_inputs["stream_ids"] = stream_ids
             ce, metrics = self._inner(pred, labels, global_loss_token_counts, **loss_inputs)
             if self._aux_source is not None:
                 aux = self._aux_source.compute_microbatch_aux_loss()
                 ce = ce + _normalize_by_gvt(aux, global_loss_token_counts)
             return ce, metrics
-        if loss_weights is None:
+        window = None
+        if stream_ids is not None:
+            from titaninfra.monitoring.stream_loss import active_stream_window
+
+            window = active_stream_window()
+        if loss_weights is None and window is None:
             # Request the inner unnormalized sum so this wrapper can add aux
             # and perform normalization exactly once.
             inner_out = self._inner(pred, labels, None, **loss_inputs)
@@ -117,22 +126,34 @@ class WeightedCELoss(_AuxLossMixin):
             loss_sum = self._add_aux(raw_sum)
             return _normalize_by_gvt(loss_sum, global_loss_token_counts), {}
 
-        import torch.nn.functional as F
+        # Weighting and monitoring need the same per-token CE. Keep the model's
+        # compiled loss region and vocabulary sharding independent of logging.
+        from torchtitan.components.loss import cross_entropy_loss
 
-        per_token = F.cross_entropy(
-            pred.float(),
-            labels,
-            reduction="none",
-            ignore_index=-100,
+        per_token = cross_entropy_loss(
+            pred, labels, global_vocab_size=getattr(self._inner, "global_vocab_size", None), reduction="none"
         )
-        valid_mask = (labels != -100).to(per_token.dtype)
-        weighted = per_token * valid_mask * loss_weights
-        if block_type_ids is not None:
+        weighted = per_token
+        if loss_weights is not None:
+            valid_mask = (labels != -100).to(per_token.dtype)
+            weighted = per_token * valid_mask * loss_weights
+        metrics = {}
+        if window is not None and window.replay:
+            from titaninfra.monitoring.stream_loss import STREAM_SUMS, stream_sums
+
+            # Return a value for each replay. Capture and recomputation must not
+            # mutate the reporting window or retain graph-owned output storage.
+            metrics[STREAM_SUMS] = stream_sums(
+                stream_ids, per_token, weighted, labels, loss_weights, count=len(window.ids)
+            )
+        elif window is not None:
+            window.observe(stream_ids, per_token, weighted, labels, loss_weights)
+        if block_type_ids is not None and loss_weights is not None:
             from titaninfra.data.block_metrics import observe
 
-            observe(block_type_ids,per_token,weighted,labels,loss_weights)
+            observe(block_type_ids, per_token, weighted, labels, loss_weights)
         loss_sum = self._add_aux(weighted.sum())
-        return _normalize_by_gvt(loss_sum, global_loss_token_counts), {}
+        return _normalize_by_gvt(loss_sum, global_loss_token_counts), metrics
 
 
 def _block_type(block: Block) -> str:

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from transformers import PreTrainedTokenizerFast
 
+from titaninfra.data.sft import encoders
 from titaninfra.data.sft.dispatch import EmptyAssistantError, tokenize_sample
 from titaninfra.data.sft.encoders import get_encoder, register, unregister
 from titaninfra.data.sft.encoders.qwen3 import Qwen3Encoder
@@ -30,6 +31,38 @@ def alias():
         yield "probe_custom"
     finally:
         unregister("probe_custom")
+
+
+def test_supported_names_match_lazy_errors_without_importing_unknown_modules(alias, monkeypatch):
+    attempted = []
+    monkeypatch.setattr(encoders, "import_module", lambda module: attempted.append(module))
+    register(alias)(Qwen3Encoder)
+    names = encoders.list_encoders()
+    assert names == sorted(set(names))
+    assert {alias, "gemma4", "kimi_vl", "inkling2_loop", "deepseek_v4", "qwen3"} <= set(names)
+    with pytest.raises(ValueError, match="Unknown encoder") as error:
+        get_encoder("unregistered.submodule", None)
+    assert str(error.value).endswith(f"Available: {names!r}")
+    assert not attempted
+    unregister(alias)
+    assert alias not in encoders.list_encoders()
+
+
+def test_lazy_factory_is_resolved_once_for_capabilities_and_tokenization(tok, monkeypatch):
+    imports = []
+
+    def load(module):
+        imports.append(module)
+        register("probe_lazy")(Qwen3Encoder)
+
+    monkeypatch.setattr(encoders, "import_module", load)
+    monkeypatch.setitem(encoders._REGISTRY, "probe_lazy", None)
+    assert encoders.get_capabilities("probe_lazy") == encoders.get_capabilities("qwen3")
+    assert encoders.supervision_types("probe_lazy") == encoders.supervision_types("qwen3")
+    actual = tokenize_sample(sample(), tok, family="probe_lazy")
+    gold = tokenize_sample(sample(), tok, family="qwen3")
+    assert (actual.input_ids, actual.labels, actual.loss_weights) == (gold.input_ids, gold.labels, gold.loss_weights)
+    assert imports == [f"{encoders.__name__}.probe_lazy"]
 
 
 def test_empty_registered_blocks(tok, alias):

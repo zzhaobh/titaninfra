@@ -25,11 +25,11 @@ class BlockMetricsConfig(ConfigModel):
 
 
 class RolloutParityConfig(ConfigModel):
-    """Per-rank limits over a full packed step; bitwise ignores native limits."""
+    """Per-rank checks over a packed step. Report records native limits without gating finite differences."""
 
     model_config = ConfigDict(frozen=True, strict=True)
 
-    mode: Literal["off", "native", "bitwise"] = "off"
+    mode: Literal["off", "native", "bitwise", "report"] = "off"
     max_ulp: float = Field(default=1073741824.0, ge=0)
     max_mean_abs_diff: float = Field(default=0.05, ge=0)
     abs_tolerance: float = Field(default=0.1, ge=0)
@@ -151,12 +151,20 @@ class RLDiagnosticsConfig(ConfigModel):
         exclude_if=lambda enabled: not enabled,
         description="Request DSpark acceptance counters for each recorded generation.",
     )
+    rollout_lance: bool = Field(
+        default=False, strict=True, exclude_if=lambda enabled: not enabled,
+        description="Save replayable rollout turns, training masks and inline image payloads to a local Lance archive.",
+    )
+    rollout_lance_queue_size: int = Field(
+        default=8, strict=True, ge=1, exclude_if=lambda size: size == 8,
+        description="Maximum number of pending Lance draws. A full queue records a gap instead of blocking training.",
+    )
     rollout_parquet_prompt_mode: Literal["full", "delta"] = "full"
     rollout_parquet_queue_size: int = Field(default=8, strict=True, ge=1)
 
     @property
     def needs_rollout_groups(self) -> bool:
-        return self.record_rollouts or self.rollout_parquet
+        return self.record_rollouts or self.rollout_parquet or self.rollout_lance
 
     weight_ulp_sample_size: int = Field(default=1024, strict=True, ge=1)
     """Deterministic per-tensor sample budget for served-weight ULP metrics."""

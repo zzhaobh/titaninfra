@@ -112,6 +112,7 @@ def _step(rank, frozen, fail, bad_norm=None):
         weighted=False,
         pending=NS(rows=[]),
         planner=NS(refs=[]),
+        balanced_records=False,
         commit=Mock(),
     )
     flush = Mock()

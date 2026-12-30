@@ -22,7 +22,10 @@ _DEAD_EXPERT_THRESHOLD_FACTOR = 0.1
 
 
 def _resolve_tokens_buffer(moe) -> torch.Tensor:
-    """Resolve tokens_per_expert_E with fallback to the older field name."""
+    """The pinned router owns the buffer. Older MoE blocks stored it directly."""
+    current = getattr(getattr(moe, "router", None), "tokens_per_expert_E", None)
+    if current is not None:
+        return current
     buf = getattr(moe, "tokens_per_expert_E", None)
     if buf is None:
         buf = moe.tokens_per_expert
@@ -114,13 +117,21 @@ def route_assignment_metrics(counts: torch.Tensor, *, valid_tokens: int, top_k: 
 
 
 def _find_moe_layers(model_parts: list[nn.Module]) -> list[nn.Module]:
-    """Collect MoE submodules from moe_enabled transformer blocks."""
+    """Follow routed feed-forwards without registering a second hook on a shared router."""
     moe_layers: list[nn.Module] = []
+    seen = set()
     for model_part in model_parts:
-        layers = model_part.get_submodule("layers")
-        for block in layers.values():
-            if getattr(block, "moe_enabled", False):
-                moe_layers.append(block.moe)
+        for layers in (model_part.get_submodule("layers"), getattr(model_part, "mtp_layers", None)):
+            if layers is None:
+                continue
+            for block in layers.children():
+                moe = getattr(block, "feed_forward", None)
+                if not hasattr(moe, "router") and getattr(block, "moe_enabled", False):
+                    moe = block.moe
+                router = getattr(moe, "router", None)
+                if router is not None and id(router) not in seen:
+                    seen.add(id(router))
+                    moe_layers.append(moe)
     return moe_layers
 
 
@@ -174,9 +185,9 @@ class SupportsLocalRouteHealth(Protocol):
 class MoEHealthPlugin:
     """Monitor MoE load through router forward hooks.
 
-    Reconstruct token counts from top-k expert IDs rather than reusing the
-    optimizer's tokens_per_expert_E buffer. Dead experts use a sliding window
-    to avoid false alarms from a single step.
+    Observe the current dispatch. The optimizer may reset tokens_per_expert_E
+    before collection, or leave counts from earlier updates in frozen layers.
+    Dead experts use a sliding window to avoid false alarms from a single step.
     """
 
     def __init__(
@@ -193,7 +204,7 @@ class MoEHealthPlugin:
             raise ValueError("invalid MoE health mode")
         self.mode = mode
         self._candidate = None
-        self._active = False
+        self._active = mode is None
         self._windows: dict[str, _CountWindow] = {}
         self._local_routes: LocalRouteHealth | None = None
         if len(model_parts) == 1 and isinstance(model_parts[0], SupportsLocalRouteHealth):
@@ -230,11 +241,7 @@ class MoEHealthPlugin:
             self._counters.append(counter)
             self._load_history.append(collections.deque(maxlen=dead_window_size))
 
-            router = moe.router
-            if mode is None:
-                hook = router.register_forward_hook(self._make_router_hook(counter))
-            else:
-                hook = router.register_forward_hook(self._scheduled_hook(counter), with_kwargs=True)
+            hook = moe.router.register_forward_hook(self._make_router_hook(counter), with_kwargs=True)
             self._hooks.append(hook)
 
         if self._moe_layers:
@@ -243,33 +250,21 @@ class MoEHealthPlugin:
                 f"MoEHealthPlugin: 监控 {len(self._moe_layers)} 个 MoE 层, dead_window={dead_window_size}{ep_info}"
             )
 
-    def _make_router_hook(self, counter: torch.Tensor):
-        """Router forward hook: capture per-expert token counts."""
-
-        def hook_fn(module: nn.Module, input_tuple, output):
-            # Upstream routers return top-k scores, expert IDs, and full scores.
-            # Derive the count histogram with a top-k one-hot sum rather than
-            # relying on the optimizer-owned buffer.
-            topk_expert_ids_BLK = output[1]
-            scores_BLE = output[2]
-            routing_map_BLE = torch.zeros_like(scores_BLE, dtype=torch.bool).scatter_(-1, topk_expert_ids_BLK, True)
-            reduce_dims = tuple(range(routing_map_BLE.ndim - 1))
-            num_tokens_per_expert = routing_map_BLE.sum(dim=reduce_dims).detach().float()
-            if hasattr(num_tokens_per_expert, "to_local"):
-                num_tokens_per_expert = num_tokens_per_expert.to_local()
-            counter.add_(num_tokens_per_expert)
-
-        return hook_fn
-
     @property
     def has_moe(self) -> bool:
         return self._local_routes is not None or bool(self._moe_layers)
 
-    def _scheduled_hook(self, counter):
-        import torch_remat as remat
+    def _make_router_hook(self, counter: torch.Tensor):
+        # Standalone eager probes can run without TorchTitan installed.
+        if self.mode is not None or self._has_ac:
+            import torch_remat as remat
+        else:
+            remat = None
 
         def observe(module, args, kwargs, output):
-            if not self._active or not module.training or not torch.is_grad_enabled() or remat.is_recomputing():
+            if not self._active or not module.training or not torch.is_grad_enabled():
+                return
+            if remat is not None and remat.is_recomputing():
                 return
             ids = output[1]
             mask = kwargs.get("padding_mask_T")
@@ -277,7 +272,24 @@ class MoEHealthPlugin:
                 ids = ids.to_local()
             if hasattr(mask, "to_local"):
                 mask = mask.to_local()
-            self._count_routes(counter, ids, mask)
+            if mask is not None and (mask.dtype != torch.bool or mask.shape != ids.shape[:-1]):
+                raise ValueError("MoE router padding mask mismatch")
+            if self.mode is not None:
+                # Scheduled health counts every selected slot, including repeated IDs.
+                self._count_routes(counter, ids, mask)
+                return
+
+            # Standalone health counts one dispatch per token/expert pair.
+            # Native routers already return this boolean map. Earlier routers
+            # returned full scores, so only those need to reconstruct the map.
+            dispatch = output[2]
+            if hasattr(dispatch, "to_local"):
+                dispatch = dispatch.to_local()
+            if dispatch.dtype != torch.bool:
+                dispatch = torch.zeros_like(dispatch, dtype=torch.bool).scatter_(-1, ids, True)
+            if mask is not None:
+                dispatch = dispatch & ~mask.unsqueeze(-1)
+            counter.add_(dispatch.sum(dim=tuple(range(dispatch.ndim - 1))))
 
         return observe
 
@@ -288,8 +300,6 @@ class MoEHealthPlugin:
         if mask is None:
             weights = torch.ones_like(ids, dtype=torch.int64)
         else:
-            if mask.dtype != torch.bool or mask.shape != ids.shape[:-1]:
-                raise ValueError("MoE router padding mask mismatch")
             weights = (~mask).to(torch.int64).unsqueeze(-1).expand_as(ids)
             ids = ids.masked_fill(mask.unsqueeze(-1), 0)
         counter.scatter_add_(0, ids.reshape(-1).long(), weights.reshape(-1))
@@ -327,21 +337,18 @@ class MoEHealthPlugin:
         metrics = {}
         destinations = [("moe_local" if self._local_routes is not None else "moe", local_due)]
         if self._loss_pg is not None:
-            destinations.append(("moe_global", global_due))
+            # A failed reduction must not advance the local dead-expert history.
+            destinations.insert(0, ("moe_global", global_due))
         for prefix, due in destinations:
-            if self.mode == "sample" and not due:
-                continue
-            if prefix in self._windows:
-                window = self._windows[prefix]
-                window.counts.add_(counts)
-                window.updates += 1
-            else:
-                # An in-place global reduction must never mutate a partial local window.
-                window = _CountWindow(step, counts.clone() if prefix == "moe_global" else counts)
-                self._windows[prefix] = window
             if not due:
                 continue
-            del self._windows[prefix]
+            # Reduce and validate a private snapshot. The collective writes in
+            # place, and a model-specific summary can reject inconsistent visits.
+            previous = self._windows.get(prefix)
+            if previous is None:
+                window = _CountWindow(step, counts.clone() if prefix == "moe_global" else counts)
+            else:
+                window = _CountWindow(previous.first, previous.counts + counts, previous.updates + 1)
             if prefix == "moe_global" and not self._reduce_to_loss_owner(window.counts):
                 continue
             snapshot = window.counts.cpu()
@@ -350,17 +357,19 @@ class MoEHealthPlugin:
                 assignments = self._local_routes.valid_assignments(snapshot)
             else:
                 assignments = int(snapshot.sum())
-                values = snapshot.double()
-                health = _compute_layer_load_metrics(list(values), values.shape[1])
-                if health is not None:
-                    metrics.update(health.to_dict(prefix))
-                    if prefix == "moe":
-                        for i, row in enumerate(values):
-                            if row.sum() > 0:
-                                metrics[f"moe/layer_{i}/expert_load_cv"] = (row.std() / row.mean()).item()
-                                self._load_history[i].append(row / row.sum())
-                        metrics["moe/dead_expert_ratio"] = self._sliding_window_dead_ratio(values.shape[1])
+                metrics.update(self._load_metrics(list(snapshot.double()), prefix))
             metrics.update(window.coverage(prefix, step, assignments))
+
+        if self.mode == "window":
+            for prefix, due in destinations:
+                if due:
+                    self._windows.pop(prefix, None)
+                elif prefix in self._windows:
+                    window = self._windows[prefix]
+                    window.counts.add_(counts)
+                    window.updates += 1
+                else:
+                    self._windows[prefix] = _CountWindow(step, counts.clone() if prefix == "moe_global" else counts)
         return metrics
 
     def _reduce_to_loss_owner(self, counts: torch.Tensor) -> bool:
@@ -375,21 +384,13 @@ class MoEHealthPlugin:
         if step % self._ep_reduce_interval != 0:
             return {}
 
-        stacked = torch.stack([c.clone() for c in self._counters])
-        if self._has_ac:
-            stacked = stacked / 2.0
+        # stack owns its storage. Reduction cannot mutate the local counters.
+        stacked = torch.stack(self._counters)
 
         if not self._reduce_to_loss_owner(stacked):
             return {}
 
-        metrics: dict[str, Any] = {}
-        num_experts = stacked.shape[1]
-
-        layer_metrics = _compute_layer_load_metrics(list(stacked), num_experts)
-        if layer_metrics is not None:
-            metrics.update(layer_metrics.to_dict("moe_global"))
-
-        return metrics
+        return self._load_metrics(list(stacked.cpu()), "moe_global")
 
     def _sliding_window_dead_ratio(self, num_experts: int) -> float | None:
         """Return the sliding-window dead-expert ratio when history exists."""
@@ -403,29 +404,30 @@ class MoEHealthPlugin:
                 total_experts += window_avg.shape[0]
         return dead_count / total_experts if total_experts > 0 else None
 
-    def _collect_per_layer_counts(self, metrics: dict[str, Any]) -> list[torch.Tensor]:
-        """Emit per-layer metrics and return cloned per-layer counts."""
-        all_counts: list[torch.Tensor] = []
-        for i, counter in enumerate(self._counters):
-            tpe = counter.clone()
-            if self._has_ac:
-                tpe = tpe / 2.0
+    def _load_metrics(self, rows: list[torch.Tensor], prefix: str) -> dict[str, Any]:
+        """Summarize CPU counts. An empty dispatch carries no evidence of dead experts."""
+        num_experts = rows[0].numel()
+        health = _compute_layer_load_metrics(rows, num_experts)
+        if health is None:
+            return {}
+        metrics = health.to_dict(prefix)
+        if prefix == "moe_global":
+            return metrics
 
-            total = tpe.sum()
-            p = tpe / total if total > 0 else tpe
-
-            mean_val = tpe.mean()
-            if mean_val > 0:
-                cv = tpe.std() / mean_val
-                metrics[f"moe/layer_{i}/expert_load_cv"] = cv.item()
-
-            hist = _try_wandb_histogram(p)
-            if hist is not None:
-                metrics[f"moe/layer_{i}/expert_load_hist"] = hist
-
-            self._load_history[i].append(p.cpu())
-            all_counts.append(tpe)
-        return all_counts
+        for i, row in enumerate(rows):
+            total = row.sum()
+            if total == 0:
+                continue
+            metrics[f"moe/layer_{i}/expert_load_cv"] = (row.std() / row.mean()).item()
+            fractions = row / total
+            self._load_history[i].append(fractions)
+            if self.mode is None:
+                hist = _try_wandb_histogram(fractions)
+                if hist is not None:
+                    metrics[f"moe/layer_{i}/expert_load_hist"] = hist
+        if (dead_ratio := self._sliding_window_dead_ratio(num_experts)) is not None:
+            metrics["moe/dead_expert_ratio"] = dead_ratio
+        return metrics
 
     def collect(self, step: int, trainer: Any) -> dict[str, Any]:  # noqa: ARG002
         if self.mode is not None:
@@ -435,28 +437,9 @@ class MoEHealthPlugin:
         if not self._moe_layers:
             return {}
 
-        metrics: dict[str, Any] = {}
-        num_experts = self._counters[0].shape[0] if self._counters else 1
-
-        all_counts = self._collect_per_layer_counts(metrics)
-
-        # Aggregate metrics across layers.
-        layer_metrics = _compute_layer_load_metrics(all_counts, num_experts)
-        if layer_metrics is not None:
-            # Use per-step CV/utilization/imbalance; dead ratio is computed
-            # separately from the sliding window.
-            step_dict = layer_metrics.to_dict("moe")
-            del step_dict["moe/dead_expert_ratio"]
-            metrics.update(step_dict)
-
-        # Dead-expert ratio uses the sliding window, not a single step.
-        dead_ratio = self._sliding_window_dead_ratio(num_experts)
-        if dead_ratio is not None:
-            metrics["moe/dead_expert_ratio"] = dead_ratio
-
-        # Add optional periodic global metrics.
-        global_metrics = self._maybe_reduce_global(step)
-        metrics.update(global_metrics)
+        # An empty rank still participates before any optional local histogram work.
+        metrics = self._maybe_reduce_global(step)
+        metrics.update(self._load_metrics([counter.cpu() for counter in self._counters], "moe"))
 
         for counter in self._counters:
             counter.zero_()

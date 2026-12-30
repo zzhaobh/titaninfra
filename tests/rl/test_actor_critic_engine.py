@@ -885,11 +885,11 @@ def test_chunked_actor_critic_wrapper_rejects_a_frozen_decoder_with_a_trainable_
 
 
 def test_real_engine_class_composes_the_mixin_with_titaninfra_engine():
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.services.actor_critic.engine import ActorCriticTrainingEngine
 
     assert issubclass(ActorCriticTrainingEngine, ActorCriticEngineMixin)
-    assert issubclass(ActorCriticTrainingEngine, TitanInfraTrainingEngine)
+    assert issubclass(ActorCriticTrainingEngine, TrainingEngine)
 
 
 def test_engine_module_wires_the_real_fsdp_helpers():
@@ -1361,7 +1361,7 @@ def test_combined_mixin_rejects_pipeline_and_context_parallelism():
 
 
 def test_real_combined_engine_class_composes_both_mixins():
-    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    from titaninfra.engine.train_step import TrainingEngine
     from titaninfra.rl.expert_replay.engine import ExpertReplayEngineMixin
     from titaninfra.rl.services.actor_critic.engine import (
         ActorCriticEngineMixin,
@@ -1374,7 +1374,7 @@ def test_real_combined_engine_class_composes_both_mixins():
     assert issubclass(
         ActorCriticExpertReplayTrainingEngine, ActorCriticExpertReplayEngineMixin
     )
-    assert issubclass(ActorCriticExpertReplayTrainingEngine, TitanInfraTrainingEngine)
+    assert issubclass(ActorCriticExpertReplayTrainingEngine, TrainingEngine)
 
 
 def test_three_turn_artifact_chain_flows_from_bridge_to_packing_to_engine():

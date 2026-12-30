@@ -109,8 +109,8 @@ def main():
     )
     parser.add_argument("--seq-len", required=True, type=int)
     parser.add_argument("--data-type", choices=["text", "messages"], default="text")
-    parser.add_argument("--vision", action="store_true", help="use Mini vision-sft resolution for messages")
-    parser.add_argument("--image-budget", help="Mini image budget JSON object, requires --vision")
+    parser.add_argument("--vision", action="store_true", help="use native Mini or Kimi-VL image messages")
+    parser.add_argument("--image-budget", help="image budget JSON object, requires --vision")
     parser.add_argument("--image-budget-audit", type=Path, help="new JSONL of accepted image document decisions")
     parser.add_argument("--stream-id")
     parser.add_argument("--split")
@@ -133,18 +133,21 @@ def main():
     messages = args["data_type"] == "messages"
     mini = args["family"] == "inkling2_loop"
     if args.pop("vision"):
-        if not mini or not messages:
-            parser.error("--vision requires --family inkling2_loop --data-type messages")
-        args["resolution_policy"] = ResolutionPolicy(min_pixels=1)
+        if not messages or args["family"] not in ("inkling2_loop", "kimi_vl", THINKING_2506):
+            parser.error("--vision requires Mini or Kimi-VL with --data-type messages")
+        args["resolution_policy"] = ResolutionPolicy(min_pixels=1) if mini else ResolutionPolicy()
+        if not mini and args["sft_mask_mode"] is None:
+            args["sft_mask_mode"] = "manual"
     raw_budget = args.pop("image_budget")
     audit_path = args.pop("image_budget_audit")
     if raw_budget is not None:
         if "resolution_policy" not in args:
             parser.error("--image-budget requires --vision")
-        from titaninfra.config import Inkling2ImageBudgetConfig
+        from titaninfra.config import ImageBudgetConfig, Inkling2ImageBudgetConfig
 
         try:
-            args["image_budget"] = Inkling2ImageBudgetConfig.model_validate_json(raw_budget)
+            cls = Inkling2ImageBudgetConfig if mini else ImageBudgetConfig
+            args["image_budget"] = cls.model_validate_json(raw_budget)
         except ValueError as exc:
             parser.error(f"invalid --image-budget: {exc}")
     elif audit_path is not None:
@@ -173,8 +176,8 @@ def main():
             parser.error("SFT options require messages")
         args["add_bos_eos"] = not no_markers
     if mini:
+        from titaninfra.data.grain_processors import Processor
         from titaninfra.data.inkling2_tokenizer import MiniText, validate_mini_tokenizer
-        from titaninfra.engine.grain import Processor
 
         for name in ("tokenizer.json", "tokenizer_config.json"):
             if not (root / name).is_file():
@@ -189,7 +192,7 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
     elif args["family"] in ("qwen2_5", "qwen3"):
-        from titaninfra.engine.grain import Processor
+        from titaninfra.data.grain_processors import Processor
 
         try:
             processor = Processor(str(root), messages, args["family"], add_bos_eos=not no_markers)()

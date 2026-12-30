@@ -1,12 +1,13 @@
 """Exercise the tutorial through public entry points without launching workers."""
 
+import json
+import os
 import runpy
 from pathlib import Path
 
 import pytest
 
 from tests.grain_train_support import recipe
-from titaninfra import Trainer
 from titaninfra.config import StreamConfig, TrainConfig
 from titaninfra.config.data import validate_scheduling_combination
 
@@ -24,47 +25,117 @@ def test_loader_name_and_recipe_round_trip(loading):
         config.model_copy(update={"data_loading": "torch"})
 
 
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+def test_supervision_is_not_a_recipe_mix_unit(loading):
+    train = recipe(data_loading=loading, steps=2)
+    with pytest.raises(ValueError, match="loss_tokens.*row"):
+        train.model_copy(update={"mix_unit": "loss_tokens"})
+    with pytest.raises(ValueError, match="loss_tokens.*row"):
+        recipe(data_loading=loading, steps=2, mix_unit="loss_tokens")
+
+
 def test_unknown_optimizer_does_not_fall_back_to_adamw():
     with pytest.raises(ValueError, match="optimizer"):
-        recipe(data_loading="full_preload", optimizer={"name": "Adam"})
+        recipe(optimizer={"name": "Adam"})
     with pytest.raises(ValueError, match="optimizer"):
-        recipe(data_loading="full_preload").model_copy(update={"optimizer": {"name": "Adam"}})
+        recipe().model_copy(update={"optimizer": {"name": "Adam"}})
 
 
-def test_full_preload_choose_does_not_silently_run_default_steps():
-    stream = StreamConfig(local="train", family="kimi_vl", tokenizer_name="kimi_vl", choose=4)
-    validate_scheduling_combination([stream], recipe())
-    with pytest.raises(ValueError, match="explicit steps"):
-        validate_scheduling_combination([stream], recipe(data_loading="full_preload"))
-    validate_scheduling_combination([stream], recipe(data_loading="full_preload", steps=2))
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+@pytest.mark.parametrize("quota", [{"choose": 4}, {"repeat": 1.5}])
+def test_finite_steps_preserve_request_until_packing(loading, quota):
+    from titaninfra.config.train import resolve_lr_schedule
+
+    stream = StreamConfig(local="train", family="kimi_vl", tokenizer_name="kimi_vl", **quota)
+    train = recipe(data_loading=loading, scheduler={"warmup_ratio": 0.25})
+    restored = TrainConfig.model_validate_json(train.model_dump_json())
+    validate_scheduling_combination([stream], restored)
+    assert "steps" not in restored.model_fields_set
+    assert resolve_lr_schedule(restored, main_steps=12)["warmup_steps"] == 3
+
+    # An explicit count, even the scalar default, must survive until the loader
+    # can check the packed horizon or identify a historical cursor.
+    explicit = train.model_copy(update={"steps": train.steps})
+    restored = TrainConfig.model_validate_json(explicit.model_dump_json())
+    validate_scheduling_combination([stream], restored)
+    assert "steps" in restored.model_fields_set
+    assert restored.steps == train.steps
 
 
-def test_default_grain_reports_kimi_loader_before_launch():
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+@pytest.mark.parametrize("mix", [{}, {"proportion": 1.0}])
+def test_unbounded_streams_still_require_explicit_steps(loading, mix):
+    stream = StreamConfig(local="train", family="kimi_vl", tokenizer_name="kimi_vl", **mix)
+    with pytest.raises(ValueError, match="proportion.*steps"):
+        validate_scheduling_combination([stream], recipe(data_loading=loading))
+    validate_scheduling_combination([stream], recipe(data_loading=loading, steps=2))
+
+
+def test_grain_rejects_incompatible_kimi_router_before_opening_streams():
+    from titaninfra.config._grain import validate_grain_decoder
+
     scope = runpy.run_path(str(SCRIPTS / "train_pretrain.py"))
-    with pytest.raises(ValueError, match="data_loading='full_preload'"):
-        Trainer(model=scope["model"], train=recipe(steps=2), streams=scope["streams"])
+    model, train = scope["model"], scope["train"]
+    assert validate_grain_decoder(model, train, world_size=4) == "kimi_vl"
+    with pytest.raises(ValueError, match="native router"):
+        validate_grain_decoder(model.model_copy(update={"moe_top_k": 4}), train, world_size=4)
 
 
 @pytest.mark.parametrize(("stage", "rows"), [("pretrain", 4), ("sft", 4), ("cpt", 8)])
 def test_tutorial_builds_trainer_configuration(monkeypatch, tmp_path, stage, rows):
-    from titaninfra.data.token_dataloader import TokenTextDataLoader
-    from titaninfra.engine import train_step
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from titaninfra import OfflineTrainer
+    from titaninfra.checkpointing import grain as checkpointing
+    from titaninfra.data import grain_startup
+    from titaninfra.data.grain_loader import GrainLoader
+    from titaninfra.engine import grain
     from titaninfra.engine._pretrain_helpers import _adamw_shared_kwargs, _layer_lr_adamw_groups
     from titaninfra.monitoring.lifecycle import resolve_lifecycle
 
     class ConfigReady(Exception):
         pass
 
-    def capture(config):
-        assert isinstance(config.dataloader, TokenTextDataLoader.Config)
-        assert config.training.num_tokens_per_train_step == rows * train.seq_len
+    def capture(config, *args, **kwargs):
+        dl = config.dataloader
+        assert isinstance(dl, GrainLoader.Config)
+        assert dl.global_batch_size == rows and dl.steps == train.steps
+        assert dl.budget_policy == ("exact" if stage == "pretrain" else "cumulative")
+        assert dl.weighted == (stage != "pretrain")
+        assert dl.pinned and len(dl.pinned) == len(streams)
+        assert config.training.num_tokens_per_train_step == -1
+        assert config.training.num_tokens_per_microbatch_per_dp_rank == train.seq_len
         assert config.precision.dtype == "float32"
         assert config.precision.param_dtype == "bfloat16"
         raise ConfigReady
 
-    monkeypatch.setattr(train_step, "TitanInfraTrainer", capture)
+    # Construct the real per-rank loader on one CPU without a four-process rendezvous.
+    resolve = grain_startup.resolve_sources
+    monkeypatch.setattr(checkpointing, "discover", lambda choose: choose())
+    monkeypatch.setattr(grain_startup, "resolve_sources", lambda cfg, opener, **kw: resolve(cfg, opener))
+    monkeypatch.setattr(grain, "build", capture)
     scope = runpy.run_path(str(SCRIPTS / f"train_{stage}.py"))
-    train = scope["train"].model_copy(update={"dump_folder": str(tmp_path)})
+    assets = os.environ.get("KIMI_VL_TOKENIZER_DIR")
+    if not assets:
+        pytest.skip("set KIMI_VL_TOKENIZER_DIR to exercise the tutorial with native assets")
+    train = scope["train"].model_copy(update={"dump_folder": str(tmp_path / "run"), "tokenizer_path": assets})
+    streams = []
+    for stream in scope["streams"]:
+        path = tmp_path / Path(stream.local).name
+        row = {"id": stream.stream_id}
+        if stream.data_type == "text":
+            row["text"] = "A packed document."
+        else:
+            row["messages"] = [
+                {"role": role, "blocks": [{"type": "text", "text": text}]}
+                for role, text in (("user", "Two plus two?"), ("assistant", "Four."))
+            ]
+        if path.suffix == ".parquet":
+            pq.write_table(pa.Table.from_pylist([row]), path)
+        else:
+            path.write_text(json.dumps(row) + "\n")
+        streams.append(stream.model_copy(update={"local": str(path)}))
     # Claim the run once as the launcher would, then build rank 0 of a four-rank job.
     for key in ("TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT", "TITANINFRA_RUN_IDENTITY"):
         monkeypatch.delenv(key, raising=False)
@@ -73,8 +144,8 @@ def test_tutorial_builds_trainer_configuration(monkeypatch, tmp_path, stage, row
     identity = resolve_lifecycle(train, inferred_task=stage)
     monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
     monkeypatch.setenv("WORLD_SIZE", "4")
-    assert train.data_loading == "full_preload"
-    assert not train.uses_grain and not train.receives_rollouts and train.num_workers == 0
+    assert "data_loading" not in train.model_fields_set
+    assert train.uses_grain and not train.receives_rollouts
     if stage == "sft":
         from torch import nn
 
@@ -98,7 +169,7 @@ def test_tutorial_builds_trainer_configuration(monkeypatch, tmp_path, stage, row
             "vision_encoder.layers.0.weight",
         }
     with pytest.raises(ConfigReady):
-        Trainer(model=scope["model"], train=train, streams=scope["streams"])
+        OfflineTrainer(model=scope["model"], train=train, streams=streams).run()
 
 
 @pytest.mark.parametrize("stage", ["grpo", "ppo"])
@@ -109,7 +180,7 @@ def test_rl_inputs_use_the_environment(stage):
     assert "data_loading" not in scope["train"].model_fields_set
     config = scope["config"]
     assert config.train.receives_rollouts and not config.train.uses_grain
-    assert config.train.num_workers == 0
+    assert "num_workers" not in config.train.model_dump()
     assert config.environment.dataset
     if stage == "grpo":
         assert config.environment.rollout_fn == "examples.rl.math_env:rollout"

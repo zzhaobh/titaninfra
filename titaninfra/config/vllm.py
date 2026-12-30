@@ -12,7 +12,15 @@ import json
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from titaninfra.config._base import ConfigModel
 from titaninfra.config.repetition import RepetitionDetectionConfig
@@ -81,6 +89,42 @@ class StructuredOutputConfig(ConfigModel):
         if self.disable_additional_properties:
             params["disable_additional_properties"] = True
         return params
+
+
+class SpeculativeDecodingConfig(ConfigModel):
+    """Opt into speculation independently of prediction-head or draft training.
+
+    A static Mini draft comes from the verified factory snapshot even when a
+    separate draft trains. Online publication requires an updating decoder
+    and full target verification. Omit this request to disable speculation.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source: Literal["static", "online"] = "static"
+    method: Literal["mtp", "dspark"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    verify_cap: int | None = Field(default=None, strict=True, ge=1, le=7, exclude_if=lambda value: value is None)
+    joint_verification: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    warm_target_pair_sha256: str | None = Field(
+        default=None,
+        strict=True,
+        pattern=r"^[0-9a-f]{64}$",
+        exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def _require_online_publication(self) -> SpeculativeDecodingConfig:
+        if self.source != "online" and (self.joint_verification or self.warm_target_pair_sha256 is not None):
+            raise ValueError("joint_verification and warm_target_pair_sha256 require source='online'")
+        return self
+
+
+_LEGACY_SPECULATIVE_FIELDS = (
+    "inkling2_dspark",
+    "inkling2_dspark_verify_cap",
+    "inkling2_joint_verification",
+    "inkling2_warm_target_pair_sha256",
+)
 
 
 class _GeneratorSettings(ConfigModel):
@@ -206,6 +250,12 @@ class _GeneratorSettings(ConfigModel):
             "RLConfig enables this for routed-expert replay when omitted. Explicit false conflicts with R3. "
             "Managed RL invalidates the cache at a weight commit."
         ),
+    )
+
+    speculative: SpeculativeDecodingConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Opt into a verified vLLM draft. Omission keeps ordinary target-only decoding.",
     )
 
     inkling2_dspark: Literal["factory", "online"] | None = Field(
@@ -340,6 +390,44 @@ class _GeneratorSettings(ConfigModel):
                 f"generator.max_num_batched_tokens={self.max_num_batched_tokens} must cover "
                 f"the effective per-replica generator.max_num_seqs={slots}"
             )
+
+    @model_validator(mode="after")
+    def _resolve_speculation(self) -> _GeneratorSettings:
+        """Bind the sole qualified worker path before placement and publication checks."""
+        if "speculative" in self.model_fields_set:
+            conflicts = self.model_fields_set.intersection(_LEGACY_SPECULATIVE_FIELDS)
+            if conflicts:
+                raise ValueError(f"generator.speculative conflicts with legacy fields {sorted(conflicts)}")
+        request = self.speculative
+        if request is None:
+            return self
+        if request.method == "mtp":
+            raise ValueError("generator.speculative method='mtp' has no verified vLLM worker")
+        # RLConfig still verifies the Mini layout, R3 and the update contract.
+        # These mirrors must never become independent inputs on a validated edit.
+        object.__setattr__(self, "inkling2_dspark", "factory" if request.source == "static" else "online")
+        object.__setattr__(self, "inkling2_dspark_verify_cap", request.verify_cap)
+        object.__setattr__(self, "inkling2_joint_verification", request.joint_verification)
+        object.__setattr__(self, "inkling2_warm_target_pair_sha256", request.warm_target_pair_sha256)
+        return self
+
+    def legacy_speculative_fields(self) -> dict[str, Any]:
+        """Project active worker settings for fingerprints written before typed requests."""
+        return {
+            name: value
+            for name in _LEGACY_SPECULATIVE_FIELDS
+            if (value := getattr(self, name)) is not None and value is not False
+        }
+
+    @model_serializer(mode="wrap")
+    def _serialize_generator(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        data = handler(self)
+        # The compile cache explicitly projects only worker settings by their
+        # original names. Full manifests retain exactly one request.
+        if self.speculative is not None and (info.include is None or "speculative" in info.include):
+            for name in _LEGACY_SPECULATIVE_FIELDS:
+                data.pop(name, None)
+        return data
 
     @model_validator(mode="after")
     def _validate_r3_cache_isolation(self):

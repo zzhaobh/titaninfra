@@ -71,13 +71,13 @@ class TestBatchValidator:
         return input_dict, labels
 
     def test_valid_packed_batch_passes(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict, labels = self._make_packed_batch()
         validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_position_overflow_detected(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict, labels = self._make_packed_batch()
         input_dict["positions"][0, 3] = self.SEQ_LEN
@@ -85,7 +85,7 @@ class TestBatchValidator:
             validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_non_contiguous_padding_detected(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -100,7 +100,7 @@ class TestBatchValidator:
             validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_padding_label_mismatch_detected(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -115,7 +115,7 @@ class TestBatchValidator:
             validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_padding_weight_mismatch_detected(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -128,21 +128,21 @@ class TestBatchValidator:
             validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_wrong_thinking_scale_detected(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict, labels = self._make_packed_batch(thinking_scale=0.3)
         with pytest.raises(AssertionError, match="fractional weights don't match thinking_scale"):
             validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN, thinking_scale=0.7)
 
     def test_no_positions_skips_position_checks(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {"input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long)}
         labels = torch.tensor([[self.IGNORE_INDEX, 10, 11, 12, 13, 14, 15, 16]])
         validate_sft_batch(1, input_dict, labels, seq_len=self.SEQ_LEN)
 
     def test_no_weights_skips_weight_checks(self):
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -153,7 +153,7 @@ class TestBatchValidator:
 
     def test_all_ignore_with_real_tokens_early_step_raises(self):
         """Real tokens present but all labels IGNORE_INDEX at step 1 → masking bug."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -165,7 +165,7 @@ class TestBatchValidator:
 
     def test_all_ignore_all_padding_early_step_warns(self):
         """All-padding batch (data exhaustion) at step 2 → warning, no raise."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -176,7 +176,7 @@ class TestBatchValidator:
 
     def test_all_ignore_real_tokens_step2_warns(self):
         """Real tokens + all IGNORE_INDEX at step 2 → packing boundary, no raise."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -196,7 +196,7 @@ class TestExpectedMarkersPerDoc:
 
     def test_two_complete_docs_both_have_markers(self):
         """2 complete docs in one row, both contain markers → pass."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_ids = torch.tensor([[self.MARKER_A, 1, 2, self.MARKER_B, 3, 4, self.MARKER_A, 5, 6, self.MARKER_B, 7, 8]])
         positions = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]])
@@ -207,7 +207,7 @@ class TestExpectedMarkersPerDoc:
 
     def test_short_fragment_skipped(self):
         """A 3-token doc fragment (< 4 tokens) is skipped by marker check."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         # Doc 1: 3 tokens (fragment, skipped), Doc 2: 5 tokens (checked), padding: 4
         input_ids = torch.tensor([[1, 2, 3, self.MARKER_A, 5, 6, self.MARKER_B, 7, 0, 0, 0, 0]])
@@ -220,7 +220,7 @@ class TestExpectedMarkersPerDoc:
 
     def test_missing_marker_in_complete_doc_raises(self):
         """A complete doc (>= 4 tokens) missing a marker → raises."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         # Single doc of 8 tokens, has MARKER_A but missing MARKER_B
         input_ids = torch.tensor([[self.MARKER_A, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0]])
@@ -234,7 +234,7 @@ class TestExpectedMarkersPerDoc:
 
     def test_no_positions_checks_whole_row(self):
         """Without positions, the entire row is treated as one doc."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_ids = torch.tensor([[self.MARKER_A, 1, 2, 3, 4, 5, 6, self.MARKER_B, 8, 9, 10, 11]])
         labels = torch.tensor([[self.IGNORE_INDEX, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]])
@@ -244,7 +244,7 @@ class TestExpectedMarkersPerDoc:
 
     def test_all_padding_row_skipped(self):
         """A row that is entirely padding is skipped (no marker check)."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_ids = torch.tensor([
             [self.MARKER_A, 1, 2, self.MARKER_B, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -272,7 +272,7 @@ class TestLabelsWeightsConsistency:
 
     def test_consistent_labels_weights_passes(self):
         """IGNORE_INDEX labels have weight=0 in valid region → pass."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -284,7 +284,7 @@ class TestLabelsWeightsConsistency:
 
     def test_nonzero_weight_at_ignore_label_raises(self):
         """IGNORE_INDEX label with non-zero weight in valid region → raises."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -298,7 +298,7 @@ class TestLabelsWeightsConsistency:
 
     def test_padding_region_not_checked_by_this_rule(self):
         """IGNORE_INDEX in padding (positions==-1) doesn't trigger this check."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -311,7 +311,7 @@ class TestLabelsWeightsConsistency:
 
     def test_thinking_scale_zero_weight_at_ignore_ok(self):
         """thinking_scale with weight=0 at IGNORE_INDEX positions → pass."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -330,7 +330,7 @@ class TestThinkingScaleMultiValue:
 
     def test_single_fractional_value_matches(self):
         """All fractional weights == thinking_scale → pass."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -342,7 +342,7 @@ class TestThinkingScaleMultiValue:
 
     def test_wrong_fractional_value_raises(self):
         """Fractional weights != thinking_scale → raises."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -355,7 +355,7 @@ class TestThinkingScaleMultiValue:
 
     def test_no_fractional_weights_passes(self):
         """Only 0.0 and 1.0 weights, no fractional → pass regardless of thinking_scale."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(1, self.SEQ_LEN, dtype=torch.long),
@@ -374,7 +374,7 @@ class TestPackingStrategyScenarios:
 
     def test_no_pack_single_doc_with_padding(self):
         """NO_PACK: single doc shorter than seq_len, padded with -1 positions."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.tensor([[10, 11, 12, 13, 14, 0, 0, 0]]),
@@ -387,7 +387,7 @@ class TestPackingStrategyScenarios:
 
     def test_full_sample_partial_fill(self):
         """FULL_SAMPLE: 1 complete doc + padding (doc preserved whole)."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.tensor([[10, 11, 12, 13, 14, 15, 0, 0]]),
@@ -400,7 +400,7 @@ class TestPackingStrategyScenarios:
 
     def test_hard_truncate_no_padding(self):
         """HARD_TRUNCATE: row fully packed (no -1 padding), docs may be split."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.tensor([[10, 11, 12, 13, 20, 21, 22, 23]]),
@@ -412,7 +412,7 @@ class TestPackingStrategyScenarios:
 
     def test_multi_batch_mixed_fill(self):
         """B=2: row 0 fully packed, row 1 has padding → both valid."""
-        from titaninfra.eval.pretrain_checks import validate_sft_batch
+        from titaninfra.diagnostics.training_checks import validate_sft_batch
 
         input_dict = {
             "input": torch.zeros(2, self.SEQ_LEN, dtype=torch.long),

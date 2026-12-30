@@ -23,9 +23,27 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.deepseek_v4.compressor import Compressor
 
 from titaninfra.models.deepseek_v4.sharding import compressor_sharding_config
+
+from ._compression import (
+    Compressor as Compressor,
+)
+from ._compression import (
+    Indexer as Indexer,
+)
+from ._compression import (
+    InnerIndexer as InnerIndexer,
+)
+from ._compression import (
+    SparseIndexerLoss as SparseIndexerLoss,
+)
+from ._compression import (
+    compressed_cu_seqlens as compressed_cu_seqlens,
+)
+from ._compression import (
+    compressed_gather_indices as compressed_gather_indices,
+)
 
 
 def _rope_cos_sin(

@@ -10,7 +10,7 @@ from pydantic import ConfigDict, Field
 from ._base import ConfigModel
 
 if TYPE_CHECKING:
-    from titaninfra.config import ModelConfig, RLConfig, TrainConfig
+    from titaninfra.config import ModelConfig, RLConfig, StreamConfig, TrainConfig
     from titaninfra.planning.plan import PreflightPlan
 
 
@@ -31,6 +31,7 @@ def preflight(
     cluster: ClusterConfig,
     model: ModelConfig | None = None,
     train: TrainConfig | None = None,
+    streams: list[StreamConfig] | None = None,
     rl: RLConfig | None = None,
     node_counts: Iterable[int] | None = None,
     saved_target: int | None = None,
@@ -42,7 +43,8 @@ def preflight(
 
     Supply either a model and train pair or one complete RL config. By default
     only `cluster.nodes` is checked. An explicit sweep tests exactly the supplied
-    sizes. Call `require_valid` before starting a job on a selected allocation.
+    sizes. Pass finite SFT streams to resolve an omitted input budget.
+    Call `require_valid` before starting a job on a selected allocation.
     """
     from titaninfra.planning.plan import build_plan
 
@@ -50,6 +52,7 @@ def preflight(
         cluster=cluster,
         model=model,
         train=train,
+        streams=streams,
         rl=rl,
         node_counts=node_counts,
         saved_target=saved_target,

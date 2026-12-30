@@ -5,9 +5,12 @@ import pytest
 import torch
 from PIL import Image
 
-from tests.sft.test_inkling2_loop import FAMILY, HISTORY, QA, TOOLS, native, oracle, roundtrip
+from tests.sft.test_inkling2_loop import FAMILY, HISTORY, QA, ROOT, TOOLS, native, oracle, roundtrip
 from tests.sft.test_inkling2_loop import hf as hf_fixture
 from titaninfra.config import ResolutionPolicy, StreamConfig
+from titaninfra.data.grain_documents import process_window
+from titaninfra.data.grain_sources import RawRow
+from titaninfra.data.inkling2_tokenizer import MiniInterleavedText
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens, preprocess_image, sft_images_of
 from titaninfra.data.multimodal.mm_collate import MMCollator
 from titaninfra.data.native_documents import _make_messages_doc_iter
@@ -32,6 +35,20 @@ def test_patches():
         pv[:, 0, 0], torch.tensor([[121, 144, 223], [91, 115, 194]] * 2)[[0, 1, 1, 0]] / 127.5 - 1
     )
     torch.testing.assert_close(pv[-1, -1, -1], torch.full((3,), -1 / 127.5 - 1))
+
+
+@pytest.mark.parametrize("alpha", [0, 127, 254, 255])
+def test_last_pixel_controls_checkerboard_blend(alpha):
+    color = (1, 42, 254)
+    source = Image.new("RGBA", (41, 41), (*color, 255))
+    source.putpixel((40, 40), (*color, alpha))
+    buf = io.BytesIO()
+    source.save(buf, "PNG")
+    patches, grid = preprocess_image(buf.getvalue(), family=FAMILY)
+    assert grid.tolist() == [1, 2, 2]
+    blended = [(channel * alpha + 204 * (255 - alpha) + 127) // 255 for channel in color]
+    expected = torch.tensor([color, blended, [-1] * 3], dtype=torch.float32)
+    assert torch.equal(patches[[0, 3, 3], 0, [0, 0, 1]], (expected - 127.5) / 127.5)
 
 
 def packed_inputs(packer):
@@ -97,29 +114,45 @@ def test_missing_and_truncated(hf):
     assert truncated.pixel_values is None and truncated.grid_thw is None
 
 
-def test_pretrain_images(hf):
-    from titaninfra.data.multimodal.decode_pool import ImageDecodePool
-    from titaninfra.data.multimodal.mm_doc_iter import _make_multimodal_pretrain_doc_iter
+def _pretrain_window(rows, tokenizer, seq_len):
+    config = StreamConfig(local="test", family=FAMILY, tokenizer_name=FAMILY, resolution_policy=ResolutionPolicy())
+    records = [RawRow("fixture", index, row) for index, row in enumerate(rows)]
+    return process_window(records, config, tokenizer, seq_len=seq_len, epoch=0, start_ordinal=0)
 
-    tok = native()
+
+def test_pretrain_images(hf):
+    from titaninfra.data.multimodal.mm_doc_iter import _build_interleaved_doc
+    from titaninfra.data.multimodal.vision_tokens import _resolve_vision_token_ids
+    from titaninfra.data.schema import InvalidSampleError
+
+    tok = MiniInterleavedText(str(ROOT))
     sizes = [(40, 40), (80, 41)]
     raw = [base64.b64decode(image(*size)["source"]["data"]) for size in sizes]
     row = {"text_segments": ["中文", "\n"], "image_positions": [0, 1], "images": raw}
-    pool = ImageDecodePool(workers=1, preprocess_kwargs={"family": FAMILY})
-    (doc,) = _make_multimodal_pretrain_doc_iter([row], tok, pool)
+    reversed_order = {**row, "image_positions": [1, 0]}
+    reserved = {**row, "text_segments": ["<|unused_200054|>", "a"]}
+    order, good, invalid = _pretrain_window([reversed_order, row, reserved], tok, seq_len=512)
+    assert (order.reason, invalid.reason) == ("image_order", "invalid_sample")
+    assert order.document is invalid.document is None
+    doc = good.document
+    assert good.reason is None and isinstance(doc, MMDoc)
     assert doc.images[1] == [(1, 1, 1), (1, 2, 2)]
     patches = sum(estimate_image_tokens(*size, family=FAMILY) for size in sizes)
     text_tokens = sum(len(hf.encode(t, add_special_tokens=False)) for t in row["text_segments"])
     assert len(doc.tokens) == patches + 2 * len(sizes) + text_tokens + 1
     assert doc.tokens[-1] == (200006, 200006)
     assert doc.tokens.count((200054, -100)) == 5
+
+    # Grain classifies malformed records. The document builder must still reject them directly.
+    decoded = [preprocess_image(data, family=FAMILY) for data in raw]
+    assert torch.equal(doc.images[0], torch.cat([pixels for pixels, _ in decoded]))
+    ids = _resolve_vision_token_ids(tok)
     with pytest.raises(ValueError, match="image_positions"):
-        list(_make_multimodal_pretrain_doc_iter([{**row, "image_positions": [1, 0]}], tok, pool))
-
-
-    with pytest.raises(ValueError, match="200054"):
-        bad = {**row, "text_segments": ["<|unused_200054|>", "a"]}
-        list(_make_multimodal_pretrain_doc_iter([bad], tok, pool))
+        _build_interleaved_doc(row["text_segments"], [1, 0], decoded, tok, ids, spatial_merge_size=1, add_bos_eos=True)
+    with pytest.raises(InvalidSampleError, match="200054"):
+        _build_interleaved_doc(
+            reserved["text_segments"], [0, 1], decoded, tok, ids, spatial_merge_size=1, add_bos_eos=True
+        )
 
 
 def test_kept_tool_name(hf):
@@ -156,11 +189,8 @@ def test_image_header_injection(hf):
         )
 
 
-def test_mixed_pretrain_packer(hf, caplog):
-    from titaninfra.data.multimodal.decode_pool import ImageDecodePool
-    from titaninfra.data.multimodal.mm_doc_iter import _make_multimodal_pretrain_doc_iter
-
-    tok = native()
+def test_mixed_pretrain_packer(hf):
+    tok = MiniInterleavedText(str(ROOT))
     plain = {"text_segments": ["a"], "images": [], "image_positions": []}
 
     def pic(w):
@@ -171,20 +201,34 @@ def test_mixed_pretrain_packer(hf, caplog):
             "image_positions": [0],
         }
 
-    pool = ImageDecodePool(workers=1, preprocess_kwargs={"family": FAMILY})
-    for rows in ([plain, plain], [plain, pic(40), plain], [plain, pic(160), pic(40), plain]):
-        docs = _make_multimodal_pretrain_doc_iter(rows, tok, pool, seq_len=16)
+    large, small = pic(160), pic(40)
+    # A 19-token document fits exactly at seq_len=18 and must never be cut to fit.
+    (exact,) = _pretrain_window([large], tok, seq_len=18)
+    assert isinstance(exact.document, MMDoc) and len(exact.document.tokens) == 19
+    assert exact.document.images[1] == [(1, 4, 4)]
+    over, empty = _pretrain_window([large, {**plain, "text_segments": []}], tok, seq_len=17)
+    assert (over.reason, empty.reason) == ("overlength", "too_short")
+    assert over.document is empty.document is None
+    collator = MMCollator(tok, num_tokens_per_microbatch=16, max_context_length=16, pad_id=0)
+    for rows in ([plain, plain], [plain, small, plain], [plain, large, small, plain]):
+        outcomes = _pretrain_window(rows, tok, seq_len=16)
+        assert len(outcomes) == len(rows)
+        rejected = [(r.business_id, r.reason) for r in outcomes if r.reason is not None]
+        assert rejected == ([("160", "overlength")] if len(rows) == 4 else [])
         packer = StreamingPacker(seq_len=16, mode=PackMode.SFT)
-        for doc in docs:
+        for result in outcomes:
+            if result.reason is not None:
+                assert result.document is None
+                continue
+            doc = result.document
+            assert isinstance(doc, MMDoc)
             packer.add_document(doc.tokens, doc.images)
-        collator = MMCollator(tok, num_tokens_per_microbatch=16, max_context_length=16, pad_id=0)
         batch = collator(packed_inputs(packer))
         assert batch.model_kwargs["special_tokens"] == {"image_id": 200054}
         assert batch.input.tolist().count(200054) == int(len(rows) > 2)
         if len(rows) > 2:
             assert batch.model_kwargs["grid_thw"].tolist() == [[1, 1, 1]]
             assert batch.model_kwargs["pixel_values"].shape == (1, 40, 40, 3)
-    assert all(s in caplog.text for s in ("id=160", "excluded=1", "19", "17", "(1, 4, 4)"))
 
 
 @pytest.mark.parametrize("reverse", [False, True])

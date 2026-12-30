@@ -127,7 +127,7 @@ def chat():
 
 
 @pytest.mark.parametrize("mode", ["manual", "auto"])
-def test_sft(tmp_path, tok, mode):
+def test_sft(tmp_path, tok, mode, caplog):
     row = dict(
         messages=chat(),
         tools=[{"name": "search", "description": "query"}],
@@ -147,12 +147,54 @@ def test_sft(tmp_path, tok, mode):
     weights = [t[2] for t in gold]
     assert set(weights) == ({0.0, 0.4, 0.1} if mode == "manual" else {0.0, 1.0, 0.25})
     assert run(typed, tok, config, len(gold) - 2)[0].reason == "overlength"
+    assert not list(_make_messages_doc_iter([raw], tok, config, len(gold) - 2))
+    assert any(r.levelname == "WARNING" and "reason=overlength" in r.message for r in caplog.records)
     assert run(typed, tok, config, len(gold) - 1)[0].document == gold
     assert run(typed, tok, config, len(gold))[0].document == gold
     packer = StreamingPacker(len(gold) - 1, PackMode.SFT)
     packer.add_document(good.document)
     packed = next(packer.flush_all())
     assert packed.loss_weights == weights and packed.labels == [t[1] for t in gold]
+
+
+@pytest.mark.parametrize("field", ["family", "tokenizer_name"])
+def test_grain_validation_and_worker_reject_the_same_foreign_encoder_before_io(tmp_path, field):
+    from types import SimpleNamespace
+
+    from tests.conftest import make_test_model_config, make_test_train_config
+    from titaninfra.config._grain import validate_grain_decoder
+    from titaninfra.engine import grain
+
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
+    val = StreamConfig(local="missing", data_type="messages", **{field: "llama3"})
+    train = make_test_train_config(
+        data_loading="streaming", val_streams=[val], eval_steps=1, steps=2, scheduler={"warmup_steps": 0}
+    )
+    error = f"Grain {field} must match qwen3"
+    with pytest.raises(ValueError, match=error):
+        validate_grain_decoder(model, train, world_size=1)
+    with pytest.raises(ValueError, match=error):
+        grain.data_loaders([], train, model, tmp_path, SimpleNamespace(vocab_size=151936))
+
+
+def test_kimi_thinking_alias_keeps_manual_mask_and_native_tokenizer():
+    from recipes.kimi_vl.sft_dist_muon import model, streams, train
+    from titaninfra.config._grain import validate_dist_muon_stream
+    from titaninfra.config._grain_inputs import grain_inputs
+    from titaninfra.data.message_family import THINKING_2506
+
+    (stream,) = streams
+    thinking = StreamConfig(
+        local=stream.local, family=THINKING_2506, data_type="messages", repeat=1,
+        add_bos_eos=False, resolution_policy=ResolutionPolicy(),
+    )
+    inputs = grain_inputs(model)
+    bound = inputs.bind(thinking)
+    assert bound.family == THINKING_2506 and bound.tokenizer_name == "kimi_vl"
+    assert bound.sft_mask_mode == "manual" and bound.message_mask is not None
+    validate_dist_muon_stream(model, train, bound)
+    with pytest.raises(ValueError, match="tokenizer_name must match kimi_vl"):
+        inputs.bind(thinking.model_copy(update={"tokenizer_name": THINKING_2506}))
 
 
 def jpeg(color):

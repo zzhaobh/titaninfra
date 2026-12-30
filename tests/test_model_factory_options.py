@@ -14,7 +14,7 @@ def test_qwen25_constructs_requested_attention_in_every_block(flavor, backend):
     from titaninfra.engine.pretrain import build_model_spec
 
     model = make_test_model_config(name=f"qwen2_5/{flavor}", attn_backend=backend)
-    spec = build_model_spec(model, make_test_train_config(data_loading="full_preload"))
+    spec = build_model_spec(model, make_test_train_config())
     expected = FlexInnerAttention.Config if backend == "flex" else VarlenInnerAttention.Config
     assert spec.layers and all(isinstance(layer.attention.inner_attention, expected) for layer in spec.layers)
 
@@ -42,7 +42,7 @@ def test_moe_without_bias_rejects_a_freeze_request(name):
     from titaninfra.engine.pretrain import build_model_spec
 
     model = make_test_model_config(name=name)
-    spec = build_model_spec(model, make_test_train_config(data_loading="full_preload", seq_len=128))
+    spec = build_model_spec(model, make_test_train_config(seq_len=128))
     layer = spec.layers[-1]
     moe = layer.moe if model.family == "gemma4" else layer.feed_forward
     assert moe.load_balance_coeff is None
@@ -77,7 +77,7 @@ def test_expert_bias_survives_moe_construction(name, coefficient, frozen):
         moe_aux_loss_coeff=0.0 if name.startswith("deepseek_") else None,
         freeze_expert_bias=frozen,
     )
-    spec = build_model_spec(model, make_test_train_config(data_loading="full_preload", seq_len=128))
+    spec = build_model_spec(model, make_test_train_config(seq_len=128))
     # Use the last routed layer to skip dense prefixes and DeepSeek V4's hash router.
     with torch.device("meta"):
         moe = spec.layers[-1].feed_forward.build()
@@ -93,7 +93,7 @@ def test_gemma_top_k_updates_the_routed_branch_only(flavor, default):
     from titaninfra.engine.pretrain import _apply_moe_config, build_model_spec
 
     model = make_test_model_config(name=f"gemma4/{flavor}")
-    train = make_test_train_config(data_loading="full_preload")
+    train = make_test_train_config()
     original = build_model_spec(model, train)
     requested = build_model_spec(model.model_copy(update={"moe_top_k": 2}), train)
     assert len(requested.layers) == len(original.layers) > 0

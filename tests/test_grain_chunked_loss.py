@@ -18,6 +18,66 @@ def test_chunk_budget():
         recipe(chunked_loss=True, loss_num_chunks=3)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("case", ["binary", "fractional", "zero_valid_weight", "all_ignored"])
+def test_native_and_weighted_ce_reductions(device, dtype, case):
+    """Compare the native sum and the per-token reduction on the same logits."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires one CUDA device")
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("requires CUDA BF16 support")
+
+    labels = torch.tensor([-100, 2, 4, 1, -100, 9, 0, -100], device=device)
+    if case == "all_ignored":
+        labels.fill_(-100)
+    valid = labels.ne(-100)
+    weights = valid.float()
+    if case == "fractional":
+        weights[1], weights[2] = 0.25, 2.0
+    elif case == "zero_valid_weight":
+        # The values are binary, but the mask differs from the label mask.
+        weights[1] = 0.0
+    original = labels.clone(), weights.clone()
+    logits = torch.randn(len(labels), 17, generator=torch.Generator().manual_seed(73))
+    logits = logits.to(device=device, dtype=dtype).requires_grad_()
+    # Other ranks or microbatches contribute valid labels even when this one is empty.
+    denominator = torch.tensor(19, device=device)
+    native = CrossEntropyLoss.Config().build()
+    plain, _ = native(logits, labels, denominator)
+    (d_plain,) = torch.autograd.grad(plain, logits)
+    window = BlockWindow(BlockMetricsConfig(enabled=True))
+    with window.capture():
+        scaled, _ = WeightedCELoss(native)(
+            logits, labels, denominator, loss_weights=weights, block_type_ids=valid.to(torch.uint8)
+        )
+    (d_scaled,) = torch.autograd.grad(scaled, logits)
+
+    assert torch.equal(labels, original[0]) and torch.equal(weights, original[1])
+    ce = -logits.detach().float().log_softmax(-1).gather(1, labels.clamp_min(0)[:, None]).squeeze(1)
+    ce.masked_fill_(~valid, 0)
+    torch.testing.assert_close(plain, ce.sum() / denominator)
+    torch.testing.assert_close(scaled, (ce * weights).sum() / denominator)
+    # Powers of two make the expected row scaling exact even after a BF16 cast.
+    torch.testing.assert_close(d_scaled, d_plain * weights[:, None].to(dtype), atol=0, rtol=0)
+    assert not d_plain[~valid].any() and not d_scaled[~valid].any()
+    if case in ("binary", "all_ignored"):
+        torch.testing.assert_close(plain, scaled)
+        assert torch.equal(d_plain, d_scaled)
+    else:
+        assert not torch.equal(d_plain, d_scaled)
+
+    measured = window.flush()
+    active = valid & weights.gt(0)
+    count = int(active.sum())
+    assert measured["tokens_block/text"] == count
+    if count:
+        assert measured["loss_block/text"] == pytest.approx(float(ce[active].mean()), rel=1e-6)
+        assert measured["loss_contribution/text"] == pytest.approx(float((ce * weights).sum()) / count, rel=1e-6)
+    else:
+        assert "loss_block/text" not in measured
+
+
 @pytest.mark.parametrize("chunks", [1, 2, 8])
 @pytest.mark.parametrize("train_weighted,eval_weighted", [(False, False), (True, False), (False, True), (True, True)])
 def test_native_chunks(chunks, train_weighted, eval_weighted):

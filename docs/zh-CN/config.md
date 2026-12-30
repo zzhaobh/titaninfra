@@ -11,13 +11,16 @@
 |---|---|
 | [`ClusterConfig` 和 `preflight`](#在-cpu-上检查-gpu-分配) | 节点数、每节点 GPU 数，以及在 CPU 上检查候选分配的函数 |
 | [`CompileCacheConfig`](#compilecacheconfig) | 重启时复用本地编译缓存或导入经过校验的缓存种子 |
-| [`KernelConfig` 和 `FusedSwiGLU`](#kernelconfig) | 在稠密 Qwen3 训练中按需替换激活函数 |
+| [`KernelConfig`、`FusedSwiGLU`、`MoonViTSDPA`](#kernelconfig) | 按需替换稠密 Qwen3 的激活函数或冻结的 MoonViT 注意力 |
 | [`ModelConfig`](#modelconfig) | 模型系列与规格、精度、注意力、[MoE 路由与损失](#moe-模型选项)、激活重计算和并行策略 |
+| [`LoRAConfig`](#lora) | 用 `model.lora` 指定适配器秩、缩放系数、目标投影和全量训练模块 |
 | [`StreamConfig`](#streamconfig) | 数据源、分词、打包、历史策略与混流 |
 | [`TrainConfig`](#trainconfig) | [数据加载](#选择训练数据加载方式)、优化器、学习率、批量、步数、[图捕获与预处理](#图捕获与预处理)、验证 |
 | [`AdamWConfig`、`MuonAdamWConfig`、`DistMuonConfig`](#优化器与-lr-调度) | `train.optimizer` 的参数分组、基础学习率、矩状态和矩阵更新 |
 | [`CosineSchedulerConfig`、`LinearSchedulerConfig`、`SqrtSchedulerConfig`、`ConstantSchedulerConfig`](#优化器与-lr-调度) | `train.scheduler` 的预热和衰减曲线 |
 | [`LoggingConfig`](training-settings.md) | 标量上报、探针、[性能分析](#profilingconfig)、RL 记录和检查点写入 |
+| [`MTPConfig`、`DSparkConfig`](#多-token-预测) | 预训练、CPT 和 SFT 的内置预测头或独立草稿 |
+| [`SpeculativeDecodingConfig`](rl-settings.md#选择推理时使用的草稿) | 为支持的生成服务单独开启推测解码 |
 | [`RLConfig`](rl-settings.md#1-配方) | 任务、采样、算法、调度和策略发布 |
 | [`StreamTrainingConfig`](rl-settings.md#streamtrainingconfig) | 串行、提前和自适应梯度累积的时机与组数 |
 | [`GPUSet`、`PlacementConfig`、`resolve_placement`](#检查-rl-的-gpu-归属) | 在 CPU 上检查各角色使用的 GPU 卡位 |
@@ -25,7 +28,7 @@
 | [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) | 同步 GRPO 的仿真器工厂、每卡并发会话数和组批等待时间 |
 | [`RLGeneratorConfig`](rl-settings.md#rlgeneratorconfig) | 生成服务、上下文、前缀缓存和超时 |
 
-在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 114 个公开名称。
+在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 118 个公开名称。
 示例会显示 `preflight`、`normalize_legacy_placement`、`resolve_placement` 和
 [`inkling2_loop_settings`](training.md#inkling-2-mini) 的调用签名。
 每个 Pydantic 字段依次显示类型、必填标记或默认值、约束元数据。
@@ -84,8 +87,8 @@ for name, cls in sorted(vars(config).items()):
 表示每更新十步保存一次，保留最近两个检查点。
 设为 `keep_latest_k=0` 可保留全部检查点，填 `1` 会校验失败。
 
-`Trainer` 和 `TrainResult` 仍从 `titaninfra` 导入，`RLTrainer` 和 `RLResult`
-仍从 `titaninfra.rl` 导入。配方中保存的可信数据集工厂路径见 [RL 参数指南](rl-settings.md#2-任务)。
+从 `titaninfra` 导入 `OfflineTrainer`、`RLTrainer` 和 `TrainResult`，从 `titaninfra.rl` 导入 `RLResult`。
+两种训练器都在调用 `.run()` 时启动。配方中保存的可信数据集工厂路径见 [RL 参数指南](rl-settings.md#2-任务)。
 
 用 `MoEBiasSchedule` 设置专家偏置更新，消息结构见[数据格式](data.md)。
 恢复训练时沿用当前配方的配置，从检查点加载权重和训练状态。改动注意力、路由或训练目标前，请核对[完整 DCP 恢复条件](training-settings.md#完整-dcp-恢复条件)。
@@ -111,7 +114,7 @@ TitanInfra 把下列对象转换为 TorchTitan v0.5.0 的训练器配置。
 
 ## CompileCacheConfig
 
-`Trainer` 和 `RLTrainer` 的默认运行时通过这项启动策略控制编译缓存。
+`OfflineTrainer` 和 `RLTrainer` 的默认运行时通过这项启动策略控制编译缓存。
 策略不会改变 `TrainConfig`、`RLConfig`、检查点身份或模型的[编译设置](#激活与编译区域)。
 
 | 字段 | 默认值 | 用途 |
@@ -292,10 +295,14 @@ CPU 预构建只准备工具库。某个形状的候选算法如果全部失败�
 
 ## KernelConfig
 
+Kimi-VL-A3B 做 SFT 时，`KernelConfig(overrides=(MoonViTSDPA(),))` 可为冻结的视觉编码器
+指定逐图 SDPA。使用 CUDA、BF16、语言侧 Flex 注意力、TP=CP=PP=1 及
+`train.freeze_params=["vision_encoder"]`。省略 LoRA、MTP、视觉训练及视觉层学习率覆盖项。
+
 省略 `model.kernels` 或传入 `KernelConfig(overrides=())` 都会保留模型原有组件。
-唯一字段 `overrides` 接受由带类型的选项组成的元组。稠密 Qwen3 在 CUDA 上使用
-`data_loading="full_preload"` 训练时，可以在配方副本中试用融合 SwiGLU。
-下面两份配置都能在 CPU 上构建。
+唯一字段 `overrides` 接受元组，最多指定一个组件。下例仅在 CPU 上比较两份稠密 Qwen3 模型配置。
+Grain 上请使用 CUDA、FlexAttention 和 `tp=pp=cp=ep=1`，保留原生投影层，省略 LoRA 与 MXFP8。
+使用下列类型化配置，省略 `train.torchtitan_overrides` 中的工厂导入。
 
 ```python
 from titaninfra.config import FusedSwiGLU, KernelConfig, ModelConfig
@@ -325,17 +332,16 @@ assert restored.model_dump() == baseline.model_dump()
 加载 `torchtitan_recipes.overrides.fused_swiglu.fused_swiglu`，也有同样的冲突。
 
 Mini 的 `SiTUGLU` 带有两个软上限，替换成普通 SwiGLU 会改变计算结果。
-Grain 和 NPU 都会拒绝这项请求。
+NPU 也不支持此 CUDA 实现。
 
 RL 仅支持在 [Qwen3-0.6B 对话 GRPO](rl-settings.md#qwen3-对话-grpo) 中使用此替换。
 只设置一次 `model.kernels`，训练和生成两端同时生效。请省略 `train.data_loading`。
 上例使用普通训练的 FlexAttention。RL 须改用 `attn_backend="varlen"`。
 
-预训练或 SFT 使用配套的训练和集群配置重新预检，执行
-`plan = preflight(model=candidate, train=train, cluster=cluster)`，
-再查看 `plan.explain(model=candidate, train=train).compilation.kernel_overrides`。
+使用 `plan = preflight(model=candidate, train=train, cluster=cluster)` 检查兼容性。
+预检通过后，再查看 `plan.explain(model=candidate, train=train).compilation.kernel_overrides`。
 模型构建后，在负责这些层的各个工作进程的 `run.json` 中核对 `kernel_overrides`。
-当 `model.pp > 1` 时，即使单个 rank 的记录列出了全部层，状态也会保持 `pending`。
+在历史 `model.pp > 1` 的任务中，即使单个 rank 的记录列出了全部层，状态也会保持 `pending`。
 请按当前并行布局逐阶段核对各层归属。组件绑定成功后仍需验证数值一致性和训练效率。
 
 ## 在 CPU 上检查 GPU 分配
@@ -345,14 +351,13 @@ RL 仅支持在 [Qwen3-0.6B 对话 GRPO](rl-settings.md#qwen3-对话-grpo) 中�
 也不读取训练数据或加载权重。
 
 Grain 预检和加载器共用模型与注意力后端校验。受支持的 Qwen3、Qwen2.5
-和 GPT-OSS 配方使用 `attn_backend="flex"`。Qwen3.5 请选择
-`data_loading="full_preload"`。Mini Grain 默认省略 `freeze_params`。
-消息 SFT 如需冻结视觉编码器，设为 `["vision_encoder"]`，不能传空列表。
+和 GPT-OSS 配方使用 `attn_backend="flex"`。Qwen3.5 须单独核实具体布局和[内置预测头](#多-token-预测)的限制。
+Mini Grain 消息 SFT 可省略 `freeze_params`，也可设为 `["vision_encoder"]`，不能传空列表。
 启动时加载器还会核对实际数据流和模型布局。
 
 对每个候选规模，预检先按训练卡数解析 `dp_shard=-1`，再核对批量、优化器和数据结束策略。
 例如，`qwen3/30B-A3B_titaninfra` 的 DP2 文本配方使用 MuonAdamW 和
-`grain_end_policy="cycle"`。增加到四卡后，即使模型能分片，该配方也无法按 DP4 运行。
+`grain_end_policy="infinite"`。增加到四卡后，即使模型能分片，该配方也无法按 DP4 运行。
 启用 CP 时，计算分片数还要除以 `cp`。预检不会改写原配方。
 
 | 字段 | 默认值 | 含义 |
@@ -420,7 +425,6 @@ model = ModelConfig(
     ep_backend="standard",
 )
 train = TrainConfig(
-    data_loading="streaming",
     local_batch_size=1,
     global_batch_size=192,
     seq_len=2048,
@@ -472,7 +476,7 @@ plan_json = report.to_json()
 继续检查 `report.explain(model=model, train=train, nodes=2)`。
 本例 `dp_shard` 从 `-1` 解析为 `8`，DP 为 `16`，EP 为 `8`。
 `global_batch_size` 请求 `192` 行，Grain 解析为 `192 × 2048 = 393216` 个输入 token。
-`num_workers` 省略时，每个进程默认使用一个加载 worker。
+Grain 在启动时为每个加载池自动分配进程。
 可按[核对计划与实际运行值](training-settings.md#核对计划与实际运行值)比对实测结果和参数组学习率。
 
 #### 启动前检查显存与恢复条件
@@ -515,16 +519,17 @@ Grain 使用 `global_batch_size=-1` 时，多种节点规模共用同一个 toke
 不含校准阶段。若元数据不完整，请查看 `candidate.recovery.pending` 中的待核项。
 不要改写检查点头部来消除冲突。启动时加载器还会核对完整计划和检查点状态。
 
-`cycle` 要求每行文本填满 `seq_len`，且每个 token 都参与监督。
+恢复 `exact` 下的 `infinite` 硬截断文本时，要求每行填满 `seq_len`，且每个 token 都参与监督。
 例如 `seq_len=8` 时，16 个 token 可以分成两行各 8 个，不能拆成 8、5、3 三行。
-有限累计预算按保存的总量和最长行推导步数。Mini DistMuon 还要沿用原优化器设置和
+有限累计预算按保存的总量和最长行推导步数。Kimi-VL DistMuon 需要保留原有的 2 × 2 布局和 EP2。
+Mini DistMuon 还要沿用原优化器设置和
 专家布局。EP4 使用两个各含 4 个分片的副本，EP8 使用一个含 8 个分片的副本。
 只有最早的 EP4 检查点可以省略 `source_mesh`。
 
 ### 单机 RL
 
 以 [GRPO 配方](../assets/kimi_vl/train_grpo.py)为例，在构造 `config` 之后、
-调用 `RLTrainer` 之前运行下列代码。除集群配置外，只需传入 `rl=config`。
+调用 `RLTrainer.run()` 之前运行下列代码。除集群配置外，只需传入 `rl=config`。
 `RLConfig` 已包含模型、训练、设备分配和调度设置，不能再重复传入 `model` 或 `train`。
 
 ```python
@@ -565,46 +570,144 @@ print(precision.settings.transfer_dtype, precision.generator_dtype.status)
 
 ## 选择训练数据加载方式
 
-预训练、CPT 和 SFT 的 `TrainConfig.data_loading` 有两个取值，都用 TorchTitan 训练。
+新配方省略 `TrainConfig.data_loading`。
 
-- `data_loading="streaming"`（默认）通过 Grain 按窗口读取有索引的数据源。
-  每个 rank 默认使用一个加载进程。设 `num_workers=0` 可在当前进程内读取。
-- Kimi-VL-A3B 的预训练、[SFT](../assets/kimi_vl/train_sft.py) 和 CPT
-  必须用 `data_loading="full_preload"`。每个进程都在主机内存中读入并打包全部数据源，
-  再选取自己负责的 DP 行。按本机所有 rank 合计预留内存。`num_workers` 省略或设为 0，
-  省略进程池和预取参数。
-- [RL](rl.md) 须省略 `train.data_loading`，显式填写任一值都会校验失败。
-  训练器直接接收 rollout 批次，无需普通训练加载进程。
-  用 `environment.dataset` 和 `dataset_kwargs` 设置提示词来源。
+- 预训练、CPT、SFT 及其验证流默认使用 Grain，按窗口读取索引记录。已有的 `data_loading="streaming"` 配方沿用这个默认值。
+  Grain 为负责准备输入的 rank 自动分配加载进程。
+- Kimi-VL AdamW 的 [SFT 示例](../assets/kimi_vl/train_sft.py)使用累计预算。[DistMuon SFT](#kimi-vl-distmuon) 有单独的适用条件。
+- [混合 CPT 示例](../assets/kimi_vl/train_cpt.py)为每条流设置正数 `proportion`，显式指定步数。
+  累计预算同时计入 `hard_truncate` 文本和 `full_sample` 消息。
+- [RL](rl.md) 禁止显式设置 `train.data_loading`，包括 `"streaming"`。训练器直接接收 rollout 批次，
+  不启动 Grain 加载器及其工作进程。用 `environment.dataset` 和 `dataset_kwargs` 设置提示词来源。
 
-**全量预加载。** 所有训练流统一使用一种混合模式。
+**接续旧训练。** 对于 `full_preload`、`in_memory` 和 `torchtitan` 的历史运行，
+保留原版本、数据源、分词器、清单和完整检查点。[读取旧清单](training-settings.md#读取旧清单)
+可以还原配置。只改 `data_loading` 无法重建 Grain 已提交的游标。
 
-| 模式 | 如何设置 `steps` | 采样方式 |
+[离线核验工具](../../titaninfra/checkpointing/grain_migration.py)将支持的存档与单卡 Grain 独立回放结果对照，
+保留原始检查点。核对下一批数据和优化器更新，再保存一次 Grain 训练并重新恢复。
+无法验证的存档请在原版本续训，或另开实验并使用新游标。Grain 预检失败时不会自动切换加载器。
+
+核验 v5 有限配额时，请提供原 `full_preload` AdamW 运行记录、单条无过滤的本地流、配额回执和完整交付轨迹。
+
+- **带掩码的 SFT。** 单卡顺序回放一条 `messages` 流，每个微批一行，须占满行宽。
+  纯文本 `no_pack` 和 `full_sample` 回放时显式设置 `grain_budget_policy="exact"`。
+  每步可累积多个微批，须在全程保留实际执行顺序、累积次数和每步有效标签总数。
+  如果 Grain 按注意力开销改变了打包行的执行顺序，请在原版本续训。
+  保留原分词器、模板及完整文档的顺序。
+  打包时各文档的注意力相互隔离，位置在文档边界重置。每行须同时包含有效与忽略的标签。
+  二值损失权重须与移位后的有效标签逐位置匹配，不能让前一篇文档监督下一篇的首个 token。
+- **Kimi-VL 图文 SFT。** 沿用上述掩码核验，仅支持 `full_sample`、手动掩码、原生图像处理和块因果 FlexAttention。
+  每步只回放一行。保留原图、图像分块、网格、媒体标记和 AdamW 参数归属。
+  核验器检查视觉参数是否参与训练，
+  或核对原存档中整个 `vision_encoder`（含投影层）的冻结标识。仅凭缺少优化器状态无法证明参数已冻结。
+  Grain 按 `cumulative` 和 `strict` 回放。核验器拒绝多卡图文归档和带填充的 SFT 行。
+  即使监督损失一致，填充区的位置编号也可能改变 QK-Clip 的裁剪结果。
+- **纯文本预训练。** 可将单卡或纯 DP 两卡的存档回放到单卡 Grain。保留原种子、打乱设置和全局批量。
+  真实行须满宽、全监督。`no_pack` 每条记录恰好占满一行。本地批量为 1 时，
+  顺序读取的 `full_sample` 也支持一行打包多篇完整文档。行内跨遍次时，须按文档片段顺序逐一提供遍次编号。
+  同一遍内的行只需一个遍次编号。无补尾的归档沿用原本地批量。
+- **末步补尾。** 仅上述 `no_pack` 纯文本预训练允许在至少一次完整更新后，用整行占位补齐末步尾部。
+  末步至少保留一个真实行，配额回执中的 `padding_rows` 须等于末步未占用的行数。
+  原归档须保留数据并行度、本地批量与梯度累积次数（GAS）。按微批顺序、同一微批内按 rank 顺序记录全部交付，
+  包括整批都是占位行的情况。单卡 Grain 按 `cumulative` 和 `strict` 回放，每次全局更新用一个本地批次交付。
+  核验器按原布局拆分对照，检查填充掩码和真实 token 计数。占位行不计入损失或路由 token 数。
+
+若 `choose` 或不足一遍的 `repeat` 只选中首遍的部分记录，
+离线核验工具按窗口补读剩余记录，核对原始准入摘要。
+仅核对样本总数无法确认恢复后的下一次更新。
+
+v3 Kimi-VL 图文 SFT 归档沿用上述图像和掩码核验要求，原训练须允许视觉编码器更新。
+保留原先显式指定的步数，按原顺序完整回放单一数据源一遍。v3 游标记录了图像网格规则，
+但缺少配额摘要，因此须提供整遍有序的源记录片段和实际交付批次。
+已开启打乱的 v3 图文训练请在原版本续训。即使种子相同且首行一致，两种采样器从下一行起也可能选出不同的图片。
+
+对于 v4 多流打包归档，离线工具支持单进程、每个微批一行、顺序读取的 `full_sample` 纯文本。
+核验需要原运行的引擎源码及独立记录的摘要、每流文档数和完整的有序抽样记录。归档记录的
+计量单位必须与游标一致。继承历史 `loss_tokens` 时省略 `train.mix_unit`。来源缺失、
+有记录被排除、打乱顺序或耗尽后回绕的归档均无法按此方式迁移。
+
+**训练数据混合。** 新开训练时，若有多条训练流且每条都显式设置了
+`proportion`，省略 `train.mix_unit` 默认采用 `"input_tokens"`。Grain 按非填充输入位置配比，
+适用于预训练、CPT、纯文本和多模态 SFT。
+单流或所有流均无配额时默认沿用 `"row"`。显式选用 `"input_tokens"` 时，各流都须指定比例。
+监督占比单独统计。验证顺序不变。
+要跨遍次维持目标占比，显式设置 `steps` 和 `grain_end_policy="infinite"`。
+某一路读完时，当次抽样从该流下一遍续读，其他流的位置和累计输入量均保留。
+恢复旧游标时沿用原有循环规则。
+
+从头复现旧配方的按行抽样顺序时，请显式设置 `mix_unit="row"`。导出配置时会保留该设置。
+恢复训练时省略该字段会继承已保存的单位，旧游标没有该字段时沿用 `"row"`。
+只有恢复历史实验时才能继承 `"loss_tokens"`，配方和覆盖参数中均不能显式指定该值。
+更换单位需启用新游标。
+示例见[混合与调度](data.md#混合与调度)。
+
+**新开训练。** 所有训练流统一使用一种模式，有限配额在筛选后、打包前全局应用一次。
+
+| 模式 | 如何设置 `steps` | 每条流的选取规则 |
 |---|---|---|
-| `proportion` 或无配额 | 显式指定正整数 | 按相对权重选流，再取该流的下一条打包行。所有流均省略权重时等概率选流。 |
-| `choose` | 显式指定正整数 | `choose` 是正整数，表示抽取打包行的相对权重。 |
-| `repeat` | 省略 | 有限抽取的遍数倍数，取正数。 |
+| `proportion` 或无配额 | 显式指定正整数 | 按 `train.mix_unit` 控制相对占比。所有流均省略三项配置时等概率抽取各流的打包行。 |
+| `choose` | 省略 | 不放回地选取 K 条有效记录，容量不足会在训练前报错。 |
+| `repeat` | 省略 | 从 N 条有效记录中选取 `ceil(N × repeat)` 条次，先取完整遍数。 |
 
-流耗尽后会重新开始一遍。恢复时加载器会重放历史抽样，请保持数据、分词器、
-随机种子、批量和并行布局不变。加载器只接受二值损失掩码，受监督的目标若带有
-小数损失权重会报错。流的采样权重仍可使用小数。
+**旧预加载检查点。** 按保存的采样器版本解释配额。部分旧版本把 `choose` 当作打包行的抽样权重，
+用 `repeat` 确定打包行预算。新实验如需相同的目标行占比，使用 [`proportion` 和 `mix_unit="row"`](data.md#混合与调度)
+并明确设置步数。这会开启新的抽样序列。
+恢复 v1/v2 打包行游标时请保留原始采样状态和有序数据。Grain 会核验打包行和下一次抽样。
+多流归档目前支持单卡、每微批一行、未打乱的满宽全监督文本，且无需回绕。
 
 **流式加载（Grain）。** 同组内各流的 `stream_id` 须唯一。
-`proportion` 或无配额时显式给出 `steps`。有限配额 `choose`、`repeat` 会推导步数。
-默认的 `grain_budget_policy="exact"` 要求显式步数与推导结果一致。
-[累计预算消息微调](data.md#为自己的数据选择预算)使用有限配额时须省略
-`steps` 并使用 `grain_end_policy="strict"`。其他耗尽策略包括 `drop_last`、
-`infinite` 和[精确预算下的纯文本硬截断循环](data.md#逐流循环文本)。
+`proportion` 或无配额时显式给出 `steps`。使用有限配额时，所有流统一设置 `choose`
+或统一设置 `repeat`，省略 `steps`，由 Grain 按打包结果推导更新步数。
+新训练使用上述有限配额，且所有流均采用 `messages`、`full_sample` 和默认的 `strict` 耗尽策略时，
+省略 `grain_budget_policy` 会自动采用[累计预算](data.md#为自己的数据选择预算)。
+其他新训练默认 `exact`。显式选择的策略保持不变，完整恢复时须使用已保存的策略。
+
+新训练的所有流都采用有限配额和 `full_sample`，并使用 `strict` 和 `cumulative` 时，Grain 保留推导出的总步数。
+若总步数和每组行数都大于 1，每个非末步至少能分到一组且末步至少留有 1 个真实行，
+则自动[按整组取数](data.md#为自己的数据选择预算)。每步共同训练的样本可能改变。
+
+使用 `drop_last` 丢弃尾批，或用 [`infinite`](data.md#逐流循环文本) 跨遍次续读。
 更改布局前请查看[预算](data.md#elastic-grain输入预算)、
 [恢复](training.md#grain-dcp)和 [CP 限制](training.md#grain-cp-sft)。
+
+**有限配额的 `no_pack` 纯文本。** 单条无权重纯文本流设置 `choose` 或 `repeat` 后，省略 `steps`，
+显式设置 `grain_budget_policy="cumulative"`，保留默认的 `grain_end_policy="strict"`，
+即可保留[不足一批的末步](data.md#为自己的数据选择预算)。每条入选记录须独占一个满宽行，
+编码后恰好有 `seq_len + 1` 个 token，移位后有 `seq_len` 个有效标签。
+输入预算须容纳整数行。允许打乱顺序，不支持媒体、MTP 或校准。
+末步空位用无监督的占位行补齐。省略预算策略时仍使用 `exact`，每步都要恰好达到输入目标。
+
+**有限配额的 `no_pack` 消息。** 单个 `messages` 流使用 `choose` 或 `repeat`。
+设置 `grain_budget_policy="cumulative"`、`grain_end_policy="strict"` 和 `shuffle=False`，
+使用 PP=1，关闭校准并省略 `steps`。`global_batch_size` 须为 `DP × local_batch_size` 的正整数倍，
+倍数就是每个 rank 每步累积的微批数。[所有遍次的入选记录条次](data.md#为自己的数据选择预算)
+须能被 `global_batch_size` 整除。
+
+**固定步数的 `no_pack`。** 在支持的布局上使用单条纯文本或无图消息流，省略所有配额，
+显式设置 `steps`、`grain_budget_policy="cumulative"` 和 `grain_end_policy="infinite"`。
+使用 PP=1，`global_batch_size` 为 `local_batch_size × DP` 的正整数倍。
+倍数就是每个 rank 在一次更新内累积的微批数。
+关闭 MTP 和校准。
+Grain 保留纯文本编码后的前 `seq_len + 1` 个 token，不足两个 token 时跳过该条记录。
+超长对话仍整条跳过。已有 `exact` 游标的规则不变。
 
 用 `model_dump()` 或 `model_dump_json()` 保存当前配方，用 `model_validate()` 或
 `model_validate_json()` 重载。未指定的调度选项仍保持隐式。显式 `steps=100` 表示指定 100 步。
 RL 请导出整个 `RLConfig`，以保持 `train.data_loading` 缺省。
-新配方拒绝旧字段、旧加载器名称和新旧键混用。旧清单先核验身份，再通过
+新配方拒绝 `data_backend` 和新旧键混用。旧清单先核验身份，再通过
 [历史读取入口](training-settings.md#读取旧清单)加载，保留原检查点标识和数据游标。
 
 ## ModelConfig
+
+训练和权重转换通过[本地注册表](../../titaninfra/models/__init__.py)解析同一个
+`family/flavor`。兼容后缀 `_titaninfra` 仍指向原变体。Qwen3.5 的无后缀名称
+保留原视觉塔，`-text` 指纯文本变体，`_mm` 指上游多模态变体。续训时请保留原名。
+
+`deepseek_v4/Flash` 和 `deepseek_v4/Pro` 分别采用发布权重对应的 43 层和
+61 层全 MoE 结构。前三层需要 token 到专家的映射表。路由专家和共享专家都将
+gate 输入的上界设为 10，将 up 输入限制在 [-10, 10]。这些行为由权重结构决定。
+原有 `debugmodel` 和 `16B` 的结构不同，不能通过给断点改名切换结构。
 
 ### 核心字段
 
@@ -614,7 +717,7 @@ RL 请导出整个 `RLConfig`，以保持 `train.data_loading` 缺省。
 | `dtype` | 必填 | 计算精度。此配方用 `bf16`。配置还接受 `fp16`、`fp32` 和 `mxfp8`，取决于设备与模型支持。 |
 | `param_dtype` | 必填 | 参数持久存储精度可选 `fp32` 或 `bf16`。使用 `fp32` 可保留小幅更新。计算精度为 `dtype="fp32"` 时，必须设置 `param_dtype="fp32"`。FSDP 梯度归约精度由 `reduce_dtype` 单独控制。 |
 | `attn_backend` | 必填 | Kimi-VL、Gemma4 和 DeepSeek V4 要求使用 `flex`。Qwen2.5 在 `cp=1` 时也可选 `varlen`。旧版 Qwen2.5 即使指定了 `varlen` 也会构建 FlexAttention。恢复前请[核对实际运行记录](training-settings.md#读取旧清单)。 |
-| `attn_mask_type` | 必填 | 打包多篇文档时选 `block_causal`，每行一篇时选 `causal`。Grain 会校验对应配方。Qwen3 和 Kimi-VL 使用 `full_preload` 时，每篇文档的位置都从 0 开始，选择 `causal` 也不会开启跨文档注意力。 |
+| `attn_mask_type` | 模型配方提供 | 调整数据、批量或上下文长度时沿用配方的掩码。直接构造 `ModelConfig` 时需要指定。多篇文档共用一行时用 `block_causal` 隔离各篇。仅在支持的布局（如 Qwen3 每行一篇）中选用 `causal`。Grain 会校验显式覆盖。 |
 | `ac_mode` | 必填 | `none` 保留激活，`selective` 使用模型策略或[指定区域](#激活与编译区域)，`full` 在反向时重算完整的块。 |
 | `compile` | 必填 | 设为 `True` 后，可为支持的模型指定[局部编译区域](#激活与编译区域)。FlexAttention 的编译独立于此设置。 |
 
@@ -626,7 +729,6 @@ RL 请导出整个 `RLConfig`，以保持 `train.data_loading` 缺省。
 请将 `hf` 指向可信的完整权重目录，其中需包含 Kimi 分词器代码、词表和权重索引。
 
 ```python
-from titaninfra import Trainer
 from titaninfra.config import (
     CheckpointSchedule, LoggingConfig, MetricsConfig, ModelConfig,
     PackStrategy, StreamConfig, TrainConfig,
@@ -669,7 +771,7 @@ Hopper GPU 请沿用 `dtype="bf16"`。
 |---|---|---|
 | `dp_shard` | `-1` | FSDP 分片数取正整数，或用 `-1` 从设备网格推导。 |
 | `dp_replicate` | `1` | HSDP/DDP 副本数取正整数。`dp_replicate × dp_shard` 为 DP 总大小。 |
-| `tp` | `1` | 张量并行度。Grain 和 RL 均要求 `tp=1`。使用 `tp>1` 需选择支持张量并行的模型，并使用普通 `full_preload` 训练。 |
+| `tp` | `1` | 张量并行度。RL 保持为 1。Grain 的 TP 路径受下文稠密 AdamW 条件约束。 |
 | `pp` | `1` | 流水线阶段按层拆分。Kimi 本配方和定期全模型探针保持为一。 |
 | `cp` | `1` | 长序列 Context Parallel 度。 |
 | `ep` | `1` | 专家并行度取正整数。稠密模型要求 `ep=1`。 |
@@ -687,12 +789,12 @@ Hopper GPU 请沿用 `dtype="bf16"`。
 | `context_parallel_load_balancer` | `"ptrr"` | `cp>1` 时，`ptrr` 分配 FlexAttention 工作量，`headtail` 配对首尾位置，`None` 关闭均衡。回放时保持不变。 |
 | `ac_offload_block_input` | `False` | 把保留的块输入卸载到主机锁页内存。仅限 Mini 的 CUDA Grain 训练，要求 `ac_mode="full"` 和 `compile=False`。 |
 | `cpu_offload` | `False` | 将 FSDP 参数、梯度和优化器状态卸载到主机。CPU 初始化要求 `tp=cp=1`，按流水线阶段与 DP 分片确定随机种子。 |
-| [`kernels`](#kernelconfig) | `KernelConfig()` | 默认保留原有组件，也可显式替换支持的激活函数。 |
+| [`kernels`](#kernelconfig) | `KernelConfig()` | 默认保留原有组件，也可替换一个兼容组件。 |
 | `kernel_impls` | `[]` | 默认保留原生算子。普通 CUDA 训练可按名称替换，每个名称只填一次，首尾不留空格。DeepSeek V4 支持 `hc_pre`、`hc_post` 和 `hc_head`（SM80 及以上）。`kimi_vl` 支持 `moonvit_patch_merge`（SM70 及以上）和 `moonvit_rope`（需要 Helion 和 SM90 及以上）。 |
 
 设置 `cpu_offload=True` 时，保持 `ac_offload_block_input=False` 和
 `adamw_moment_cpu_offload_fraction=0.0`。K3 DistMuon 还需设置
-`max_nccl_ctas_for_comms=0`。[Mini DistMuon](#mini-distmuon) 即使不限制通信，
+`max_nccl_ctas_for_comms=0`。Kimi-VL 和 [Mini DistMuon](#mini-distmuon) 即使不限制通信，
 也必须保持 `cpu_offload=False`。
 任何卸载方案都要预留主机内存和传输时间。
 
@@ -710,8 +812,7 @@ DeepSeek V4 通过模型规格选择 `csa_gather`。显式指定的算子缺少�
 dp_world_size = dp_replicate × dp_shard
 world_size = dp_world_size × cp × tp × pp
 rows_per_group = local_batch_size × dp_world_size × num_pp_microbatches
-accumulation_groups = global_batch_size / rows_per_group
-input_positions_per_step = global_batch_size × seq_len
+input_token_target = global_batch_size × seq_len
 ```
 
 `world_size` 只计算分配给训练的进程。RL 使用 `resources.trainer_gpus`，与控制进程、生成卡和环境卡数量无关。
@@ -722,13 +823,16 @@ input_positions_per_step = global_batch_size × seq_len
 改为 [4 张训练卡加 4 张独立生成卡](kimi-vl-5d.md#rl-分卡算例)，
 保留 2 个副本时，每个副本只剩 2 个分片。
 
-普通 `full_preload` 训练要求累积组数为正整数。4 个 DP rank、每卡 1 行、
-每组 1 个微批时，全局 8 行对应 2 组。`global_batch_size=-1` 表示一组。
-Grain 单独计算有效输入预算，RL 则按采样槽位计数。
+上面的输入 token 公式适用于按 token 打包且 `global_batch_size` 为正数的 Grain 配方。
+按记录计数的 `no_pack` 直接指定每次更新的样本数。例如 8 个 DP rank 每卡 2 条，
+每次更新 32 条需要累积 2 组，改变行宽不会改变样本数。
+按 token 预算训练时，
+4 个 DP rank、每卡 1 行时，8 个完整行对应 2 组。累计预算下请核对实际组数。
+`global_batch_size=-1` 请求自动推导，恢复时可能继承原预算。RL 单独按采样槽位计数。
 
 **核对每个微批的物理位置数。** `local_batch_size × seq_len` 包含填充位置。
 普通稠密模型开启序列并行时，位置数须能被 `cp × tp` 整除，关闭后须能被 `cp` 整除。
-例如，普通 `full_preload` 训练中，稠密模型设置 `cp=2`、`tp=4` 和
+例如，旧稠密模型布局中，设置 `cp=2`、`tp=4` 和
 `context_parallel_load_balancer=None` 时，16 个位置可通过两种检查，
 18 个位置仅在关闭序列并行时通过。
 标准 TorchTitan MoE 在 `ep>1` 时仍沿 TP 切分路由的 token，即使设为
@@ -748,12 +852,12 @@ TitanInfra 当前的 CP 适配器不支持全局或滑窗 `varlen` 注意力，�
 切换均衡器无法为未适配的内核启用 CP。`reduce_dtype` 独立控制 FSDP 梯度归约精度，
 不改变 CP 的适用范围。自定义解码器可有独立的 CP 约束。
 
-**跨卡分层仅适用于支持该布局的普通 `full_preload` 训练。**
-Grain 每组只产生一个微批，RL 权重发布要求每个训练 rank 持有完整的策略层。
-两者、Inkling 循环模型，以及绑定输入输出权重或带 MTP 层的解码器都要求 `pp=1`。
-此时流水线参数全部保持默认值。使用 `pp>1` 时，建议先让系统自动分层。
+**切分模型层前先核对输入路径。** Grain 的 TP 或 PP 训练使用已适配的稠密 Qwen3 或 Qwen2.5、
+AdamW、FlexAttention 和 `cp=ep=1`，省略 LoRA、MTP、校准、NPU 和运行时覆盖项。
+`pp>1` 时仅用无权重的纯文本流，省略验证流和训练结束时的直接 HF 导出。
+启动前检查阶段之间是否有共享权重。RL 保持 `pp=1`。下表也用于核对历史布局。
+核对分层和 `M = num_pp_microbatches`。
 当 `tp>1` 且开启序列并行时，Kimi K3 的首个阶段必须包含第 0 层。
-下表以 `M = num_pp_microbatches` 表示微批数。
 
 | 调度方式 | 布局和约束 |
 |---|---|
@@ -798,7 +902,7 @@ Grain 每组只产生一个微批，RL 权重发布要求每个训练 rank 持�
 显式选择与实测不符时会报错。缺少静态依据时，实测列表显示在 `observed`，
 状态仍为 `pending`。绑定了区域并不能证明每层都调用过它。
 
-Mini 和 `llama3` 仅可在 `data_loading="full_preload"` 时指定区域。
+Grain 不支持在 Mini 和 `llama3` 上显式指定区域。
 Mini 的 Grain 配方要求 `ac_mode="full"` 和 `compile=False`，请省略这四项。
 各区域名须与执行转换后的模型匹配。调优收益尚未验证，采用前请在目标硬件上实测损失、显存峰值与吞吐。
 
@@ -840,7 +944,7 @@ Mini GRPO 不支持 HybridEP。
 
 | 内置模型家族 | 专家偏置更新步长 | 辅助损失权重 |
 |---|---|---|
-| `deepseek_v3`、`deepseek_v4` | 正数，默认 `1e-3`。 | 默认关闭。普通 `full_preload` 训练可用正权重启用逐文档辅助损失。 |
+| `deepseek_v3`、`deepseek_v4` | 正数，默认 `1e-3`。 | 逐文档辅助损失默认关闭，使用前请核对下文的路由器限制。 |
 | `inkling2_loop` | 正数，默认 `1e-3`。 | 省略。 |
 | 其他 MoE 家族，包括 Qwen3、Qwen3.5、GPT-OSS、Gemma4 和 Kimi | 省略。 | 省略。 |
 
@@ -853,8 +957,12 @@ Kimi-VL 继承了 DeepSeek 解码器的专家选择偏置。可将两个系数�
 要保留原训练目标，请省略 `moe_aux_loss_coeff`。预训练和 SFT 也可显式设为零。
 RL 请省略该字段或保持 `None`。填写任何数值都会报错，包括零。
 
-启用时可设置 `moe_aux_loss_coeff=1e-4`，同时使用 `train.data_loading="full_preload"`、
-`pp=tp=cp=1`，并关闭 MTP。路由器已自带辅助损失时，重复启用会报错。
+Grain 使用此项损失时，每层 MoE 需要独立路由器。请用按文档隔离的 FlexAttention、
+`pp=tp=cp=ep=1` 和 AdamW，设置 `compile=False`，省略 MTP、LoRA、参数冻结、
+校准和运行时覆盖项。此 AdamW 检查点路径不支持哈希路由表。
+
+历史 `full_preload` 配方若设置正数 `moe_aux_loss_coeff`，须采用 `pp=tp=cp=1` 并关闭 MTP。
+路由器已自带辅助损失时，重复启用会报错。
 辅助损失先在每个微批内对文档和路由层取平均，
 再对梯度累积组和数据并行进程取平均。填充位置不参与计算。跨行文档的每一段单独计入，
 因此即使 token 总数相同，改变打包方式也可能改变辅助损失。
@@ -865,17 +973,31 @@ RL 请省略该字段或保持 `None`。填写任何数值都会报错，包括�
 
 ### LoRA
 
-在支持的路径上从基础权重开始，设置 `initial_load_model_only=True`。
-按步保存的检查点排除冻结的基础权重，恢复时保留原始基础权重，并保持适配器布局与目标不变。
-Kimi 教程采用全量训练。
+内置在线 RL 运行时会在分配进程前拒绝 LoRA。分布式发布端仍需验证合并后的策略权重。
 
-| 字段 | 默认值 | 如何选择 |
+与 Kimi 教程一样，全量训练时省略 `ModelConfig.lora` 或传入 `None`。
+如需低秩适配，从 `titaninfra.config` 导入 `LoRAConfig`，构造 `ModelConfig` 时传入
+`lora=LoRAConfig(rank=8)`。按默认 alpha 计算，适配器更新量会乘以 2。
+各训练阶段共用这一配置。实际支持范围取决于投影结构、并行布局、优化器和训练路径。
+
+| `LoRAConfig` 字段 | 默认值 | 如何选择 |
 |---|---|---|
-| `lora_rank` | `None` | `None` 表示关闭 LoRA，其余 LoRA 项须保持默认值。启用时填写正整数，GroupedLinear 要求 8 的倍数。 |
-| `lora_alpha` | `16.0` | 取有限正数，更新量乘以 alpha 除以秩。 |
-| `lora_target_modules` | `None` | `None` 选中所有支持的投影。手动指定时至少填写一个完整名称的后缀，不用通配符。`[]` 无效。 |
-| `lora_trainable_modules` | `[]` | 按配置路径保留全量可训练模块。两个 LoRA 列表中的名称各自不得重复、为空或带首尾空格。 |
-| `lora_expert_adapter_layout` | `"per_expert"` | 默认每个专家独享一对因子。仅 MoE 可用 `shared_outer` 在 EP 间复制模型维一侧的因子（W13 的 A 和 W2 的 B）。 |
+| `rank` | 必填 | 正整数。若目标 GroupedLinear 投影要求按 8 对齐，请用 8 的倍数。 |
+| `alpha` | `16.0` | 有限正数，缩放系数为 `alpha / rank`。 |
+| `target_modules` | `None` | 默认自动选择所有支持的投影。也可列出一个或多个模块全名的后缀，每项都应匹配到支持的投影。 |
+| `trainable_modules` | `[]` | 这些模块保留全量训练，不要为相同权重再指定适配器。 |
+| `expert_adapter_layout` | `"per_expert"` | 默认每个专家独享一对因子。兼容的分组专家可用 `"shared_outer"` 共享 W13 的 A 和 W2 的 B。 |
+
+两个列表中的路径均须非空，各自不得重复或使用通配符。首次加载已核验的基础权重时，
+设置 `initial_load_model_only=True`。按步保存的适配器检查点不包含冻结的基础权重。
+续训时保持原基础权重、秩、缩放系数、目标投影、全量训练模块和布局不变。
+关闭 `last_save_model_only` 和 `last_save_in_hf`。合并导出时，
+使用完整的未分片张量单独调用 [`save_merged_hf`](../../titaninfra/lora_export.py)。
+训练末步的 HF 导出器会拒绝尚未合并的适配器因子。
+
+迁移 Python 配方时，将旧的扁平字段（如 `lora_rank=8, lora_alpha=32`）改成
+`lora=LoRAConfig(rank=8, alpha=32)`，不要混用。回放历史实验时，先用运行收据核验原清单，
+再将模型段传给 `ModelConfig.from_manifest`。保留原始文件不变。
 
 ## TrainConfig
 
@@ -883,9 +1005,9 @@ Kimi 教程采用全量训练。
 
 | 字段 | 默认值 | 如何选择 |
 |---|---|---|
-| `local_batch_size` | 必填 | 每个 DP rank 每个微批的行数。在 RL 中与 `seq_len` 相乘得到每个 rank 的物理打包容量，单位为 token。 |
-| `global_batch_size` | `-1` | 普通训练填正整数行数，或用 `-1` 表示[一个累积组](#并行与显存)。Grain 恢复时沿用已保存的 token 预算。RL 可省略此项，由[采样设置](rl-settings.md#1-配方)推导名义槽位数。 |
-| `seq_len` | 必填 | 行宽。增大它会提高 Grain 预算并改变打包。构建模型时还会检查上下文上限。GPT-OSS 最多 131,072 个 token，Kimi K3 的 `debugmodel` 最多 16,384 个，`Kimi-K3` 最多 262,144 个。 |
+| `local_batch_size` | 必填 | 每个 DP rank 每个微批可容纳的行数。在 RL 中与 `seq_len` 相乘得到每个 rank 的物理打包容量，单位为 token。 |
+| `global_batch_size` | `-1` | Grain 按记录训练时直接计样本数，按 token 打包时将正整数值乘以 `seq_len` 得到[全局输入目标](#并行与显存)。支持自动推导时可用 `-1`，恢复时可继承已存预算。RL 可省略此项，由[采样设置](rl-settings.md#1-配方)推导名义槽位数。 |
+| `seq_len` | 必填 | 移位后每行的输入上限。改变行宽会影响打包的 token 预算，按记录计数时每步样本数不变。构建模型时还会检查上下文上限。GPT-OSS 最多 131,072 个 token，Kimi K3 的 `debugmodel` 最多 16,384 个，`Kimi-K3` 最多 262,144 个。 |
 | `optimizer` | 必填 | 选择一个[优化器](#优化器与-lr-调度)。它同时保存 AdamW 参数组的配置。 |
 | `scheduler` | 必填 | 选择一个[学习率调度器](#优化器与-lr-调度)，显式指定预热方式。 |
 | `max_grad_norm` | 必填 | 更新前裁剪全局梯度范数。设为 `0` 会把非零梯度裁到零。 |
@@ -919,10 +1041,9 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
-    num_workers=0,  # Packing runs in this process.
+    grain_budget_policy="cumulative",  # Stay close to the token budget without splitting messages.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # One local row per rank gives four rows per optimizer update.
+    # Target four full rows of input tokens. Keep the last conversation intact.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
@@ -960,13 +1081,29 @@ train = TrainConfig(
 
 | 模式 | 使用条件 |
 |---|---|
-| `"auto"` | 默认值。布局和设备允许时选 `"all_groups"`，其他情况即时执行。 |
+| `"auto"` | 默认值。符合条件的固定整步使用 `"all_groups"`，仅组数变化时使用 `"per_group"`，其余即时执行。 |
 | `"off"` | 即时执行，适合建立基线或处理变化的输入形状。 |
 | `"all_groups"` | 一次捕获全部微批组。组数和张量形状都要固定。 |
 | `"per_group"` | 各组重放同一张图，组数可变。各组结构、张量元数据和接收梯度的参数须一致。保持 `fsdp_defer_gradient_reduction=False`。逐组归约可能改变 HSDP 通信耗时和舍入误差。 |
 
+**Grain 捕获**要求设备支持、稠密文本模型、AdamW、Flex、`block_causal`
+和 `tp=pp=cp=ep=1`。提前准备和按需构建的训练行共用同一套检查。
+
+- 精确预算下，`hard_truncate` 文本循环时组数固定。使用 `grain_end_policy="infinite"`。
+  单条严格结束的 `no_pack` 文本流默认即时执行。显式捕获须指定 `steps` 和正的
+  `global_batch_size`，标签移位后每条真实行须满宽且全部位置有监督。
+- 累计预算支持逐组重放。无限循环的 `sentence_boundary` 文本须显式指定步数，
+  严格结束的有限配额 `hard_truncate` 文本按数据推导步数。每组物理形状固定，
+  按当步实际行数、填充和全局分母校验。此模式不支持延迟梯度归约。
+
+两种模式都可[按流统计交叉熵](training-settings.md#比较各数据流的损失)。
+权重范数和奇异值熵在更新提交后于图外采样。带验证、加权输入、
+裁剪、分块指标、MoE 健康度、冻结参数或 LoRA 时使用即时执行。
+续训时 `"auto"` 沿用存档模式，包括历史即时执行。须保留原 DP 布局、每卡批量和
+梯度归约设置。比较捕获和即时执行时，两边要用相同的归约方式。
+
 普通训练显式要求捕获时，会在加载加速器插件后、打开运行目录前检查设备支持。
-设备不支持、使用 Grain、`ep>1`、模型带多模态编码器、普通训练采用 `varlen` 注意力，
+设备不支持、`ep>1`、模型带多模态编码器、普通训练采用 `varlen` 注意力，
 或 [`moe_aux_loss_coeff`](#moe-模型选项) 为正数时，显式要求捕获会报错。
 Kimi-VL 即使处理纯文本也会检查图像占位符，因此 `"auto"` 对它使用即时执行。
 RL 另有[训练图限制](rl-settings.md#训练图捕获)。
@@ -1011,10 +1148,9 @@ TorchTitan 会导入列表中的模块，并对匹配的组件应用替换函数
 
 `train.optimizer` 提供三种正式选项。通用训练可选 `AdamWConfig`，默认使用融合实现（`implementation="fused"`）。
 `MuonAdamWConfig` 适合按张量大小选择 Muon 参数的混合配方。新建分布式 Muon 任务时，
-在支持的 Kimi K3 和 [Mini 布局](#mini-distmuon)上优先选 **`DistMuonConfig`**，让 FlexShard 按完整逻辑矩阵分配计算。
+在支持的 [Kimi-VL](#kimi-vl-distmuon) 和 [Inkling 2 Mini](#mini-distmuon) 布局上使用 **`DistMuonConfig`**。TorchTitan FlexShard 按完整逻辑矩阵分配计算，负责动量、重分布和回写。TitanInfra 对每个矩阵独立执行五次多项式 Newton–Schulz 迭代，包括每个专家的各个投影。模型适配器核对矩阵边界和参数归属。
 
-从 MuonAdamW 切换到 DistMuon 时，用模型权重启动新任务，重新初始化优化器和调度器。
-核对参数分组、`muon_lr` 和 `muon_scale_factor`。从 DistMuon 完整断点续训时，沿用原优化器、布局和后端。
+`lr` 设置 AdamW 基础学习率，`muon_lr` 设置矩阵组基础学习率。训练时要核对调度后各组的实际学习率。完整续训须沿用保存时的优化器、布局、后端、精度和编译设置。切换优化器或后端时，只加载模型权重，在新目录中重新初始化优化器和调度器。
 
 从 `titaninfra.config` 导入以下具体类型。`TrainConfig` 要求各选一个优化器和调度器，
 普通训练与 RL 使用相同的入口。Python 构造器自动填入 `name`。传字典给 `model_validate` 时，
@@ -1024,7 +1160,7 @@ TorchTitan 会导入列表中的模块，并对匹配的组件应用替换函数
 |---|---|---|
 | `AdamWConfig` | `"AdamW"` | 所有可训练参数都走 AdamW。若要把部分矩状态移到主机，使用此类型。省略所有 Muon 字段。 |
 | `MuonAdamWConfig` | `"MuonAdamW"` | 对符合条件的矩阵使用 Muon，其他参数用原生 AdamW。显式设置[十项矩阵参数](#muonadamw)和 `state_dtype="fp32"`。 |
-| `DistMuonConfig` | `"DistMuon"` | Kimi K3 或受支持的 [Mini 布局](#mini-distmuon)使用 FlexShard 还原完整矩阵。Mini 要显式指定编译选项，K3 要省略。 |
+| `DistMuonConfig` | `"DistMuon"` | 新任务默认使用 TitanInfra 后端即时执行 Newton–Schulz。模型和并行布局决定哪些矩阵可以使用它。 |
 | `CosineSchedulerConfig` | `"cosine"` | 预热后按余弦曲线衰减。 |
 | `LinearSchedulerConfig` | `"linear"` | 衰减阶段按线性曲线降低学习率。 |
 | `SqrtSchedulerConfig` | `"sqrt"` | 衰减阶段按平方根曲线降低学习率。 |
@@ -1037,7 +1173,8 @@ TorchTitan 会导入列表中的模块，并对匹配的组件应用替换函数
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `steps` | `100` | 使用 `proportion`、无配额或 `full_preload` 搭配 `choose` 时显式指定。使用 `repeat` 或 `streaming` 搭配有限配额 `choose` 时省略。 |
+| `steps` | `100` | 使用 `proportion` 或无配额时显式指定。使用 `choose` 或 `repeat` 时省略，根据打包结果推导步数。 |
+| `mix_unit` | `None` | [混合单位](data.md#混合与调度)。省略时新开训练采用默认值，恢复时继承已保存的单位。显式选项为 `"input_tokens"` 和 `"row"`。使用 `choose`、`repeat` 或 RL 时省略。 |
 | `optimizer.implementation` | `"fused"` | `fused` 兼容两种矩状态精度。`foreach` 和 `for-loop` 要求 `optimizer.state_dtype="fp32"`，`fused_opt_states_bf16` 要求 `"bf16"`。 |
 | `optimizer.state_dtype` | 必填 | 设为 `"fp32"` 时，AdamW 的一阶矩和二阶矩跟随参数精度。若要保留 FP32 主权重并用 BF16 存储矩状态，请给 TorchTitan AdamW 或 DistMuon 中的 AdamW 参数组设置 `"bf16"` 和 `param_dtype="fp32"`。`MuonAdamW` 只支持 `"fp32"`。`muon_ns_dtype` 单独控制 Newton–Schulz 的计算精度。 |
 | `optimizer.adamw_moment_cpu_offload_fraction` | `0.0` | 放入主机锁页内存的本地矩状态字节比例（0–1），按完整参数向上取整。正值要求 Grain、`AdamWConfig`、`model.cpu_offload=False`、融合实现及连续存储的 CUDA 参数。先用能满足显存预算的最小比例。 |
@@ -1076,7 +1213,7 @@ MuonAdamW 跳过冻结参数。可训练张量的元素总数达到 `muon_min_nd
 三维和四维专家张量可以沿专家轴分片。若沿末两维中的任一维实际拆分了单个矩阵的行或列，
 Muon 构造器会在此模式下拒绝该布局。
 
-下表字段均属于 `train.optimizer`。前十项是 MuonAdamW 和 Mini DistMuon 必填的显式选择。表内数字是字段声明值，Mini 的固定要求见右栏。
+下表字段均属于 `train.optimizer`。MuonAdamW 须显式填写前十项。Kimi-VL 和 Mini 的 DistMuon 须显式填写其中八项，`muon_gather_mode` 和 `muon_include_router` 可省略，分别自动取固定值 `True` 和 `False`。请设置 `muon_min_ndim_size=4096`、`muon_scale_factor=0.2`。K3 按名称选矩阵，规则见下文。
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
@@ -1086,14 +1223,14 @@ Muon 构造器会在此模式下拒绝该布局。
 | `muon_ns_steps` | `5` | Newton–Schulz 迭代次数，范围 1–20。 |
 | `muon_weight_decay` | `0.0` | Muon 解耦权重衰减。 |
 | `muon_min_ndim_size` | `4096` | MuonAdamW 按整个二维、三维或四维张量的元素总数判断是否达到阈值。 |
-| `muon_include_router` | `False`，K3 DistMuon 为 `True` | MuonAdamW 设为 `True` 时仅取消对二维参数名中 `gate` 的排除，元素数阈值仍然有效。Mini DistMuon 必须为 `False`。 |
-| `muon_ns_dtype` | `"bf16"` | Newton–Schulz 计算精度。K3 DistMuon 固定为 BF16。Mini 支持 FP32 的布局见下表。 |
-| `muon_scale_factor` | `1.0`，K3 DistMuon 为 `0.2` | 更新缩放系数。两种 DistMuon 都要求 `0.2`。 |
-| `muon_gather_mode` | `False` | MuonAdamW 设为 `False` 时对二维权重的各个分片做 BlockMuon 近似计算，全量恢复 Grain 检查点时须保持 DP 总度数和每个副本的分片数不变。设为 `True` 时聚合完整二维矩阵执行 Newton–Schulz，其余检查通过后可扩缩容。Mini DistMuon 必须设为 `True`。 |
-| `dist_muon_compile_ns` | `None` | Mini 纯文本 SFT 或 GRPO 使用 DistMuon 时，设为 `False` 即时执行 Newton–Schulz。只有 EP4 布局下的 TitanInfra 优化器可设为 `True` 来编译执行。Kimi K3 省略此项。 |
-| `dist_muon_ns_backend` | `None` | Mini 默认用 TitanInfra 后端的五次多项式 Newton–Schulz 迭代（`titaninfra`）。`torchtitan` 参照实现要求即时执行 BF16，重启时保持后端一致。 |
-| `max_nccl_ctas_for_comms` | `None` | 仅 DistMuon 可限制矩阵传输的 NCCL 线程块数。省略时 Kimi K3 保持 8，Mini 不设上限。`0` 取消限制。正整数最大为 `2147483647`，要求 CUDA/NCCL 且参数驻留 GPU。减小上限可能为计算留出更多资源。 |
-| `muon_ns_inductor_deterministic` | `None` | MuonAdamW 或编译版 Mini DistMuon 可显式开关 Inductor 确定性。原生参照和即时执行 Mini 省略。回放时保持一致。 |
+| `muon_include_router` | MuonAdamW 为 `False`，DistMuon 为 `True` | MuonAdamW 设为 `True` 时仅取消对二维参数名中 `gate` 的排除，元素数阈值仍然有效。K3 用 Muon 更新路由器。Kimi-VL 和 Mini 自动取 `False`，可训练路由器交给 AdamW。 |
+| `muon_ns_dtype` | `"bf16"` | Newton–Schulz 计算精度。Kimi K3 和 Kimi-VL DistMuon 固定为 BF16。Mini 支持 FP32 的布局见下表。 |
+| `muon_scale_factor` | MuonAdamW 为 `1.0`，DistMuon 为 `0.2` | 除下文 V4 混合迭代外，DistMuon 使用 `match_rms_adamw`。每个形状为 `m × n` 的逻辑矩阵，其调度后的 Muon 学习率乘一次 `0.2 × √max(m, n)`。 |
+| `muon_gather_mode` | `False` | MuonAdamW 设为 `False` 时对二维权重的各个分片做 BlockMuon 近似计算，全量恢复 Grain 检查点时须保持 DP 总度数和每个副本的分片数不变。设为 `True` 时聚合完整二维矩阵执行 Newton–Schulz，其余检查通过后可扩缩容。Kimi-VL 和 Mini DistMuon 自动取 `True`。K3 省略此项。 |
+| `dist_muon_compile_ns` | `None` | 省略或设为 `False` 时即时执行 Newton–Schulz。仅 Mini EP4 的 `"titaninfra"` 后端支持 `True`。此项与 `model.compile` 独立。 |
+| `dist_muon_ns_backend` | `None` | 新配方默认解析为 `"titaninfra"`，精简导出也会记录实际后端。K3 和 Mini 可选 `"torchtitan"` 做即时 BF16 参照。恢复时保持原后端。 |
+| `max_nccl_ctas_for_comms` | `None` | 仅 DistMuon 可限制矩阵传输的 NCCL 线程块数。省略时 Kimi K3 保持 8，Kimi-VL 和 Mini 不设上限。`0` 取消限制。正整数最大为 `2147483647`，要求 CUDA/NCCL 且参数驻留 GPU。减小上限可能为计算留出更多资源。 |
+| `muon_ns_inductor_deterministic` | `None` | MuonAdamW 或编译版 Mini EP4 DistMuon 可显式开关 Inductor 确定性。即时执行时省略。恢复时保持一致。 |
 | `muon_qk_clip_tau` | `None` | 仅限 MuonAdamW。设为有限正数可启用每次优化器更新后执行的额外 [QK-Clip 钩子](../en/research.md#qk-clip-thresholds)（英文）。 |
 
 钩子将每个注意力头的 Q、K 权重的 Frobenius 范数相乘，除以 `sqrt(头宽)`，
@@ -1108,55 +1245,120 @@ MLA 仅用 NoPE 分量和对应的宽度计算。GQA 多个查询头共享 K 时
 或融合 QKV 布局无法识别时，注册钩子前会报错。分布式权重可使用普通行分片、
 列分片或复制，暂不支持部分归约和交错分片。
 
-Kimi K3 DistMuon 要求 `data_loading="full_preload"` 和 `tp=1`。布局由 FlexShard 管理，
-请省略 `muon_gather_mode` 和 `muon_min_ndim_size`。DistMuon 根据参数名选择矩阵，
-包含路由权重。`layer_lr_overrides` 和 `freeze_params` 的规则不得匹配这些矩阵。
-缩放系数、路由选择和精度沿用上表固定值。
-如果旧版导出文件记录了通用 Muon 默认值，请用 `TrainConfig.from_manifest` 读取。
+**Grain 文本训练的逐头 DistMuon。** 对支持的文本解码器，选用
+`DistMuonConfig` 后，优化器会先用分片前的融合 QKV 权重总元素数与
+`muon_min_ndim_size` 比较。达到阈值时，`qkv` 布局按注意力头分别
+更新查询、键和值。共享的键头或值头只更新一次，动量仍按原参数形状
+保存。沿用现有 Grain、精度和并行配置即可，无需新开关。
+
+将选定的 FULL 断点交给预检后，可用 `plan.explain` 查看实际布局。
+恢复 `matrix` 断点时沿用整块投影更新。切换布局时仅加载权重，重新
+初始化优化器和调度器。这项调整不改变视觉模型和 RL 配方。
+
+**DeepSeek V4 DistMuon** 在发布版结构上使用 8+2 次 Newton–Schulz 迭代。
+选择 `DistMuonConfig`，省略 `muon_min_ndim_size`、`muon_ns_steps` 和
+`muon_scale_factor`。矩阵组默认沿用基础学习率和权重衰减，也可分别指定。
+每个逻辑矩阵只缩放一次，系数为 `0.18 × √max(m, n)`。嵌入层、输出头、
+RMSNorm 和 mHC 静态系数由 AdamW 更新。
+
+小规模集成检查可选 `deepseek_v4/torchtitan_debugmodel`。当前路径要求 Grain
+单流纯文本、`grain_end_policy="infinite"`、DP2、标准 EP1 或 EP2，TP、PP、CP
+均为 1。使用 BF16 计算、FP32 主权重和优化器状态，关闭 MTP，设
+`compile=False`。小模型只检查更新布局。Flash 和 Pro 的整模显存需求和训练
+效果仍需单独验证。恢复旧断点时保留原优化器。
+
+**Kimi K3 DistMuon。** Grain 使用具名矩阵，MLA 和 KDA 按逻辑块分别更新，路由器归 Muon。
+省略 `muon_gather_mode` 和 `muon_min_ndim_size`。使用单个本地文本流、原生分词器、
+`hard_truncate` 和 `add_bos_eos=True`，显式指定 `steps`，保留默认 `exact` 预算和 `strict` 耗尽策略。
+选择 `attn_backend="varlen"`、`attn_mask_type="block_causal"`、`tp=pp=cp=1`，
+使用可整除 `dp_shard` 的标准 EP 和原生路由器。FP32 主权重与状态常驻设备，使用 BF16 计算，
+Newton–Schulz 使用即时执行的 BF16 实现，缩放系数为 0.2。
+省略自定义参数组、冻结、LoRA、MTP、验证流、校准和运行时覆盖项。
+`accelerator_graph` 使用 `"auto"` 或 `"off"`。续训须保留已保存的后端，旧加载器的游标仍需
+单独证明连续性。以下仅演示优化器配置。
+
+```python
+from titaninfra.config import DistMuonConfig
+
+optimizer = DistMuonConfig(
+    lr=1e-4, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.1,
+    state_dtype="fp32", muon_lr=1e-4,
+)
+assert optimizer.model_dump(exclude_defaults=True)["dist_muon_ns_backend"] == "titaninfra"
+```
+
+恢复旧 K3 任务时，把保存的训练配置交给 `TrainConfig.from_manifest`。如果旧 K3 清单没有后端字段，读取时会保留 `"torchtitan"`，也能处理旧版导出记录的通用 Muon 默认值。精确恢复时保持原后端。
 
 `MuonAdamW` 可使用独立学习率（`muon_lr=0.02`、`muon_scale_factor=1.0`）
 或共享学习率（`muon_lr == lr`、`muon_scale_factor=0.2`）。模型没有特殊精度要求时，
 建议从 `optimizer.state_dtype="fp32"` 和 `param_dtype="fp32"` 开始。
 
-Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 中设置
-`dtype="bf16"`、`param_dtype="fp32"`，在优化器上设置
-`state_dtype="bf16"`。[Mini DistMuon 完整配方](training.md#纯文本-sft-的-distmuon-配置)
-使用共享学习率，并列出了配套的并行布局和检查点设置。
+### Kimi-VL DistMuon
+
+以下 Instruct 候选配方均用 4 个训练进程（`dp_replicate=2`、`dp_shard=2`、`ep=2`）、
+标准 EP 和块因果 FlexAttention。使用 BF16 计算、FP32 主权重和优化器状态，
+该布局仅支持 `"titaninfra"` 后端即时执行 BF16 Newton–Schulz，可省略 `dist_muon_ns_backend` 和 `dist_muon_compile_ns`。
+冻结包含投影层的 `vision_encoder`，保留原生 QK-Clip，省略 `muon_qk_clip_tau`。
+矩阵组的初值为 `muon_lr=5e-6`，含可训练路由器的 AdamW 组初值为 `lr=1e-6`。
+端到端 GPU 验证尚未完成。
+
+- [图文 SFT](../../recipes/kimi_vl/sft_dist_muon.py) 用 4 张卡。指定 Instruct HF 路径和一份
+  本地 Parquet，用户消息含 PNG 图像和文本块，随后是助手的文本回复。
+  `family` 和 `tokenizer_name` 均填 `"kimi_vl"`，设置 `sft_mask_mode="manual"`
+  和 `resolution_policy=ResolutionPolicy()`。
+  Grain 按完整对话打包（`full_sample`，不额外加 BOS/EOS），训练时全量重计算并冻结专家偏置。
+  设置 `repeat=1`、`cumulative` 和 `strict`，省略 `steps`。每次更新以 8 × 2,048 个输入
+  token 为目标，Grain 据此推导通过筛选的对话训练一遍所需的步数。
+- [Geometry3K GRPO](../../examples/rl/kimi_geometry3k_dist_muon.py) **另需 4 张卡**运行 4 个
+  vLLM 副本。只启动一个控制器，每轮抽 4 题，每题生成 4 个回答，通过 NCCL 同步发布权重。
+  省略 `train.data_loading`，这些单轮图像请求关闭专家路由回放。
 
 ### Mini DistMuon
 
-纯文本 SFT 和 GRPO 都要保持 `model.cpu_offload=False`。
-EP4 和 EP8 都要求本地矩阵分片驻留在 GPU 上。
+三个候选配方均按单机 8 个训练进程和 EP8 配置，端到端 GPU 验证尚未完成。
+保持视觉编码器冻结和 `model.cpu_offload=False`。矩阵组学习率 `muon_lr` 和
+AdamW 组学习率 `lr` 分别设置，初值可以相同。配方对共享循环层使用 0.5 倍率，
+请核对调度后各参数组的实际学习率。
 
-将 `DistMuonConfig(...)` 传给 `TrainConfig` 的 `optimizer`。与 `MuonAdamW` 一样，必须显式填写表中从 `muon_lr` 到
-`muon_gather_mode` 的十项参数，即使数值与表中默认值相同。Mini DistMuon 对每个
-完整逻辑矩阵执行 Newton–Schulz，W13 的门控投影和上投影分开计算。
-设置 `muon_gather_mode=True`、`muon_scale_factor=0.2`、`muon_min_ndim_size=4096`、
-`muon_include_router=False`，并保持 `muon_momentum` 小于 1。可训练的路由器由 AdamW 更新。
-设置 `freeze_params=["vision_encoder"]`，省略 `muon_qk_clip_tau` 和 `vision_training`。
+| 入口 | 数据与调度 | `muon_lr` / `lr` 初值 |
+|---|---|---|
+| [文本预训练或 CPT](../../recipes/inkling2_mini/pretrain.py) | 单条 JSONL 流，exact/strict，20 步。默认加载 HF 权重。设 `initial_weights=None` 时只用 HF 分词器，冻结的视觉模块未经训练。 | `1e-5` / `1e-5` |
+| [图文 SFT](../../recipes/inkling2_mini/sft.py) | 单条 Parquet 消息流，cumulative/infinite，15 步。使用已预训练的视觉权重。 | `5e-6` / `5e-6` |
+| [文本 GRPO](../../recipes/inkling2_mini/grpo.py) | 一个控制器，训练和生成共用 8 张卡，计划 2 步。实验性 [Base 图文配方](rl.md#mini-base-图文-grpo) 有单独的筛题和回放要求。 | `5e-6` / `1e-6` |
 
-- **纯文本 SFT** 使用 Grain。设置 `model.freeze_expert_bias=True`，在 `TrainConfig` 中设置
-  `grain_budget_policy="cumulative"`、`grain_end_policy="infinite"`、
-  `deterministic_training=True`、`shuffle=False` 和 `num_workers=0`。
-  显式指定 `seed` 和 `steps`。使用 `chunked_loss=True`、`loss_num_chunks=8`、
-  `local_batch_size=1`、`global_batch_size=8`，`seq_len=512` 或 `1024`。
-  建议先使用 `ep_backend="standard"`。切换[专家通信后端](#moe-模型选项)后，
-  仍须保留完整的逻辑矩阵。
-- **[纯文本 GRPO](rl-settings.md#mini-distmuon)** 直接接收 rollout 批次。
-  省略 `train.data_loading`，设置 `ep_backend="standard"`。保持 `train.chunked_loss=False` 和 `train.loss_num_chunks=1`，
-  通过 `algorithm.num_loss_chunks` 配置策略损失分块。
+已有任务保留 [AdamW 预训练](../../recipes/inkling2_mini/pretrain_adamw.py)、
+[AdamW SFT](../../recipes/inkling2_mini/sft_adamw.py) 或
+[MuonAdamW GRPO](../../recipes/inkling2_mini/grpo_muon_adamw.py) 的原始设置。
 
-两种训练都使用 8 张训练卡，设置 `tp=cp=pp=1`，并显式指定 `dist_muon_compile_ns`。
-断点恢复时，优化器、布局和 Newton–Schulz 后端须与检查点一致。
+Mini 对 W13 的门控投影和上投影分开计算，共享循环层的每个物理参数只更新一次。按 [SFT 示例](training.md#纯文本-sft-的-distmuon-配置)显式填写八项 Muon 参数。设置 `freeze_params=["vision_encoder"]`，省略 `muon_qk_clip_tau` 和 `vision_training`。
+
+- **Mini Grain** 要求 BF16 计算、FP32 主权重、`state_dtype="bf16"` 和
+  `chunked_loss=True`。使用 DistMuon 时设 `freeze_expert_bias=True`。
+  根据模型上下文上限和显存预算选择 `seq_len`，确保
+  `local_batch_size × seq_len` 能被 `loss_num_chunks` 整除。
+- **图文 SFT** 使用原生图像分辨率策略、`full_sample` 和块因果 FlexAttention。
+  配方使用 2,048 个位置，每个 rank 两行，损失分八块计算。更长的行也能打包多条对话。
+  有限配额使用 cumulative/strict 并省略 `steps`。若按顺序交付 `no_pack` 消息，
+  还须设 `shuffle=False`，将 `global_batch_size` 设为 `DP × local_batch_size` 的正整数倍，
+  并确保配额能分成完整的全局批次。
+- **输入顺序和执行方式** 可分别设置。SFT 配方保留原始顺序、固定种子和确定性训练。
+  若需打乱 `full_sample` 样本，
+  设 `shuffle=True` 并在恢复时沿用原 `shuffle_seed`。模型编译使用 Mini 默认区域，
+  与 Newton–Schulz 编译独立。联合训练独立 DSpark 草稿时须设 `model.compile=False`。
+- **[文本 GRPO](rl-settings.md#mini-distmuon)** 直接接收 rollout 批次。
+  省略 `train.data_loading`，设置 `ep_backend="standard"`、`train.chunked_loss=False`
+  和 `train.loss_num_chunks=1`。示例使用 FP32 状态和 `algorithm.num_loss_chunks=8`。
+
+Mini DistMuon 使用 8 张训练卡，设置 `tp=cp=pp=1`。省略 `dist_muon_compile_ns` 即可即时执行。断点恢复时，保持并行布局和 Newton–Schulz 设置不变。
 
 | `ep` | `dp_replicate × dp_shard` | Newton–Schulz 执行方式 |
 |---|---|---|
-| 8 | 1 × 8 | 设置 `dist_muon_compile_ns=False` 和 `muon_ns_dtype="bf16"`，省略 `muon_ns_inductor_deterministic`。 |
-| 4 | 2 × 4 | TitanInfra 后端既能即时执行，也能编译执行。仅编译执行时可设置 `muon_ns_inductor_deterministic`。TorchTitan 参照实现只支持即时执行 BF16。 |
+| 8 | 1 × 8 | 两种后端均要求即时执行，设置 `muon_ns_dtype="bf16"` 并省略 `muon_ns_inductor_deterministic`。 |
+| 4 | 2 × 4 | `"titaninfra"` 可即时或编译执行 BF16 和 FP32。只有 `dist_muon_compile_ns=True` 时才能设 `muon_ns_inductor_deterministic`。`"torchtitan"` 仅支持即时 BF16。 |
 
 ### 参数组
 
-**Kimi-VL 使用 AdamW 和 `full_preload` 时**，优化器按声明顺序对注册参数名
+**Kimi-VL AdamW 示例。** 优化器按声明顺序对注册参数名
 做正则匹配。每个参数归入首个命中的组。开头的 `^` 要求从参数名起始位置匹配，
 因此文本层规则会跳过 `vision_encoder.layers.*`。
 
@@ -1171,25 +1373,49 @@ EP4 和 EP8 都要求本地矩阵分片驻留在 GPU 上。
 用各组学习率更新。每组在每个模型分段中都必须分到可训练参数。
 本例保持 `pp=1`，换模型时请重新检查参数名。
 
-该模型的普通训练先匹配 `layer_lr_overrides`，再匹配 `freeze_params`，
-最后处理剩余参数。冻结规则会产生学习率为零的组，组内参数仍参与梯度计算。
-各规则应避免重叠，恢复训练时保持分组不变。RL 在创建优化器前冻结命中参数，
-应避免再为这些参数单独设置学习率。[Inkling 2 Mini](training.md#inkling-2-mini)
+**冻结参数。** 在支持的 Grain 布局上，`freeze_params` 在创建优化器前关闭命中参数的梯度。
+冻结参数保留权重，不占用优化器状态，也不参与梯度裁剪。只对可训练参数设置
+`layer_lr_overrides`。倍率设为 `0` 时，参数仍归优化器管理，梯度仍计入裁剪范数。
+[Inkling 2 Mini](training.md#inkling-2-mini)
 有独立的分组规则。只有 Inkling 2 Mini 支持同时使用 `layer_lr_overrides` 和 `MuonAdamW`。
 
-`full_preload` 的 AdamW 和 RL 使用 Python 正则表达式搜索参数名。例如，
+Qwen3、Qwen2.5 和 Llama 3 的稠密解码器在单阶段 Grain 训练中采用 AdamW 和
+`tp=pp=cp=ep=1`，且未启用 LoRA、MTP 和 TorchTitan 覆盖时，可用正则表达式选择冻结参数。
+例如 `freeze_params=[r"^layers\.0\."]` 冻结第一层。绑权参数须覆盖全部别名，保留至少一个
+可训练参数。无论是否冻结，均可用 `optimizer.layer_lr_overrides={"attention_norm": 0.5}`
+将仍可训练的注意力归一化参数的学习率减半。完整续训会核对原表达式和实际参数归属。修改冻结范围时，
+请只加载权重并在新目录启动。
+
+对受支持的纯文本 MoE 解码器，Grain AdamW 可同时冻结嵌入层并调整可训练门控参数的学习率。
+Moonlight SFT 对照在训练配置中设 `freeze_params=["tok_embeddings"]`，在优化器中设
+`layer_lr_overrides={"gate": 0.1}`。要求 `tp=pp=cp=1`，使用 Flex 和 `block_causal`，
+关闭编译和路由辅助损失，且不单独冻结路由器。该单阶段路径不支持视觉训练、LoRA、MTP 或
+TorchTitan 覆盖。CPU 已核对参数分组和小模型更新、恢复，所选专家布局还需实机验证。
+
+**恢复历史 `full_preload` 训练**时，保持原有冻结规则和参数分组。使用冻结规则保存的完整断点
+会记录冻结方式和参数归属。旧断点若没有该标识，沿用原冻结规则时须完整恢复训练状态，
+并核验原有的零学习率组。这些组仍计算梯度并参与裁剪。仅凭零学习率无法区分旧冻结规则
+和零倍率。对无标识的旧断点省略冻结规则时，仍按原有方式覆盖学习率。
+如需更改冻结规则，请在新的运行目录中仅加载模型权重。
+
+旧 `full_preload` 模型只要有参数关闭了梯度，TorchTitan 就会拒绝
+`last_save_in_hf=True`。如需保留可续训的末步 DCP，请同时关闭
+`last_save_model_only` 和 `last_save_in_hf`。对支持转换的完整模型，
+可在训练后[用 `to_hf` 转换已保存的断点](api.md#checkpoint-转换)。
+
+历史 `full_preload` AdamW 配方和 RL 使用 Python 正则表达式搜索参数名。例如，
 `freeze_params=["attention_norm|ffn_norm"]` 会匹配包含任一子串的名称。
-只匹配顶层输出权重时用 `r"^output\.weight$"`。RL 在修改梯度开关前逐项检查规则。
+只匹配顶层输出权重时用 `r"^output\.weight$"`。每条原有规则都须命中参数。
+冻结共享权重时须覆盖所有别名，并至少保留一个可训练参数。
+RL 在创建优化器前逐项检查规则并冻结命中参数。
 不同模型家族的内置视觉模块名可互为备选。旧版 RL 配方若用了 `|`，
 恢复优化器状态前请核对实际冻结的参数。
 
-**标准 Grain 路径**下，Qwen3、Qwen2.5 和 GPT-OSS 纯文本解码器应省略
-`freeze_params` 或传入 `[]`。这些解码器没有视觉编码器，预检会拒绝非空的冻结规则。
-标准 Grain 路径还需省略 `layer_lr_overrides`。
+Qwen3 MoE 和 GPT-OSS 纯文本解码器使用 Grain 时，省略 `freeze_params` 和 `layer_lr_overrides`。
 
-对支持冻结且仅声明 `vision_encoder` 这一个多模态编码器的模型，使用
-`freeze_params=["vision_encoder"]`、AdamW、`pp=tp=cp=ep=1` 和纯 `text` 流，
-省略媒体数据和验证流。Grain 会在创建优化器前冻结整个模块，并将其排除在优化器
+Kimi-VL 使用 AdamW 和[对应的 Grain 布局](training.md)时，支持
+`freeze_params=["vision_encoder"]`。冻结时须省略验证流和分层学习率。纯文本训练冻结视觉塔时，
+另行核对模型的 EP 和输入限制。Grain 会在创建优化器前冻结整个模块，并将其排除在优化器
 参数组之外。FULL 断点保留其权重，恢复时须使用相同的冻结布局。请核对
 [模型与并行布局限制](training.md#grain-dcp)。Mini 消息 SFT 遵循
 [独立的分组规则](training.md#inkling-2-mini)。
@@ -1198,7 +1424,7 @@ EP4 和 EP8 都要求本地矩阵分片驻留在 GPU 上。
 |---|---|---|
 | `layer_lr_overrides` | `None` | 正则按顺序匹配，取首个命中的组，倍率为有限非负数。 |
 | `freeze_params` | `None` | 冻结语义见上文，模块更名后重新检查分组。 |
-| `vision_training` | `None` | 普通训练用于 Mini 消息 SFT，使用 `data_loading="streaming"` 和 AdamW。请先清空 `freeze_params`。 |
+| `vision_training` | `None` | 普通训练用于 Mini 消息 SFT，使用 Grain 和 AdamW。请先清空 `freeze_params`。 |
 
 `VisionTrainingConfig` 的 `backbone`（不含连接器的视觉塔）和 `connector`
 （合并层或投影层）默认均为 `None`，沿用当前阶段设置，至少指定一组。
@@ -1206,7 +1432,7 @@ EP4 和 EP8 都要求本地矩阵分片驻留在 GPU 上。
 两者默认均为 `None`。`freeze=True` 使整组退出更新。可训练组的有限正倍率
 乘到调度后的基础学习率上。冻结组没有学习率。
 
-使用 `full_preload` 或 Qwen3 等文本解码器时，请省略此字段。
+旧预加载配方和 Qwen3 等文本解码器请省略此字段。
 要更新视觉组，消息数据流必须启用图像。RL 省略 `data_loading`，
 受支持的视觉模型只接受显式冻结（`freeze=True`），且要求 `pp=1`。
 
@@ -1228,33 +1454,96 @@ RL 要求 `train.moe_bias_schedule=None`。普通训练中，如果模型没有�
 需要零学习率阶段时只设置 `calibration_steps`。这时没有可加速或冻结的偏置更新，
 默认倍数也不会改变校准过程。
 
+### 多 token 预测
+
+预训练、CPT 和 SFT 在 `TrainConfig.speculative` 选择辅助训练方式。
+RL 只设置顶层 [`RLConfig.speculative`](rl-settings.md#mtpconfig)，省略嵌套的训练字段。
+省略或设为 `None` 时关闭辅助训练。训练不会自动开启推测解码。
+生成服务通过 [`generator.speculative`](rl-settings.md#选择推理时使用的草稿) 单独配置。
+
+从 `titaninfra.config` 导入 `MTPConfig` 或 `DSparkConfig`。模型决定预测深度。
+辅助损失缩放系数须为有限正数，默认 `mtp_scale=0.3`。
+
+- **内置预测头**。DeepSeek V3 671B、DeepSeek V4 Flash、Pro 以及 Qwen3.5 的稠密和 MoE 型号用
+  `speculative=MTPConfig()`。在 Grain 上使用 Flex、AdamW、`tp=pp=cp=ep=1` 和
+  `model.compile=False`。保持
+  `fsdp_unshard_in_current_stream=False`，省略 `moe_aux_loss_coeff`。
+  V3 注册表中的 16B、236B、Kimi-VL 和 Moonlight 衍生模型没有可训练预测头。
+  DeepSeek 的实验性 Grain 路径支持文本和无图消息，省略 LoRA、分层学习率覆盖和裁剪。续训时保持
+  `mtp_scale` 不变。各预测深度按各自有效标签计算损失，验证报告主模型损失。
+  历史 `full_preload` 检查点应按原输入路径恢复。
+  Qwen3.5 的 Grain 实验路径支持纯文本或无图消息，使用
+  `attn_mask_type="block_causal"` 和 `freeze_params=["vision_encoder"]`。
+  省略验证流和 `resolution_policy`。递归层和注意力层都必须在文档边界重置。
+  历史 Qwen3.5 预加载配方启用 MTP 时，训练流和验证流均限纯文本。
+  省略 `speculative.lr` 保留原生组学习率。在已支持的 AdamW 路径上，
+  `MTPConfig(lr=1e-5)` 只给预测头专属参数设置独立基础学习率。
+  共享嵌入和输出权重保留原分组，联合反传后只更新一次。
+  其他内置头优化器布局目前会拒绝显式设置该学习率。
+- **Mini 独立草稿**。用 `speculative=DSparkConfig(raw_model_path="/models/mini")`。
+  `raw_model_path` 必须是每个训练进程都能读取的绝对目录，包含原始 `config.json`
+  和 `mtp.safetensors`。主目标更新目标模型，草稿从分离梯度后的特征学习，
+  草稿损失只更新独立解码器。这是默认行为（`draft_only=False`）。
+  如需离线单训草稿，在 `train.speculative` 的 `DSparkConfig` 中设置
+  `draft_only=True`。使用单阶段 Grain、原始 HF 目标权重、
+  `freeze_expert_bias=True` 以及 AdamW 或 DistMuon。省略 LoRA、视觉训练、
+  专家偏置调度、NEFTune 和验证流。目标模型以评估模式运行，不计算梯度，
+  不创建目标优化器和学习率调度器。没有草稿监督的批次只推进数据游标。
+  精确续训需要同一份目标快照。最终 HF 导出只写草稿，引用原目标权重。
+  RL 必须保留 `draft_only=False`。
+  使用 BF16 和同步检查点，关闭 Grain 裁剪。预训练和 SFT 已支持的
+  DistMuon Grain 布局也可使用 `local_batch_size=2`。其他路径保持
+  `local_batch_size=1`。精确续训需要完整状态。
+  Grain 上设置 `anchors_per_document` 时须使用 `no_pack`，并满足
+  `local_batch_size * anchors_per_document <= anchors_per_microbatch`。
+  省略时仍按微批选锚点。锚点数量会影响各预测深度的监督量，
+  `anchor_chunk_size` 只决定每次处理多少个已选锚点。
+  草稿沿用主模型的优化器类型，单独管理裁剪、状态和步数。
+  草稿基础学习率取 `speculative.lr`（默认 `1e-5`），独立于主模型的学习率调度。
+  使用 DistMuon 时，符合条件的完整矩阵按原生 Muon 规则缩放，
+  小型融合权重、归一化、偏置和嵌入走 AdamW。
+  恢复历史实验时，即使主模型使用 DistMuon，也保留原草稿的 AdamW 状态。
+
+旧配方可继续用 `TrainConfig.mtp` 或顶层 `RLConfig.mtp`。原有的
+`MTPConfig(raw_model_path=...)` 仍表示独立草稿。保留原写法恢复历史运行。
+同一配置对象不能同时填写 `mtp` 和 `speculative`，即使其中一项为 `None`。
+
+两条路径都要求 `model.compile=False`、TP=CP=PP=1。自动模式会关闭图捕获。
+这组配置仍在试验中，各模型、各阶段的端到端训练和恢复尚待验证。
+
 ### 验证、数据加载与 checkpoint
 
-先选加载方式，再设加载进程数。Grain 可以使用独立进程。`full_preload` 在当前进程中打包，
-RL 直接接收 rollout 批次。后两种路径请省略进程数、核心分配和预取选项。
-如显式填写 `num_workers`，只能填 `0`。
-省略 `num_workers` 时，重新加载配方后切换加载方式仍会采用相应的默认进程数。
-显式填 `0` 时，切回 Grain 仍在当前进程加载。
+Grain [自动分配加载进程](data.md#训练行的准备方式)。各供数 rank 按待处理任务、
+分配的 CPU 核心和可用主机内存确定分词池和图像解码池的规模。
+`prefetch_depth` 限制单步内同时处理的窗口数，默认为 2。
+每个窗口单独限制字节数和像素数，调高前请核对主机内存。
+
+启动后将所有 rank 的进程池回执传给 `plan.explain(..., observed=receipt)`，
+通过 `grain_pools` 核对所选 rank 各池的实际进程数、CPU 编号和分配原因。
+没有回执时，进程数仍待核验。重启时 Grain 重新核对当前资源，保留已提交的输入游标。
+
+RL 直接接收 rollout 批次，请省略加载器预取设置。旧 `full_preload` 配方同样没有加载进程池。
 `grain_max_bytes`、`grain_max_pixels`、`grain_device_memory_budget` 和
-`grain_checkpoint_hash_workers` 仅供 Grain 使用。RL 绑定任务对、启用独立 MTP
-或为 DistMuon 显式设置 `dist_muon_compile_ns` 时，
+`grain_checkpoint_hash_workers` 仅供 Grain 使用。RL 绑定任务对、启用 MTP
+或使用 DistMuon 时，
 `resources.checkpoint_hash_workers` 控制检查点分片校验并发数，
 `resources.checkpoint_prefetch_depth` 控制分片内的预取深度（默认 0，范围 0–4）。
 详见 [RL 检查点计时和内存](training-settings.md#排查-rl-检查点保存耗时)。
 
 请从 Python 配方中删除 `persistent_workers`、`pin_memory`、`image_decode_workers`、
 `image_decode_prefetch`、`skip_corrupted_samples` 和 `max_consecutive_errors`。
-两个训练加载器都没有使用这些字段。`full_preload` 会跳过被拒绝的记录，遇到未预期的异常会报错，
-某个流没有可用打包行时也会报错。读取已校验的旧清单时使用
-`TrainConfig.from_manifest` 或 `RLConfig.from_manifest`。
+这些字段没有控制实际数据加载。读取已校验的旧清单时使用
+`TrainConfig.from_manifest` 或 `RLConfig.from_manifest`。Grain 清单读取器保留合法的历史规划窗口，
+将旧预取设置映射到 `prefetch_depth`，遇到冲突时拒绝加载。
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `data_loading` | `"streaming"` | 普通训练默认通过 Grain 读取索引数据。Kimi-VL 选 `"full_preload"`。RL 必须省略。恢复时保持原输入方式。 |
-| `grain_budget_policy` | `"exact"` | `exact` 逐步满足预算。`cumulative` 在完整消息行上选择最接近累计目标的前缀，尾批策略为 `strict` 或 `infinite`。每个规划器内部的校准步数必须为零。[双阶段 Qwen3 SFT](training.md#双阶段-grain-sftcp1) 将前 100 步校准作为独立阶段执行。 |
-| `grain_end_policy` | `"strict"` | 默认严格对齐，`drop_last` 丢弃不足的尾批，`infinite` 跨轮续读，`cycle` 逐流循环，要求明确步数、精确预算、纯文本硬截断且无配额。 |
+| `speculative` | `None` | 预训练、CPT 和 SFT 的[多 token 预测](#多-token-预测)。RL 省略此项。 |
+| `mtp` | `None` | 兼容旧训练配方，不能和 `speculative` 同时设置。 |
+| `data_loading` | `"streaming"` | 预训练、CPT、SFT 和配套验证默认用 Grain，已有的 `"streaming"` 写法仍有效。RL 必须省略。恢复时保持原输入方式。 |
+| `grain_budget_policy` | 绑定训练流前为 `"exact"` | 新训练的所有消息流使用 `full_sample` 和同类有限配额、保留 `strict` 且省略 `steps` 时，省略该字段自动采用 `cumulative`。`exact` 逐步满足预算。新训练采用 `cumulative` 和 `infinite` 时，若支持的打包布局中每组有多行且预算能容纳一个满组，则自动[按整组取数](data.md#为自己的数据选择预算)。符合条件的 `strict` 和 `full_sample` 有限配额训练也按整组取数，保留推导出的总步数。恢复时沿用保存的规则。单个 `no_pack` 流可固定每步记录数。有限配额的 `no_pack` 采用累计预算时，无权重纯文本可保留不足一批的满宽行，消息流须完整分批并使用 `strict` 和 `shuffle=False`。固定步数的 `no_pack` 无图文本或对话流使用 `infinite`，省略混合权重和配额。句子切分、混合 CPT 和有限文本配额的条件见[输入预算](data.md#elastic-grain输入预算)。校准在规划器外单独执行，见[双阶段 Qwen3 SFT](training.md#双阶段-grain-sftcp1)。要求 `exact` 的布局仍保留该限制。 |
+| `grain_end_policy` | `"strict"` | `strict` 在 `exact` 下要求严格对齐，在有限配额的 `cumulative` 下完成计划内全部记录。`drop_last` 丢弃不足的尾批。固定步数的[多流按比例混合](data.md#混合与调度)选 `infinite`，各流独立循环。 |
 | `grain_trim_alignment` | `None` | 仅 Mini SFT。把 DP 最长行向上对齐后裁掉公共右侧填充。取 128 的倍数，需整除 `seq_len` 且能被 `loss_num_chunks` 整除。要求本地批量为一、AdamW、分块交叉熵与块因果 Flex。形状变化可能影响舍入。 |
-| `grain_planner_window` | `16` | 仅适用于 Grain，取 1 到 1,024 的整数。每轮规划在所有进程间合计探测至多这么多行。调大可能减少同步次数，也可能一次读入更多行。含图像时尤其要检查字节和像素上限。此设置不改变 token 预算和 `prefetch_depth`。`full_preload` 和 RL 请省略。 |
 | `grain_max_bytes` | `None` | 每个窗口的原始输入上限。`None` 或零自动选择纯文本 1 GiB、多模态 32 GiB。窗口并发增加仍可能提高内存占用。 |
 | `grain_max_pixels` | `None` | 每个窗口解码像素上限。`None` 或零自动选择纯文本 64 Mi 像素、含媒体 1 Gi 像素。 |
 | `grain_device_memory_budget` | `268435456` | 每个 rank 设备输入张量（含视觉图块）预算 256 MiB。模型与激活显存另计。 |
@@ -1262,13 +1551,9 @@ RL 直接接收 rollout 批次。后两种路径请省略进程数、核心分�
 | `eval_freq` | `500` | 验证间隔（optimizer steps）。 |
 | `eval_steps` | `-1` | 每次验证运行的步数。`-1` 表示不限步数，指定 `val_streams` 时须填写正整数。验证间隔由 `eval_freq` 控制。 |
 | `tokenizer_path` | `None` | tokenizer 路径，通常与模型资产目录一致。 |
-| `num_workers` | Grain 为 `1`，其余为 `0` | 每个 rank 的加载进程数。Grain 也可设为 `0`，在当前进程内加载。 |
-| `prefetch_factor` | `None` | Grain 中 `prefetch_depth` 的别名。先检查 worker 内存和数据等待，再决定是否增加。 |
-| `prefetch_depth` | `2` | Grain worker 预取深度取 `[1, 64]`。省略时沿用已设置的 `prefetch_factor`，同时指定两项时数值须相同。 |
-| `multimodal_worker_cpu_ratio` | `1.0` | 多模态图片解码任务与 tokenization 任务的绑定核心数比例。按 CPU 任务类型而非 stream 调度：tokenization 任务进 tokenization 池，图片/视频解码任务进多模态池；混合 rank 按该比例切分核域并逐样本汇合拼回；不可拆分路径（结构化 interleaved、`kimi_vl` `_kimi_chat`）保持整 job 走多模态池。 |
-| `worker_cpu_cores` | `None` | 显式覆盖每 rank（每 GPU）worker 绑定核心数；`None` 自动按可用 CPU ÷ 本机 DP rank/GPU 数推算。 |
+| `prefetch_depth` | `2` | 限制每个供数 rank 在单步内同时处理的窗口数，取值 1–64。跨步预取独立处理。规划窗口大小由 Grain 内部决定。 |
 | `shuffle` | `False` | 在打包前打乱各流内部的记录顺序。 |
-| `shuffle_seed` | `9176` | 即使 `shuffle=False` 也控制选流顺序，与模型的 `seed` 分开。 |
+| `shuffle_seed` | `9176` | `"row"` 模式下即使 `shuffle=False` 也控制选流顺序，与模型的 `seed` 分开。 |
 | `logging.save_weights` | `True` | 只保留日志时设为 `False`，跳过所有检查点写入，包括末步。此时须关闭 `last_save_model_only` 和 `last_save_in_hf`。 |
 | `logging.checkpoint` | `None` | 可用 `CheckpointSchedule` 指定 `enabled`、`interval`、`save_first`、`save_last` 和 `keep_latest_k`。同一选项只需设置一次，与兼容字段冲突时会报错。 |
 | `ckpt_subdir` | `"checkpoints"` | 运行输出下的检查点目录。新阶段请使用空目标目录。 |
@@ -1279,12 +1564,24 @@ RL 直接接收 rollout 批次。后两种路径请省略进程数、核心分�
 | `ckpt_interval` | `500` | 按优化器更新次数计算的检查点保存间隔。[RL](rl.md#检查点和权重校验开销) 的空批次不计入间隔。 |
 | `keep_latest_k` | `3` | 保留最近 k 个 checkpoint；`0` 全保留，不支持 `1`。 |
 | `resume_from` | `None` | Grain 选择源目录最新完成的一步。即使指定 `step-N`，也会在其父目录中查找。目标目录若有完整检查点，须与源检查点相同或由它续训得到，并优先用于恢复。 |
-| `exclude_from_loading` | `[]` | 支持排除加载项的路径可跳过 `optimizer`、`lr_scheduler`、`dataloader` 或 `train_state`。跳过 `optimizer` 时须同时跳过 `lr_scheduler`。仍需满足[完整 DCP 恢复条件](training-settings.md#完整-dcp-恢复条件)。 |
-| `async_checkpoint` | `"disabled"` | `disabled`、`async` 或 `async_with_pinned_mem`。 |
-| `last_save_model_only` | `False` | 结束时仅保存模型权重。 |
-| `last_save_in_hf` | `False` | 同时导出最终 HF safetensors，要求 `last_save_model_only=True`。 |
-| `export_dtype` | `"float32"` | HF 导出精度：`float16`、`bfloat16` 或 `float32`。 |
+| `exclude_from_loading` | `[]` | Grain 必须留空。支持排除加载项的路径可跳过 `optimizer`、`lr_scheduler`、`dataloader` 或 `train_state`。跳过 `optimizer` 时须同时跳过 `lr_scheduler`。仍需满足[完整 DCP 恢复条件](training-settings.md#完整-dcp-恢复条件)。 |
+| `async_checkpoint` | `"disabled"` | Grain 要求同步保存。 |
+| `last_save_model_only` | `False` | 关闭 HF 导出时，末步只把模型权重写入 `<ckpt_subdir>/exports/step-N`。自动续训仍选最近的完整断点。 |
+| `last_save_in_hf` | `False` | Grain 同时开启两个末步保存选项后，末步仅导出 HF safetensors，跳过末步训练检查点。 |
+| `export_dtype` | `"float32"` | 纯权重 DCP 和 HF 导出可用 `float16`、`bfloat16` 或 `float32`。 |
 | `enable_first_step_checkpoint` | `False` | step 1 保存一次，提前验证 checkpoint 存储。 |
+
+**Grain 短训只在结束时导出一次。** 使用全新的本地 `dump_folder`、原始 HF 资产、
+固定训练组和 `pp=1`。设置 `logging.save_weights=True`、
+`logging.checkpoint.save_first=False`、`logging.checkpoint.save_last=True`，
+将保存间隔设得比总步数长，并打开上表两个末步保存选项。
+Grain 确认游标已完成后发布 `export/hf`。启用独立草稿时同步发布 `export/draft`。
+导出物不含优化器和数据游标。长训需要精确续训时，请保留周期性完整检查点。
+
+用这对权重启动下一阶段时，将 `export/hf` 作为初始 HF 模型。
+保留原始草稿资产，将 `speculative.warm_start_path` 设为 `export/draft` 的绝对路径，
+将 `speculative.warm_start_manifest_sha256` 设为可信的清单摘要。Grain 先核对主模型快照，
+再从第零步加载独立的 FP32 草稿权重。从完整检查点恢复时沿用已提交状态，跳过这次导入。
 
 ### 日志
 
@@ -1324,6 +1621,7 @@ logging = LoggingConfig(
 | `deterministic_training` | `False` | 必须指定 `seed`。Grain 用每个训练进程实际生效的 Torch 种子初始化 Python 随机数生成器，并用低 32 位初始化 NumPy。完整恢复时沿用检查点保存的随机状态。比较回放结果时请保持设备布局、数据顺序和内核选择一致。 |
 | `seed` | `None` | 可选全局训练随机种子。 |
 | `log_interval` | `10` | 指标/日志间隔。 |
+| `logging.metrics.stream_loss` | `None` | [按数据流比较训练和验证的主交叉熵](training-settings.md#比较各数据流的损失)。 |
 | `dump_folder` | `./outputs` | 输出根目录。 |
 | `task_name` | `None` | 输出和 checkpoint 目录的可选后缀。 |
 | `comm_init_timeout_seconds` | `3600` | 进程组初始化超时。 |
@@ -1358,6 +1656,7 @@ rl_logging = LoggingConfig(
 - **资源占用**由 `logging.diagnostics.resources` 控制，默认关闭。启用后每 5 秒采样一次。`training_memory` 和 `vllm_scrape` 都要求先开启采样。RL 的 GPU 分配由 `RLConfig.resources` 控制。
 - **Grain 分块指标**可启用损失或 token 计数，至少选择一项。支持范围见[分块指标](training.md#grain-分块指标)。
 - **RL 记录**由 `logging.rl` 控制。`block_metrics` 是布尔值。`record_rollouts`、`rollout_parquet`、`logprob_ulp`、`record_gae_evidence` 等选项可能增加同步和写盘成本，详见 [RL 诊断边界](rl.md#诊断边界)。
+- **Lance 轨迹**。在 `logging.rl` 中设置 `rollout_lance=True`，可独立保存带图像和训练掩码的本地轨迹。默认 `rollout_lance=False`。`rollout_lance_queue_size=8` 限制待写入的采样轮数。开启专家回放（R3）时不能启用 Lance。详见 [RL 记录与交付检查](rl-settings.md#rldiagnosticsconfig)。
 - **训推一致性**可用 `train.logging.rl.logprob_ulp=True` 观测。在同一策略版本下[跨卡汇总有效动作](rl.md#训练与采样精度)。仅观测时保持 `parity.mode="off"`，需要时再启用[优化器更新前的一致性检查](rl.md#优化器更新前的一致性检查)。
 - **DSpark 逐请求指标**由 `train.logging.rl.spec_decode_metrics` 控制，默认 `False`。保持日志开启，选择 [DSpark 模式](rl-settings.md#选择推理时使用的草稿)，并启用 JSONL 或 Parquet 轨迹导出。
 - **性能分析**由 `logging.profiling` 控制。普通训练的 Kineto 和 Nsight Systems 要分开采集。`profile_freq` 至少覆盖预热和采集的更新次数之和。关闭 `logging.enabled` 也会停用启动器请求的采集。生产训练请保持默认关闭。
@@ -1391,8 +1690,8 @@ rl_logging = LoggingConfig(
 | `text_key` | `"text"` | `text` 模式读取的原始文本字段。 |
 | `messages_key` | `"messages"` | `messages` 模式读取的原始对话字段。 |
 | `family` | `None` | Kimi 消息流使用 `kimi_vl`。Grain 从模型解析编码器家族。 |
-| `image_budget` | `None` | 仅支持使用 `resolution_policy` 和 `FULL_SAMPLE` 的 Inkling 消息。保持 `validate_template_alignment=False`。 |
-| `resolution_policy` | `None` | 要求 `FULL_SAMPLE`，省略打包策略时自动选用。多模态数据须使用 Parquet 或 Lance 二进制媒体列（`images` 或 `media.media_bytes`）。JSONL 仅支持纯文本。 |
+| `image_budget` | `None` | Inkling 2 Mini 和 Kimi-VL 的 `messages` 流可与 `resolution_policy` 一起设置。使用 `full_sample` 或受支持的有限配额 `no_pack` 训练流。保持 `validate_template_alignment=False`。 |
+| `resolution_policy` | `None` | 默认采用 `FULL_SAMPLE` 打包。多模态数据使用 Parquet 或 Lance 二进制媒体列（`images` 或 `media.media_bytes`）。原始 JSONL 仅支持纯文本。训练中使用 `NO_PACK` 的限制见下文。 |
 | `add_bos_eos` | `True` | 仅文本流插入 BOS/EOS；消息流不要显式设为 `True`。 |
 | `validate_template_alignment` | `False` | 诊断用：将前若干样本与 HF tokenize 结果比较。 |
 
@@ -1400,18 +1699,21 @@ rl_logging = LoggingConfig(
 使用原生 family encoder，不回退到 Jinja 训练渲染。文档边界来自
 `positions == 0`，不是 BOS/EOS。
 
+Grain 在共享的主机内存预算内自动[复用已编码记录](data.md#已编码记录的缓存)，
+无需为数据流指定缓存策略。`cache_limit` 仅限制远程文件占用的本地磁盘空间。
+
 ### Packing、混合与 history
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `pack_strategy` | `HARD_TRUNCATE` | 文本默认 `HARD_TRUNCATE`，选择 `SENTENCE_BOUNDARY` 前请核对读取器是否支持。消息仅允许 `FULL_SAMPLE`（默认）和 `NO_PACK`。设置 `resolution_policy` 时必须使用 `FULL_SAMPLE`。 |
+| `pack_strategy` | `HARD_TRUNCATE` | 文本默认 `HARD_TRUNCATE`，选择 `SENTENCE_BOUNDARY` 前请核对读取器是否支持。消息可用 `FULL_SAMPLE`（默认）或 `NO_PACK`。带图的 `NO_PACK` 仅支持[单条有限配额训练流](data.md#为自己的数据选择预算)，使用 `choose` 或 `repeat`、`cumulative`、`strict`、`shuffle=False` 和 PP=1。将 `global_batch_size` 设为 `DP × local_batch_size` 的正整数倍，倍数即每次更新中每个 rank 累积的微批数。图像验证必须使用 `FULL_SAMPLE`。 |
 | `sentence_end_tokens` | `[]` | 仅用于文本流的 `SENTENCE_BOUNDARY` 模式。该模式至少要有一个结束符，每项均不能为空字符串。 |
-| `proportion` | `None` | 打包行权重取 `[0, 1]`。须显式设置 `steps`，至少有一条流的权重大于零。 |
-| `repeat` | `None` | 省略 `steps`。`streaming` 按有效记录数乘以该倍数，`full_preload` 按打包行数计算预算。 |
-| `choose` | `None` | 正整数。`streaming` 下指定有效记录配额，省略 `steps`。`full_preload` 下指定打包行抽样权重，显式填写 `steps`。 |
+| `proportion` | `None` | 相对权重取 `[0, 1]`，计量单位由 [`train.mix_unit`](data.md#混合与调度) 指定。须显式设置 `steps`，至少有一条流的权重大于零。 |
+| `repeat` | `None` | 正数，省略 `steps`。Grain 在打包前逐流选取 `ceil(有效记录数 × repeat)` 条次。 |
+| `choose` | `None` | 正整数。Grain 逐流不放回地选取指定数量的有效记录，不足时报错。省略 `steps`。 |
 | `stream_id` | `None` | 组内唯一；显式指定时须匹配数据包 ID。 |
 | `message_mask` | `None` | 消息流启用手动监督，省略 `thinking_scale` 和显式 `sft_mask_mode="auto"`。 |
-| `sft_mask_mode` | `"auto"` | 默认对 assistant 目标做二值监督，保留显式零权重。`manual` 沿用消息权重。`full_preload` 仅支持二值掩码。 |
+| `sft_mask_mode` | `"auto"` | 默认对 assistant 目标做二值监督，保留显式零权重。`manual` 沿用消息权重。 |
 | `thinking_scale` | `None` | 流级思考内容损失缩放系数，取 `[0, 1]`，覆盖样本级设置。 |
 | `thinking_mode` | `None` | 流级 `on`/`off`，覆盖 thinking 分支。 |
 | `max_turns` | `None` | 保留系统消息和最近 N 次用户提问，每轮包含相关工具调用、观察和回答。`user_query=False` 不开启新一轮。 |
@@ -1435,5 +1737,6 @@ rl_logging = LoggingConfig(
 
 - `MessageMaskConfig.history_scope` 默认 `all_assistant`，可缩小到 `last_user_turn` 或 `last_assistant`。`type_overrides` 默认 `{}`，按块类型设置非负倍率。外部图像、工具结果与摘要权重必须为零。`supervise_only` 默认 `None`，非空白名单从 `action`、`text`、`thinking` 和 `tool_use` 中选取。白名单与 action 权重覆盖仅支持 Inkling 或 Qwen3 消息。Kimi 训练保持二值掩码。
 - 例如，`history_policy={"keep_last_n": 1, "per_type": {"thinking": {"action": "drop"}}}` 会删除更早轮次的推理块，未列出的块类型默认保留。配置层接受 `summarize`，也允许省略 `summary_template`，填写时不能只含空白字符。当前内置编码器均不支持逐块摘要。要插入事先提供的摘要，可在 DeepSeek V4 或 Kimi-VL 上设置 `insert_summary=True`。
-- `ResolutionPolicy.min_pixels` 与 `max_pixels` 默认分别为 65,536 和 16,777,216。下限应为正且不超过上限。具体缩放取决于编码器。Mini 采用补齐的 40 像素网格。
-- `ImageBudgetConfig` 的四项限制均需填写。Mini 的 `Inkling2ImageBudgetConfig` 默认使用 `min_side=40`、`max_side=4096`、`max_tokens_per_image=1024` 和 `max_tokens_total=2048`。Mini 边长需满足 `40 ≤ min_side ≤ max_side ≤ 4096` 像素。`max_tokens_per_image` 和 `max_tokens_total` 都要能容纳最小网格，整组图像还需满足提示词剩余空间。Kimi 纯文本教程省略两项图像设置。
+- `ResolutionPolicy.min_pixels` 与 `max_pixels` 默认分别为 65,536 和 16,777,216。下限应为正且不超过上限。[Kimi-VL 图像流](data.md#kimi-vl-图像预处理)使用这组默认值时采用 Kimi-VL 的图像块网格，显式填写相同数值也一样。改动任一数值则沿用原来的按面积缩放规则。Mini 采用补齐的 40 像素网格。
+- 为 `kimi_vl` 或 `kimi_vl_thinking_2506` 启用 `image_budget` 时，填写 `ImageBudgetConfig` 的四项限制，使用 `sft_mask_mode="manual"` 和 `ResolutionPolicy()`。自定义像素限制会切换到非原生网格，不能与 `image_budget` 同用。Kimi 纯文本教程省略两项图像设置。
+- Mini 的 `Inkling2ImageBudgetConfig` 默认使用 `min_side=40`、`max_side=4096`、`max_tokens_per_image=1024` 和 `max_tokens_total=2048`。边长需满足 `40 ≤ min_side ≤ max_side ≤ 4096` 像素。两项 token 上限都要能容纳最小网格。

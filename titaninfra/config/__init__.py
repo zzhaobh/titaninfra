@@ -36,8 +36,9 @@ from .gym import (
 )
 from .image_budget import ImageBudgetConfig, Inkling2ImageBudgetConfig
 from .inkling2 import inkling2_loop_settings
-from .kernels import FusedSwiGLU, KernelConfig
+from .kernels import FusedSwiGLU, KernelConfig, MoonViTSDPA
 from .llm_judge import LLMJudgeConfig
+from .lora import LoRAConfig
 from .message_mask import MessageMaskConfig
 from .model import ModelConfig
 from .monitoring import (
@@ -53,6 +54,7 @@ from .monitoring import (
     TrackioConfig,
     WandbConfig,
 )
+from .mtp import DSparkConfig, MTPConfig
 from .optimizer import AdamWConfig, DistMuonConfig, MuonAdamWConfig
 from .placement import (
     GPUSet,
@@ -79,7 +81,6 @@ from .rl import (
     GSPOConfig,
     IcePopConfig,
     IFEnvironmentConfig,
-    Inkling2MTPConfig,
     LengthPenaltyConfig,
     MessageEnvironmentConfig,
     PipelinedConfig,
@@ -104,7 +105,7 @@ from .task_pair import ToolTaskPair
 from .template import BlockTag, RoleTag, TemplateConfig
 from .train import MoEBiasSchedule, TrainConfig
 from .vision_training import VisionGroupTrainingConfig, VisionTrainingConfig
-from .vllm import RLGeneratorConfig, StructuredOutputConfig, VLLMConfig
+from .vllm import RLGeneratorConfig, SpeculativeDecodingConfig, StructuredOutputConfig, VLLMConfig
 
 __all__ = [
     "ActorEnvironmentConfig",
@@ -149,13 +150,16 @@ __all__ = [
     "IcePopConfig",
     "ImageBudgetConfig",
     "Inkling2ImageBudgetConfig",
-    "Inkling2MTPConfig",
     "KernelConfig",
     "LLMJudgeConfig",
+    "LoRAConfig",
     "LegCountingConfig",
     "LengthPenaltyConfig",
     "LinearSchedulerConfig",
     "LoggingConfig",
+    "DSparkConfig",
+    "MTPConfig",
+    "SpeculativeDecodingConfig",
     "MessageEnvironmentConfig",
     "MessageMaskConfig",
     "MessageRolloutConfig",
@@ -164,6 +168,7 @@ __all__ = [
     "MoEBiasSchedule",
     "MoEHealthConfig",
     "ModelConfig",
+    "MoonViTSDPA",
     "MuonAdamWConfig",
     "OpenMathDatasetConfig",
     "PPOConfig",

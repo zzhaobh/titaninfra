@@ -49,7 +49,7 @@ train.write_text('{"text":"one two three four five six seven eight nine ten"}\n'
 val = root / "val.jsonl"
 val.write_text('{"messages":[{"role":"assistant","content":"hello"}]}\n')
 config = make_test_train_config(data_loading="streaming", steps=2, local_batch_size=1, global_batch_size=1,
-    seq_len=64, num_workers=0, scheduler={"warmup_steps": 1}, eval_steps=1,
+    seq_len=64, scheduler={"warmup_steps": 1}, eval_steps=1,
     val_streams=[StreamConfig(local=str(val), data_type="messages")])
 model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
 dl, validator = grain.loaders([StreamConfig(local=str(train), add_bos_eos=False)], config, model,
@@ -61,6 +61,31 @@ assert schedule.training.steps == 2 and schedule.optim.lr_scheduler.warmup_steps
 assert not accesses, accesses
 assert blocked.isdisjoint(sys.modules)
 """
+
+
+def test_record_worker_checks_visibility_and_actual_backend_before_io(tmp_path):
+    import pytest
+
+    from tests.conftest import make_test_model_config
+    from tests.grain_train_support import recipe
+    from titaninfra.config import StreamConfig
+    from titaninfra.engine.grain import data_loaders
+    from titaninfra.models import load_model_spec
+
+    model = make_test_model_config(name="qwen3/debugmodel", attn_mask_type="block_causal", attn_backend="flex")
+    train = recipe(local_batch_size=2, global_batch_size=4, grain_budget_policy="cumulative", shuffle=False)
+    row = StreamConfig(local="unopened", pack_strategy="no_pack", data_type="messages", repeat=4)
+    spec = load_model_spec(model.family, model.flavor, attn_backend="varlen")
+    with pytest.raises(ValueError, match="attn_backend='flex' conflicts with layers.0"):
+        data_loaders([row], train, model, tmp_path, spec)
+
+    causal = model.model_copy(update={"attn_mask_type": "causal"})
+    packed = StreamConfig(local="unopened", pack_strategy="hard_truncate")
+    validation = train.model_copy(update={"val_streams": [packed], "eval_steps": 1})
+    for streams, config in (([packed], train), ([row], validation)):
+        with pytest.raises(ValueError, match="causal requires explicit no_pack"):
+            data_loaders(streams, config, causal, tmp_path, spec)
+    assert not list(tmp_path.iterdir())
 
 
 def test_qwen_full_sample_budget(tmp_path):

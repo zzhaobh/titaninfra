@@ -1,12 +1,14 @@
-"""TitanInfra model-family registry with TorchTitan fallback support.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 
-TitanInfra-maintained families take precedence over upstream implementations.
-The optional _titaninfra flavor suffix is accepted for backward compatibility
-and stripped before calling each family's model_registry.
-"""
+"""Resolve training and conversion against the same local model families."""
 
 import importlib
-import logging
+import inspect
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 # Preserve imports used by private model families without registering the built-ins twice.
@@ -16,11 +18,33 @@ from titaninfra.models.moe_balance import register_moe_balance as register_moe_b
 if TYPE_CHECKING:
     from torchtitan.models.base.model import BaseModel
 
-logger = logging.getLogger(__name__)
-
-
-# TitanInfra-maintained families, extensible at runtime.
-_SUPPORTED_FAMILIES: set[str] = set()
+# Explicit names let CLI and checkpoint tools discover available families
+# without importing unrelated kernels or their optional dependencies.
+_FAMILY_MODULES: tuple[str, ...] = (
+    "deepseek_v3",
+    "deepseek_v4",
+    "flux",
+    "gemma4",
+    "gpt_oss",
+    "inkling2",
+    "inkling2_loop",
+    "kimi_k2_7",
+    "kimi_k3",
+    "kimi_k3_1",
+    "kimi_vl",
+    "llama3",
+    "muse_glimmer",
+    "muse_glimmer1_5",
+    "muse_spark",
+    "qwen2_5",
+    "qwen3",
+    "qwen3_5",
+    "qwen3_6",
+    "qwen3_8",
+    "qwen3_8_flash_next",
+    "qwen4",
+)
+_SUPPORTED_FAMILIES: set[str] = set(_FAMILY_MODULES)
 
 
 def register_family(family: str) -> None:
@@ -31,6 +55,24 @@ def register_family(family: str) -> None:
 def is_supported(family: str) -> bool:
     """Return whether TitanInfra maintains this model family."""
     return family in _SUPPORTED_FAMILIES
+
+
+def load_family_module(family: str) -> ModuleType:
+    """Import only the selected local module. Preserve dependency failures."""
+    if family not in _SUPPORTED_FAMILIES:
+        raise ValueError(
+            f"不支持的模型系列 '{family}' 不在 TitanInfra 维护列表中。\n"
+            f"已注册系列：{sorted(_SUPPORTED_FAMILIES)}\n"
+            f"请通过 register_family('{family}') 注册。"
+        )
+
+    try:
+        return importlib.import_module(f"titaninfra.models.{family}")
+    except ImportError as e:
+        raise ImportError(
+            f"无法加载 titaninfra.models.{family}：{e}\n"
+            f"请检查模块是否存在。"
+        ) from e
 
 
 def load_model_spec(
@@ -46,39 +88,26 @@ def load_model_spec(
     Forward topology, attention and context length to the family constructor
     when supported. It owns the flavor-specific context limit and rotary caches.
     """
-    if family not in _SUPPORTED_FAMILIES:
-        raise ValueError(
-            f"模型系列 '{family}' 不在 TitanInfra 维护列表中。\n"
-            f"已注册系列：{sorted(_SUPPORTED_FAMILIES)}\n"
-            f"请通过 register_family('{family}') 注册，"
-            f"或使用 torchtitan 原生模型。"
-        )
-
-    try:
-        module = importlib.import_module(f"titaninfra.models.{family}")
-    except ImportError as e:
-        raise ImportError(
-            f"无法加载 titaninfra.models.{family}：{e}\n"
-            f"请检查模块是否存在。"
-        ) from e
-
+    module = load_family_module(family)
+    factory = getattr(module, "model_registry", None) or module.build_model_config
     base_flavor, _is_titaninfra = strip_titaninfra_suffix(flavor)
-    import inspect
 
     requested = {"parallelism": parallelism}
     if attn_backend is not None:
         requested["attn_backend"] = attn_backend
     if seq_len is not None:
         requested["seq_len"] = seq_len
-    parameters = inspect.signature(module.model_registry).parameters
+    parameters = inspect.signature(factory).parameters
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if not accepts_kwargs and "attn_backend" not in parameters and attn_backend not in (None, "flex"):
+        raise ValueError(f"模型家族 {family} 不支持请求的 attn_backend={attn_backend!r}。")
     registry_kwargs = {
         name: value for name, value in requested.items() if accepts_kwargs or name in parameters
     }
     try:
-        model_spec = module.model_registry(base_flavor, **registry_kwargs)
+        model_spec = factory(base_flavor, **registry_kwargs)
     except KeyError as e:
-        configs_dict = getattr(module, f"{family}_configs", {})
+        configs_dict = getattr(module, "REGISTRY_FLAVORS", None) or getattr(module, f"{family}_configs", {})
         available = sorted(configs_dict.keys())
         raise KeyError(
             f"TitanInfra '{family}' 系列不支持 flavor '{flavor}'（base='{base_flavor}'），\n"
@@ -95,33 +124,11 @@ def strip_titaninfra_suffix(flavor: str) -> tuple[str, bool]:
     return flavor, False
 
 
-# Import each family to trigger registration. TorchTitan and its runtime stack
-# are mandatory dependencies, so any import failure here is a real defect and
-# must fail loudly rather than silently dropping the family from the registry.
-_FAMILY_MODULES: tuple[str, ...] = (
-    "inkling2_loop",
-    "qwen3",        # Qwen3 dense and MoE variants
-    "qwen2_5",      # Dense with QKV biases
-    "gemma4",       # Hybrid attention and parallel MLP/MoE
-    "gpt_oss",      # MoE architecture
-    "deepseek_v3",  # MLA + MoE
-    "deepseek_v4",  # Hyper-Connections and compressed attention
-    "llama3",       # Dense with attention-owned RoPE
-    "qwen3_5",      # Gated-delta linear attention and vision
-    "kimi_vl",      # MoonViT plus DeepSeek-V3 language tower
-    "kimi_k3",      # KDA + Gated MLA hybrid, maintained in-tree
-)
-
-for _family in _FAMILY_MODULES:
-    importlib.import_module(f"titaninfra.models.{_family}")
-    _SUPPORTED_FAMILIES.add(_family)
-del _family
-
-
 # Public API.
 __all__ = [
     "register_family",
     "is_supported",
+    "load_family_module",
     "load_model_spec",
     "strip_titaninfra_suffix",
 ]

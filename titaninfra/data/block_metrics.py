@@ -8,6 +8,7 @@ import torch
 _segments = ContextVar("grain_segments", default=None)
 _window = ContextVar("grain_window", default=None)
 NAMES = ("text", "thinking", "tool_use", "stop")
+_SHAPE = (3, len(NAMES) + 1)
 
 
 @contextmanager
@@ -33,17 +34,25 @@ def append_segment(kind, length, scale):
         ids.extend(bytes([code]) * length)
 
 
-def observe(ids, ce, weighted, labels, weights):
-    window = _window.get()
-    if window is None:
-        return
+def _scatter_block_sums(sums, ids, ce, weighted, labels, weights):
     if ids is None or ids.shape != labels.shape:
         raise ValueError("missing or misaligned block_type_ids")
     index = torch.where((labels != -100) & (weights > 0), ids, 0).long().flatten()
     values = torch.stack((torch.ones_like(ce), ce.detach(), weighted.detach())).reshape(3, -1).double()
-    if window.sums is None:
-        window.sums = values.new_zeros(3, 5)
-    window.sums.scatter_add_(1, index.expand_as(values), values)
+    if sums is None:
+        sums = values.new_zeros(_SHAPE)
+    return sums.scatter_add_(1, index.expand_as(values), values)
+
+
+def block_sums(ids, ce, weighted, labels, weights) -> torch.Tensor:
+    """Return detached counts, CE and weighted CE. Column zero holds excluded tokens."""
+    return _scatter_block_sums(None, ids, ce, weighted, labels, weights)
+
+
+def observe(ids, ce, weighted, labels, weights):
+    window = _window.get()
+    if window is not None:
+        window.sums = _scatter_block_sums(window.sums, ids, ce, weighted, labels, weights)
 
 
 class BlockWindow:
@@ -53,19 +62,37 @@ class BlockWindow:
 
     @contextmanager
     def capture(self):
+        # Do not let an aborted forward contaminate earlier successful steps.
+        previous = self.sums
+        self.sums = None
         token = _window.set(self)
         try:
             yield
+            if previous is None:
+                previous = self.sums
+            elif self.sums is not None:
+                previous.add_(self.sums)
         finally:
             _window.reset(token)
+            self.sums = previous
 
-    def flush(self, prefix=""):
+    def add_sums(self, sums: torch.Tensor) -> None:
+        """Consume a real result outside replay without retaining its reusable storage."""
+        if sums.shape != _SHAPE or sums.dtype != torch.float64:
+            raise ValueError("block sums must match the bound block types and float64 counters")
+        if self.sums is None:
+            self.sums = sums.detach().clone()
+        else:
+            self.sums.add_(sums.detach())
+
+    def flush(self, prefix="", *, group=None):
+        """Pool distinct label shards only. A local loss mesh needs no collective."""
         if self.sums is None:
             raise RuntimeError("block metrics require WeightedCELoss")
         sums = self.sums
         self.sums = None
-        if torch.distributed.is_initialized():
-            torch.distributed.all_reduce(sums)
+        if group is not None:
+            torch.distributed.all_reduce(sums, group=group)
         rows = sums[:, 1:].T.tolist()
         total = sum(n for n, _, _ in rows)
         metrics = {}

@@ -1,4 +1,4 @@
-"""Exercise the real ordinary Trainer admission through the CPU torchrun agent store."""
+"""Exercise OfflineTrainer admission through the CPU torchrun agent store."""
 
 import json
 import os
@@ -17,7 +17,7 @@ def worker(root):
     import torch.distributed as dist
 
     from tests.conftest import make_test_model_config, make_test_train_config
-    from titaninfra import Trainer
+    from titaninfra import OfflineTrainer
     from titaninfra.config import ClusterConfig, StreamConfig, preflight
     from titaninfra.engine import pretrain
     from titaninfra.monitoring import output
@@ -71,7 +71,7 @@ def worker(root):
             patch.object(pretrain, "_run_train", side_effect=AssertionError("unexpected engine startup")),
         ):
             try:
-                Trainer(model, train, [stream])
+                OfflineTrainer(model, train, [stream]).run()
             except Claimed as stop:
                 (identity,) = stop.args
                 rows[case] = dict(

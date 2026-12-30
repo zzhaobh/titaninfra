@@ -2,7 +2,7 @@
 
 [English](../en/rl.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [训练指南](training.md) · [RL 参数指南](rl-settings.md)
 
-预训练、SFT 和 CPT 使用 `Trainer`。需要让策略在线生成回答、根据奖励学习时，使用 `RLTrainer`。两条路径共用 `ModelConfig` 和 `TrainConfig`，所有配置类型都从 `titaninfra.config` 导入，RL 运行时从 `titaninfra.rl` 导入。
+预训练、SFT 和 CPT 使用 `OfflineTrainer`。需要让策略在线生成回答、根据奖励学习时，使用 `RLTrainer`。两条路径共用 `ModelConfig` 和 `TrainConfig`，配置类型从 `titaninfra.config` 导入。用 `from titaninfra import OfflineTrainer, RLTrainer` 导入训练器，调用 `.run()` 才开始训练。
 
 ## 跟踪一次 Kimi-VL 采样
 
@@ -51,9 +51,9 @@ algorithm = GRPOConfig(
 独立基准评测按原协议计分，分母保留固定题集的全部题目，即使回答达到长度上限也不删题。
 这条 RL 规则不改变 SFT 或预训练的数据截断、填充、打包和损失掩码。
 
-**RL 配方须省略 `train.data_loading`。** 显式指定两种普通训练模式中的任何一种都会校验失败，
+**RL 配方须省略 `train.data_loading`。** 显式填写该字段都会校验失败，
 包括默认值 `"streaming"`。`RLConfig` 保留传入的共享 `TrainConfig` 原样，
-在 RL 配方中将普通加载进程数设为 0。训练器直接接收 rollout 批次，请省略加载器预取设置。
+由训练器直接接收 rollout 批次，不启动 Grain 加载进程。请省略加载器预取设置。
 导出并重载整个 `RLConfig`，该字段会保持缺省。
 
 `dataset_mode="stream"` 控制题目遍历方式。[控制器](../../titaninfra/rl/trainer.py)通过
@@ -75,8 +75,8 @@ from titaninfra.config import preflight
 plan = preflight(rl=config, cluster=cluster)
 trace = plan.explain(rl=config)
 assert trace.data_loading.requested is None
-assert trace.data_loading.resolved == "rollout" and trace.num_workers.resolved == 0
-print(trace.data_loading, trace.num_workers, trace.dp, trace.ep)
+assert trace.data_loading.resolved == "rollout" and not trace.grain_pools
+print(trace.data_loading, trace.dp, trace.ep)
 print(config.train.optimizer.lr, trace.learning_rates)
 print(config.environment.rollout_fn, config.rubric.fn)
 ```
@@ -375,7 +375,7 @@ policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
 
 ### 单轮图文 VLM GRPO
 
-[图像问答配方](../../examples/rl/kimi_vlm_grpo.py) 设置 `generator.image_inputs=True`（默认 `False`），仅用于 Kimi-VL 消息 GRPO，要求 `max_turns=1`、`cp=1`、关闭专家回放。用户 `ImageBlock` 在 vLLM 和训练侧按相同图像网格对齐。冻结视觉编码器和投影层后 GPU 两次更新通过，严格 native 一致性待验。
+[图像问答配方](../../examples/rl/kimi_vlm_grpo.py) 设置 `generator.image_inputs=True`（默认 `False`）。该 Kimi-VL 消息 GRPO 配方要求 `max_turns=1`、`cp=1`、关闭专家回放。用户 `ImageBlock` 在 vLLM 和训练侧按相同图像网格对齐。冻结视觉编码器和投影层后 GPU 两次更新通过，严格 native 一致性待验。
 
 ## 调度：同步、age-0 DCP-save 重叠、age-1 lookahead
 
@@ -691,6 +691,8 @@ PY
 
 `train.logging.rl.parity.mode` 默认 `off`。`native` 按秩检查整个打包步选中的 FP32 logprob 有限，默认要求带下限的 ULP 最大值 ≤ 2³⁰、平均绝对差 ≤ 0.05、绝对差超过 0.1 的比例 ≤ 10%。`bitwise` 要求 FP32 逐位一致，含有符号零。任一秩失败即在优化器更新前中止。
 
+跨卡按有效动作 token 统计时可用 `report`。各卡超过原有阈值的项目记在 `native_limit_failures` 中，单卡有限数值偏差可继续训练。有效 logprob 非有限、打包掩码错误或全局 token 数不一致仍会中止更新。先跨卡累加原始计数和超出阈值的幅度，再算占比与均值，单列原逐卡检查的结果。
+
 ### 早期 Kimi-VL 服务测试
 
 在 Kimi-VL-A3B-Instruct 上，vLLM `0.34.0` 与 `0.33.1.dev0` 贪心生成的
@@ -793,6 +795,16 @@ Muon 或多条规则，而当时的指纹未覆盖这些设置，请用原代码
 
 ## Inkling 2 Mini（实验性）
 
+### Mini Base 图文 GRPO
+
+[Mini 配方](../../recipes/inkling2_mini/grpo.py) 的实验入口 `geometry3k_config`
+接收 Geometry3K 本地目录、筛选后的有序训练题 ID 和新输出目录。每组 4 题，
+共 4–80 题。`run_geometry3k` 要求核验过的 Base SFT 浮点权重、导出收据
+SHA-256、匹配的原始配置及独立暂存目录。每题带图单轮采样 4 次，使用
+Base EOS 199999、八卡共置、DP8/EP8、冻结视觉、DistMuon 和有序 R3。
+在线训练省略 `fixed_actions`。固定动作只允许从头核对一批，其检查点不能
+用于在线续训。图像更新、发布和恢复仍待实机联合验证。
+
 ### Mini GRPO
 
 打开 [GRPO 配方](../../recipes/inkling2_mini/grpo.py)，将 `raw` 指向 vLLM 使用的
@@ -832,8 +844,8 @@ Mini 有 24 个物理层，每个 token 的路由按 48 次访问分别保存 8 
 [Mini GRPO 配置](rl-settings.md#mini-grpo)。配置校验只能确认参数组合，
 设备兼容性、更新一致性和吞吐仍需在目标环境中验证。
 
-自定义控制进程需将 `TITANINFRA_INKLING2_RAW` 指向原始快照，并将转换后的目录传给
-`RLTrainer(config, hf_ckpt_path=hf)`。仅在指定其他 vLLM 可执行文件时设置
+自定义控制进程需将 `TITANINFRA_INKLING2_RAW` 指向原始快照，将 `hf` 设为转换后的目录，
+再调用 `RLTrainer(config, hf_ckpt_path=hf).run()`。仅在指定其他 vLLM 可执行文件时设置
 `TITANINFRA_INKLING2_VLLM`。采样在 token `200006` 处停止，`<|end_message|>` 分隔内容块。
 
 ### 图像预算
@@ -845,8 +857,8 @@ Mini 有 24 个物理层，每个 token 的路由按 48 次访问分别保存 8 
 「上下文减预留回答」两者的较小值，渲染时先计入原生文本和包装，再为图像网格分配 token。
 回执记录实际尺寸、网格、计数和图像摘要。
 
-公开 `RLConfig` 仍拒绝配置 renderer 预算，也拒绝为 Inkling 启用
-`generator.image_inputs`。Kimi-VL 沿用原有图像流程，暂未接入新预算适配器。
+`RLConfig` 仍拒绝配置 Inkling renderer 预算。Inkling 图像输入仅支持
+[Mini Base 图文配方](#mini-base-图文-grpo)。Kimi-VL 沿用原有图像流程，暂未接入新预算适配器。
 启用预算的渲染器拒绝前缀复用，已验证的 RL 转 SFT 回放要求原始图像证据。
 直接使用 `MessageCenter` 时也会从生成上下文中预留所请求的回答空间。
 Mini 预算的范围见[训练文档](training.md#inkling-2-mini)。

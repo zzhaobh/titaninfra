@@ -10,7 +10,7 @@ from functools import partial
 
 from torch import nn
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common import Linear, Sigmoid, SiTUGLU, VocabParallelEmbedding
+from torchtitan.models.common import Linear, Sigmoid, VocabParallelEmbedding
 from torchtitan.models.common.attention import (
     FlexInnerAttention,
     SlidingWindowFlexInnerAttention,
@@ -32,8 +32,8 @@ from torchtitan.models.common.moe.sharding import (
 )
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
+from titaninfra.config._inkling2 import MINI_MAX_CONTEXT, _Shape
 from titaninfra.config._inkling2 import MODEL_FLAVORS as MODEL_FLAVORS
-from titaninfra.config._inkling2 import _Shape
 from titaninfra.config._moe_balance import get_moe_balance
 
 from .attention import Inkling2Attention
@@ -44,13 +44,12 @@ from .model import (
     Inkling2Mini,
     Inkling2RMSNorm,
 )
-from .moe import Inkling2RouterGate
+from .moe import Inkling2RouterGate, expert_activation
 from .sharding import validate_parallelism
 from .vision_encoder import vision_config
 
 _NORMAL = partial(nn.init.normal_, std=0.02)
 _CONV_KERNEL = 4
-_MAX_CONTEXT = 1048576
 
 
 def _linear(in_features: int, out_features: int, *, preserve_dtype: bool = False) -> Linear.Config:
@@ -148,11 +147,15 @@ def _moe(shape: _Shape, *, enable_ep: bool) -> MoE.Config:
                 sharding_config=expert_layout,
             ),
             token_dispatcher=AllToAllTokenDispatcher.Config(num_experts=shape.num_experts, top_k=shape.top_k),
-            activation_fn=SiTUGLU.Config(beta=4.0, linear_beta=25.0),
+            activation_fn=expert_activation(),
             sharding_config=routed_experts_sharding_config(),
         ),
         sharding_config=moe_sharding_config(enable_sp=False),
     )
+
+
+def _full_attention(shape: _Shape, index: int) -> bool:
+    return (index + 1) % shape.full_attention_every == 0
 
 
 def _block(shape: _Shape, *, index: int, enable_ep: bool) -> Inkling2Block.Config:
@@ -172,7 +175,7 @@ def _block(shape: _Shape, *, index: int, enable_ep: bool) -> Inkling2Block.Confi
         block_size=shape.block_size,
         conv_kernel_size=_CONV_KERNEL,
         message_gate=message_gate,
-        attention=_attention(shape, full=(index + 1) % shape.full_attention_every == 0),
+        attention=_attention(shape, full=_full_attention(shape, index)),
         attention_norm=_norm(shape.dim),
         ffn_norm=_norm(shape.dim),
         feed_forward=_moe(shape, enable_ep=enable_ep),
@@ -180,6 +183,57 @@ def _block(shape: _Shape, *, index: int, enable_ep: bool) -> Inkling2Block.Confi
         preserve_dtype_params=tuple(init),
         sharding_config=replicated_state_sharding_config(*init),
     )
+
+
+def verify_region_layers(spec: Inkling2Mini.Config, *, flavor: str, attn_backend: str) -> None:
+    """Verify recurrent blocks and their attention masks after worker transforms."""
+    shape = MODEL_FLAVORS.get(flavor)
+    if (
+        shape is None
+        or not isinstance(spec, Inkling2Mini.Config)
+        or spec.loop != shape.loop
+        or len(spec.layers) != shape.num_layers
+        or attn_backend != "flex"
+    ):
+        raise ValueError("Loop regions require the complete recurrent model spec with Flex attention")
+    for i, layer in enumerate(spec.layers):
+        if not isinstance(layer, Inkling2Block.Config):
+            raise ValueError(f"inkling2_block_mix requires an Inkling2Block at layers.{i}")
+        recurrent = shape.loop.start <= i < shape.loop.end
+        if layer.layer_idx != i or (layer.message_gate is not None) != recurrent:
+            raise ValueError(f"Loop regions require the declared recurrent visits at layers.{i}")
+        attn = layer.attention
+        if not isinstance(attn, Inkling2Attention.Config):
+            raise ValueError(f"Loop regions require relative attention at layers.{i}")
+        full = _full_attention(shape, i)
+        inner = attn.inner_attention
+        if full:
+            mask_matches = type(inner) is FlexInnerAttention.Config
+        else:
+            mask_matches = (
+                type(inner) is SlidingWindowFlexInnerAttention.Config
+                and inner.sliding_window_size == shape.sliding_window
+            )
+        if (
+            not mask_matches
+            or attn.rel_extent != (shape.rel_extent if full else shape.sliding_window)
+            or (attn.wk_taps is not None) != full
+            or (attn.wv_taps is not None) != full
+        ):
+            raise ValueError(f"Loop regions require the declared full and sliding masks at layers.{i}")
+        if (
+            (attn.n_heads, attn.d_rel) != (shape.num_heads, shape.d_rel)
+            or not isinstance(attn.wr, Linear.Config)
+            or attn.wr.in_features != shape.dim
+            or attn.wr.out_features != shape.num_heads * shape.d_rel
+        ):
+            raise ValueError(f"Loop regions require relative bias at layers.{i}")
+        if (
+            not isinstance(attn.wsink, Linear.Config)
+            or attn.wsink.in_features != shape.dim
+            or attn.wsink.out_features != shape.num_heads
+        ):
+            raise ValueError(f"Loop regions require per-head sink projections at layers.{i}")
 
 
 def model_registry(flavor: str, *, parallelism: ParallelismConfig | None = None) -> Inkling2Mini.Config:
@@ -195,7 +249,7 @@ def model_registry(flavor: str, *, parallelism: ParallelismConfig | None = None)
         reference_revision=shape.reference_revision,
         dim=shape.dim,
         vocab_size=shape.vocab_size,
-        max_context_length=_MAX_CONTEXT,
+        max_context_length=MINI_MAX_CONTEXT,
         layers=[_block(shape, index=i, enable_ep=ep > 1) for i in range(shape.num_layers)],
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=shape.vocab_size,

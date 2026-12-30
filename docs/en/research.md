@@ -144,38 +144,38 @@ different loss normalization, and incompatible optimizer/checkpoint state.
 TitanInfra instead treats text and messages as two data types flowing through the
 same engine.
 
-For the 16B Kimi-VL MoE, start with the model and training settings in the
-[four-GPU tutorial](kimi-vl-5d.md). Keep `data_loading="full_preload"` and
-replace its single stream with these two inputs. Pass `streams=streams`
-to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
+For a Kimi-VL CPT example, use the [four-GPU layout](kimi-vl-5d.md).
+Omit `train.data_loading` for Grain and set `grain_budget_policy="cumulative"`
+for variable-length conversations. Pass `streams=streams` to `OfflineTrainer`.
+Check the exact model, optimizer and stream combination before launch.
 
 ```python
 from titaninfra.config import PackStrategy, StreamConfig
 
 streams = [
     StreamConfig(
-        local="/data/general.jsonl",  # Read the text field in each JSON object.
+        local="/data/general.jsonl", stream_id="text",  # Read each text field.
         family="kimi_vl", tokenizer_name="kimi_vl",  # Match the Kimi-VL tokenizer.
         data_type="text",  # Use next-token targets across the text.
         pack_strategy=PackStrategy.HARD_TRUNCATE,  # Split long documents across rows.
-        proportion=0.7,  # Weight packed rows, independent of source file size.
+        proportion=0.7,  # Target nonpadding input tokens.
     ),
     StreamConfig(
-        local="/data/sft.parquet",  # Read the messages column.
+        local="/data/sft.parquet", stream_id="messages",  # Read the messages column.
         family="kimi_vl", tokenizer_name="kimi_vl",  # Render the native conversation format.
         data_type="messages",  # Apply role-aware supervision.
         pack_strategy=PackStrategy.FULL_SAMPLE,  # Keep each conversation together.
+        add_bos_eos=False,
         proportion=0.3,  # Adjust both weights together to change the mix.
     ),
 ]
 ```
 
-The `full_preload` loader builds separate packed pools and draws rows according
-to the stream weights. For example, 70 text rows and 30 conversation rows
-could yield a much smaller message share of the loss if most conversation
-tokens are masked. Compare the number of supervised targets per stream as
-well as the row mix. Neither a 70/30 file split nor a 70/30 count of source
-records determines that ratio.
+With two explicit proportions, Grain targets 70% text and 30% conversation
+by nonpadding input tokens. Most conversation tokens may be masked, so
+the share of supervised labels can be much smaller. Compare observed input
+and supervision shares separately. Source file sizes and record counts
+alone cannot predict that split.
 
 [Native RL](rl.md) changes where the targets come from. A math dataset
 supplies questions and reference answers. The policy samples replies and

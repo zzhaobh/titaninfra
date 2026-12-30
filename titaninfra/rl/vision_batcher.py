@@ -81,5 +81,13 @@ class InklingVisionExpertReplayBatcher(VisionBatcher, ExpertReplayBatcher):
             if self.family != "inkling2_loop":
                 raise ValueError("vision expert replay packing requires inkling2_loop")
 
+    def _pack_training_samples(self, training_samples):
+        batch = super()._pack_training_samples(training_samples)
+        if self.pad_id == 199998:  # Mini Base export, distinct from Chat's 199999.
+            from titaninfra.rl.inkling_base_routes import check_mini_image_packing
+
+            check_mini_image_packing(training_samples, batch)
+        return batch
+
 
 KimiImageBatcher = VisionBatcher

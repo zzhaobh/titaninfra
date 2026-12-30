@@ -30,56 +30,35 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.flops import quadratic_attention_flops
 from torchtitan.models.common.linear import Linear
 
+from titaninfra.models._packed_attention import (
+    _LOCAL_TOKENS,
+    _causal_windows,
+    _clip,
+    _dynamic_convolution,
+    packed_short_convolution,
+)
+
 # T = packed tokens, D = channels, C = one depthwise input channel,
 # K = convolution taps, H = query heads, J = KV heads, N = head width,
 # R = relative-state width, O = relative-bias extent.
-
-
-# Each DP rank holds independent packed documents, not a contiguous shard of
-# one longer stream. Padding and attention never cross those rank boundaries.
-_LOCAL_TOKENS = {"dp": spmd.S(0)}
 _LOG_SCALING_ALPHA = 0.1
 _RMS_NORM_EPS = 1e-6
 
 
-@spmd.local_map(in_types=(_LOCAL_TOKENS, None, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS)
-def _causal_windows(x_TD: torch.Tensor, kernel_size: int, positions_T: torch.Tensor) -> torch.Tensor:
-    """Gather each document's causal window, oldest tap first, with zero left padding."""
-    # A saved projection must be available to the bare ops that form its taps.
-    remat.recompute_needs_tensor(x_TD)
-    windows_TDK = F.pad(x_TD.float(), (0, 0, kernel_size - 1, 0)).unfold(0, kernel_size, 1)
-    lags_K = torch.arange(kernel_size - 1, -1, -1, device=x_TD.device)
-    return windows_TDK.masked_fill(lags_K > positions_T[:, None, None], 0)
-
-
-def short_convolution(x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor) -> torch.Tensor:
-    """Apply residual depthwise causal convolution to packed, zero-based documents."""
+def short_convolution(
+    x_TD: torch.Tensor,
+    weight_DCK: torch.Tensor,
+    positions_T: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Keep Mini's channel-major output for the following RMS reductions."""
+    if cu_seqlens is not None:
+        return packed_short_convolution(x_TD, weight_DCK, cu_seqlens).T.contiguous().T
     kernel_size = weight_DCK.size(-1)
     windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
-    # Match conv1d's channel-major output: the following RMS reductions are sensitive to layout.
     conv_DT = (windows_TDK.transpose(0, 1) * weight_DCK.float()).sum(-1)
     return ((conv_DT + x_TD.T.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype).T
-
-
-def _dynamic_convolution(
-    x_TD: torch.Tensor,
-    static_KD: torch.Tensor,
-    taps_TJK: torch.Tensor,
-    positions_T: torch.Tensor,
-) -> torch.Tensor:
-    """Combine per-channel static taps with per-token, per-KV-head taps."""
-    remat.recompute_needs_tensor(taps_TJK)
-    _, num_heads, kernel_size = taps_TJK.shape
-    # Dynamic taps use lag order (current token first), unlike conv1d weights.
-    windows_TJNK = _causal_windows(x_TD, kernel_size, positions_T).flip(-1).unflatten(1, (num_heads, -1))
-    weights_TJNK = static_KD.float().T.unflatten(0, (num_heads, -1)) + taps_TJK.float().unsqueeze(2)
-    conv_TD = (windows_TJNK * weights_TJNK).sum(-1).flatten(1)
-    return ((conv_TD + x_TD.float()) / math.sqrt(2 * kernel_size + 1)).to(x_TD.dtype)
-
-
-def _clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
-    norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-    return x * (threshold / (norm + 1e-6)).clamp(max=1.0)
 
 
 def _projected_flex_attention(
@@ -279,6 +258,8 @@ class Inkling2Attention(Attention):
         v_TD: torch.Tensor,
         positions: torch.Tensor,
         attention_metadata: FlexAttentionMetadata,
+        *,
+        conv_cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         c = self.config
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
@@ -306,8 +287,8 @@ class Inkling2Attention(Attention):
                 positions,
             )
         else:
-            k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions)
-            v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions)
+            k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions, cu_seqlens=conv_cu_seqlens)
+            v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions, cu_seqlens=conv_cu_seqlens)
         k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
         k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
         v_TJN = F.rms_norm(

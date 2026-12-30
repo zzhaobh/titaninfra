@@ -138,7 +138,7 @@ def make_kimi_openmath16_config(
     min_lr_ratio: float = DEFAULT_MIN_LR_RATIO,
     lr: float = DEFAULT_LR,
     num_prompts_per_step: int | None = None,
-    max_concurrent_rollout_groups: int = 2,
+    max_concurrent_rollout_groups: int | None = None,
     rollout_timeout_seconds: float | None = DEFAULT_ROLLOUT_TIMEOUT_SECONDS,
     num_loss_chunks: int = 8,
     fixed_batch: bool = False,
@@ -194,7 +194,10 @@ def make_kimi_openmath16_config(
             ``num_prompts_per_step`` (the root config enforces it).
         evaluation_interval: committed optimizer updates between two
             frozen-policy evaluations (default 8, the original recipe).
-        max_concurrent_rollout_groups: bounded prompt-group fan-out per step.
+        max_concurrent_rollout_groups: defaults to at most two groups, bounded
+            by prompts and independent request credits. An explicit limit must
+            agree with the one in resources. The default request budget covers
+            the concurrent groups, even when the draw contains more prompts.
         rollout_timeout_seconds: shared function-environment and HTTP request
             deadline, covering queueing plus long generation. The default is
             600 seconds; it is a bounded infrastructure timeout, not a token
@@ -212,9 +215,8 @@ def make_kimi_openmath16_config(
     num_prompts_per_step = _strict_positive_int(
         "num_prompts_per_step", num_prompts_per_step
     )
-    max_concurrent_rollout_groups = _strict_positive_int(
-        "max_concurrent_rollout_groups", max_concurrent_rollout_groups
-    )
+    if max_concurrent_rollout_groups is not None:
+        _strict_positive_int("max_concurrent_rollout_groups", max_concurrent_rollout_groups)
     min_lr_ratio = _validate_min_lr_ratio(min_lr_ratio)
     lr = _validate_lr(lr)
     rollout_timeout_seconds = _validate_rollout_timeout(rollout_timeout_seconds)
@@ -239,13 +241,9 @@ def make_kimi_openmath16_config(
         base_url=base_url,
         expert_replay=expert_replay,
     )
-    defaults = {
-        "device_ids": base.resources.device_ids,
-        "startup_timeout_seconds": base.resources.startup_timeout_seconds,
-        "rollout_workers": base.resources.rollout_workers,
-        "max_concurrent_rollouts": base.algorithm.group_size * num_prompts_per_step,
-        "max_concurrent_rollout_groups": max_concurrent_rollout_groups,
-    }
+    # Only caller-supplied limits constrain this draw. The base recipe
+    # serves one prompt, so its own credits do not describe this workload.
+    explicit = set()
     if resources is None:
         resources = base.resources
     else:
@@ -256,13 +254,32 @@ def make_kimi_openmath16_config(
                 "OpenMath16 requires four GPUs with trainer_gpus=2 and two dedicated generators "
                 "or four colocated generators with trainer_gpus=2 or 4"
             )
-        defaults = {name: value for name, value in defaults.items() if name not in resources.model_fields_set}
+        explicit = resources.model_fields_set
+    groups = max_concurrent_rollout_groups
+    if "max_concurrent_rollout_groups" in explicit:
+        if groups is not None and groups != resources.max_concurrent_rollout_groups:
+            raise ValueError("max_concurrent_rollout_groups conflicts with resources.max_concurrent_rollout_groups")
+        groups = resources.max_concurrent_rollout_groups
+    siblings = base.algorithm.group_size
+    if groups is None:
+        groups = min(2, num_prompts_per_step)
+        # A single group can serialize siblings. A shared pool queues
+        # requests across groups, including the frozen evaluator.
+        if not resources.global_rollout_pool and "max_concurrent_rollouts" in explicit:
+            groups = min(groups, max(1, resources.max_concurrent_rollouts // siblings))
+    defaults = {
+        "device_ids": base.resources.device_ids,
+        "startup_timeout_seconds": base.resources.startup_timeout_seconds,
+        "rollout_workers": base.resources.rollout_workers,
+        "max_concurrent_rollouts": siblings * groups,
+        "max_concurrent_rollout_groups": groups,
+    }
     # Keep the caller's placement type and its memory budgets. Both layouts
     # retain the frozen Kimi weights that the trainer omits from publication.
     retained = [*base.resources.sleep_preserve_parameter_names, *resources.sleep_preserve_parameter_names]
     resources = resources.model_copy(
         update={
-            **defaults,
+            **{name: value for name, value in defaults.items() if name not in explicit},
             "sleep_preserve_parameter_names": list(dict.fromkeys(retained)),
         }
     )
@@ -325,7 +342,6 @@ def make_kimi_openmath16_config(
                 "seq_len": max_model_len,
                 "scheduler": base.train.scheduler.model_copy(update={"min_lr_ratio": min_lr_ratio}),
                 "optimizer": base.train.optimizer.model_copy(update={"lr": lr}),
-                "global_batch_size": base.algorithm.group_size * num_prompts_per_step,
             }
         ),
         renderer=base.renderer,

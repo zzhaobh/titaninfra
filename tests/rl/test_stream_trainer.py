@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from titaninfra.rl.services.policy_age import LOSS_TOKENS_BY_POLICY_AGE
-from titaninfra.rl.services.trainer import TrainerService, TrainerStateError
+from titaninfra.rl.services.trainer import RLTrainerService, TrainerStateError
 
 
 class _Engine:
@@ -61,7 +61,7 @@ class _Engine:
 
 
 def _service():
-    service = object.__new__(TrainerService)
+    service = object.__new__(RLTrainerService)
     service._initialized = True
     service._closed = False
     service._version = 0

@@ -140,6 +140,11 @@ class Gemma4Router(Module):
         # =False) state correctly declared.
         norm_sharding_config: ShardingConfig | None = None
 
+        def __post_init__(self) -> None:
+            projection = (self.proj.in_features, self.proj.out_features)
+            if not 1 <= self.top_k <= self.num_experts or projection != (self.dim, self.num_experts):
+                raise ValueError("Gemma4 needs one router projection row and one scale per expert with valid top_k")
+
     def __init__(self, config: Config):
         super().__init__()
         self.num_experts = config.num_experts

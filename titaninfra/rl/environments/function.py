@@ -86,7 +86,9 @@ def _repetition_reward(detector: repetition.RepetitionDetectionConfig) -> Rubric
     )
 
 
-def _coerce_reward(reward: float | RubricOutput) -> RubricOutput:
+def _coerce_reward(reward: float | RubricOutput | None) -> RubricOutput:
+    if reward is None:
+        raise TypeError("expected a numeric reward or RubricOutput, got None")
     if isinstance(reward, RubricOutput):
         return reward
     return RubricOutput(reward=float(reward))
@@ -132,6 +134,7 @@ async def run_function_rollout(
     creates exactly one ``Turn`` holding the original, unmodified
     ``Completion`` — token ids and behavior logprobs are never re-rendered.
     Confirmed repetition has a fixed reward. Other trainable outcomes use ``reward_fn``.
+    Only a truncated completion may explicitly return ``None`` from its rubric.
 
     Policy-version mismatches raise ``ValueError`` — both for completions
     obtained through ``GenerateContext.generate`` and for completions a
@@ -201,7 +204,9 @@ async def run_function_rollout(
         assert repetition_detection is not None
         reward = _repetition_reward(repetition_detection)
     elif status.is_trainable and reward_fn is not None:
-        reward = _coerce_reward(reward_fn(sample, completion))
+        value = reward_fn(sample, completion)
+        if value is not None or not status.is_truncated:
+            reward = _coerce_reward(value)
     return Rollout(
         sample_id=sample.sample_id,
         policy_version=policy_version,
@@ -217,4 +222,4 @@ async def _default_rollout(sample: Any, ctx: GenerateContext) -> Completion:
 
 
 RolloutFn = Callable[[Any, GenerateContext], Awaitable[Completion | FunctionEnvResult]]
-RewardFn = Callable[[Any, Completion], float | RubricOutput]
+RewardFn = Callable[[Any, Completion], float | RubricOutput | None]

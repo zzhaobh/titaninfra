@@ -28,7 +28,6 @@ def test_ascend_smoke(tmp_path):
     import torch
 
     from titaninfra.engine._pretrain_helpers import build_torchtitan_trainer_config
-    from titaninfra.engine.pretrain import _build_quantization_config
     from titaninfra.utils.resume import resolve_checkpoint_config
 
     setup = resolve_checkpoint_config(
@@ -48,7 +47,6 @@ def test_ascend_smoke(tmp_path):
         model_config=model,
         ckpt_setup=setup,
         ckpt_dir=setup.ckpt_subdir,
-        build_quantization_config_fn=_build_quantization_config,
     )
     assert conf.override.imports == train.torchtitan_overrides
     part = spec.build()

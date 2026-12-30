@@ -64,7 +64,7 @@ LABEL org.opencontainers.image.title="titaninfra-env" \
 #     peft 0.20.0 / torchmonarch 0.6.0 / datasets 5.0.1 / helion 1.4.0 /
 #     fla-core 0.5.2 / torchdata 0.11.0 /
 #     （flashinfer 0.6.16.post3 / tilelang 0.1.12 / apache-tvm-ffi 0.1.11 /
-#     numba 0.65.0 / torchcodec>=0.14 / PyNvVideoCodec 2.0.4 / cutlass-dsl 4.6.2 /
+#     numba 0.65.0 / torchcodec 1.0.0+cu132 / PyNvVideoCodec 2.0.4 / cutlass-dsl 4.6.2 /
 #     quack-kernels 0.6.4 / tokenspeed-mla 0.1.8 / humming-kernels[cu13] 0.1.12）——
 #
 
@@ -86,6 +86,7 @@ RUN sed -i 's@//.*archive.ubuntu.com@//mirrors.tuna.tsinghua.edu.cn@g' /etc/apt/
     apt-get update && \
     apt-get install -y \
     software-properties-common \
+    ffmpeg \
     build-essential \
     cmake \
     ccache \
@@ -266,7 +267,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     'sympy>=1.13.3' 'numpy==2.1.3' 'mpmath<1.4,>=1.1.0' && \
     pip install -c /opt/constraints.txt \
     ${TORCH_WHEEL} torchvision==${TORCHVISION_VERSION}+cu132 \
-    torchaudio==${TORCHAUDIO_VERSION}+cu132 torchcodec==0.17.0+cu132 \
+    torchaudio==${TORCHAUDIO_VERSION}+cu132 \
+    'https://download.pytorch.org/whl/cu132/torchcodec-1.0.0%2Bcu132-py3-none-manylinux_2_27_x86_64.whl#sha256=95b9a0f5fc9dbdb159481b3ab2d646af1e01d7f3182d829828c41d093641cdb4' \
     --index-url ${TORCH_INDEX_URL} && \
     pip install -c /opt/constraints.txt "nvidia-ml-py>=12.560.30" && \
     # Torch 2.15 removed cuRAND from its cuda-toolkit extras; retain it explicitly
@@ -1241,7 +1243,19 @@ check "nccl 2.32.3" "import torch; assert tuple(torch.cuda.nccl.version()) == (2
 check "cudnn 9.x" "import torch; assert str(torch.backends.cudnn.version()).startswith('9'), torch.backends.cudnn.version()"
 check "torchvision 0.29.2" "import torchvision; assert torchvision.__version__.startswith('0.29.2'), torchvision.__version__"
 check "torchaudio 2.11.1" "import torchaudio; assert torchaudio.__version__.startswith('2.11.1'), torchaudio.__version__"
-check "torchcodec 0.17.0" "import torchcodec; assert torchcodec.__version__.startswith('0.17.0'), torchcodec.__version__"
+check "torchcodec 1.0.0+cu132 CPU decode" "
+import subprocess
+import torchcodec
+from torchcodec.decoders import VideoDecoder
+assert torchcodec.__version__ == '1.0.0+cu132', torchcodec.__version__
+clip = subprocess.check_output([
+    'ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=size=32x32:rate=2',
+    '-frames:v', '2', '-threads', '1', '-c:v', 'mpeg4', '-f', 'matroska', 'pipe:1',
+])
+video = VideoDecoder(clip, device='cpu', dimension_order='NHWC', seek_mode='exact', num_ffmpeg_threads=1)
+batch = video.get_frames_at(indices=[0, 1])
+assert tuple(batch.data.shape) == (2, 32, 32, 3) and batch.pts_seconds.tolist() == [0.0, 0.5]
+"
 check "transformers 5.25.1" "import transformers; assert transformers.__version__ == '5.25.1', transformers.__version__"
 check "tokenizers 0.23.3" "import tokenizers; assert tokenizers.__version__ == '0.23.3', tokenizers.__version__"
 check "attn-gym 0.0.21" "import importlib.metadata as m; assert m.version('attn-gym')=='0.0.21', m.version('attn-gym')"

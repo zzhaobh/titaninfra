@@ -2,7 +2,8 @@
 
 import torch
 import torch.distributed as dist
-from torchtitan.components.optim import DistMuon
+
+from titaninfra.optimizers.dist_muon_core import DistMuon
 
 
 def _require_nccl(parallelism_context):
@@ -24,14 +25,22 @@ def _require_nccl(parallelism_context):
 
 
 class DistMuonCommsConfig(DistMuon.Config):
-    """Check the actual worker before the native K3 optimizer creates its communicators."""
+    """Bind K3 roles and check workers before FlexShard creates communicators."""
 
     __slots__ = ()
+    dist_muon_layout = "mla_kda"
+
+    def parameter_group(self, model, claimed):
+        from titaninfra.optimizers.dist_muon import matrix_group
+
+        return matrix_group(model, self, claimed)
 
     def build(self, *, params, parallelism_context=None):
         if self.max_nccl_ctas_for_comms > 0:
             _require_nccl(parallelism_context)
-        return super().build(params=params, parallelism_context=parallelism_context)
+        if getattr(parallelism_context, "tp", 1) != 1:
+            raise ValueError("K3 DistMuon requires tp=1 on the bound mesh")
+        return DistMuon(self, params=params, parallelism_context=parallelism_context)
 
 
 def mini_transport_meshes(cap, parallelism_context, ep):

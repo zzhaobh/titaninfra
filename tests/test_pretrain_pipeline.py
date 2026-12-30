@@ -46,7 +46,6 @@ def test_torchtitan_overrides_are_recipe_driven(model_name, options, expected):
         validator_cfg=MagicMock(),
         ckpt_setup=CheckpointSetup("checkpoints", "./outputs", None, False),
         ckpt_dir="checkpoints",
-        build_quantization_config_fn=lambda mc: {},
     )
     assert train.use_torchtitan_npu is options.get("use_torchtitan_npu", False)
     assert cfg.override.imports == expected

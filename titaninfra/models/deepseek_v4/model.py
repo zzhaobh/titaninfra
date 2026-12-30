@@ -42,28 +42,32 @@ import torch_remat as remat
 from torch import nn
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
-from torchtitan.models.base.module import Module
+from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.attention import Attention, AttentionMetadata, AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
-from torchtitan.models.deepseek_v4.attention import (
-    CompressedSparseAttention,
-    HeavilyCompressedAttention,
-)
-from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
-from torchtitan.models.deepseek_v4.sharding import (
-    dsa_inner_attention_sharding_config,
-)
 
 from titaninfra.models._tt_compat import get_moe_model_nparams_and_flops
+from titaninfra.models.deepseek_v4._sharding import (
+    dsa_inner_attention_sharding_config,
+)
+from titaninfra.models.deepseek_v4.attention import (
+    CompressedSparseAttention,
+    DeepSeekV4CompressedSparseAttentionMetadata,
+    HeavilyCompressedAttention,
+    SlidingWindowAttention,
+)
 from titaninfra.models.deepseek_v4.compressor import (
     CSACompressor,
     HCACompressor,
+    SparseIndexerLoss,
     _apply_rope_trailing,
     _rope_cos_sin,
+    compressed_gather_indices,
     make_compressor_config,
 )
 from titaninfra.models.deepseek_v4.hyper_connection import (
@@ -76,6 +80,7 @@ from titaninfra.models.deepseek_v4.indexer import (
     LightningIndexer,
     make_indexer_config,
 )
+from titaninfra.models.deepseek_v4.mhc import HcHead, HcSplitSinkhorn
 from titaninfra.models.deepseek_v4.state_dict_adapter import DeepSeekV4StateDictAdapter
 
 logger = logging.getLogger(__name__)
@@ -364,16 +369,19 @@ class DeepSeekV4Attention(Attention):
                 kv = torch.cat([kv[..., :-rd], k_pe], dim=-1)
                 k = v = kv
 
-            # The single KV head broadcasts across all query heads via
-            # enable_gqa=True. attn_sink is NOT applied here (spec §6).
-            o = self.inner_attention(
-                q,
-                k,
-                v,
-                attention_metadata=attention_metadata,
-                scale=self.softmax_scale,
-                enable_gqa=True,
-            ).contiguous()
+            if isinstance(self.inner_attention, SlidingWindowAttention):
+                # Native V4 prediction blocks include the learned per-head sink.
+                o = self.inner_attention(q, k.squeeze(1), self.attn_sink, attention_metadata=attention_metadata)
+            else:
+                # Preserve the existing FlexAttention trunk and its GQA semantics.
+                o = self.inner_attention(
+                    q,
+                    k,
+                    v,
+                    attention_metadata=attention_metadata,
+                    scale=self.softmax_scale,
+                    enable_gqa=True,
+                ).contiguous()
 
             # Inverse RoPE on the output's rope-dims before the grouped
             # projection (reference: `apply_rotary_emb(o[..., -rd:], freqs_cis,
@@ -441,7 +449,7 @@ class DeepSeekV4Attention(Attention):
             q: per-head-RMS query ``[T, H, head_dim]`` (pre-rope).
             q_residual: ``[T, q_lora_rank]`` indexer query input.
             kv: single-head base KV ``[T, 1, head_dim]`` (pre-rope).
-            positions: absolute query positions ``[T]``.
+            positions: query positions ``[T]`` resetting to zero in each document.
         """
         seqlen = x.size(0)
         rd = self.qk_rope_head_dim
@@ -474,11 +482,7 @@ class DeepSeekV4Attention(Attention):
 
         top_k_indices = topk_scores = None
         if self.indexer is not None:
-            return_scores = (
-                self.inner_attention.training
-                and self.inner_attention.aux_loss is not None
-                and not self.use_gather_kernel
-            )
+            return_scores = self.inner_attention.training and self.trains_indexer
             if n_comp == 0:
                 top_k_indices = torch.empty(
                     seqlen, 0, dtype=torch.int32, device=x.device
@@ -502,7 +506,7 @@ class DeepSeekV4Attention(Attention):
             from titaninfra.models.deepseek_v4.sparse_attn import sparse_attn_gather
 
             kv_all = torch.cat([base_kv, compressed_kv.unsqueeze(0)], dim=1)
-            combined_idx = self._csa_combined_gather_index(top_k_indices, seqlen)
+            combined_idx = self._csa_combined_gather_index(top_k_indices, positions, attention_metadata)
             o = sparse_attn_gather(
                 q.unsqueeze(0), kv_all.unsqueeze(0), self.attn_sink,
                 combined_idx.unsqueeze(0), self.softmax_scale,
@@ -541,57 +545,32 @@ class DeepSeekV4Attention(Attention):
         ).squeeze(0).transpose(0, 1)
         return o.contiguous()
 
+    @property
+    def trains_indexer(self) -> bool:
+        """Only the auxiliary score loss backpropagates through the sparse indexer."""
+        return self.indexer is not None and self.inner_attention.aux_loss is not None and not self.use_gather_kernel
+
     def _csa_combined_gather_index(
-        self, top_k_indices: torch.Tensor, seqlen: int
+        self,
+        top_k_indices: torch.Tensor,
+        positions: torch.Tensor,
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
     ) -> torch.Tensor:
-        """Fold the dense CSA path's TWO kept-column sets into ONE gather index.
+        """Map document-local slots to the packed [base KV, compressed KV] tensor."""
+        length = positions.size(0)
+        query = torch.arange(length, device=positions.device)[:, None]
+        offset = torch.arange(self.sliding_window, device=positions.device)
+        base = torch.where(offset <= positions[:, None], query - offset, -1)
 
-        The dense combined softmax attends over ``cat([base_kv, compressed_kv])``
-        (``T + T_c`` columns) where the kept (non-``-inf``) columns per query are:
+        # The indexer numbers complete groups from zero in each document.
+        # The shared embedding helper maps invalid slots to row zero, whereas
+        # the gather kernel needs -1 so these slots contribute no attention.
+        pool = compressed_gather_indices(top_k_indices, attention_metadata, self.compress_rate)
+        complete = (positions + 1) // self.compress_rate
+        valid = (top_k_indices >= 0) & (top_k_indices < complete[:, None])
+        compressed = torch.where(valid, pool + length, -1)
+        return torch.cat((base, compressed), dim=-1)
 
-        * base sliding-window columns: sequence indices ``ki`` with
-          ``qi - W < ki <= qi`` (i.e. ``{qi, qi-1, ..., qi-W+1} ∩ [0, T)``), and
-        * compressed top-k columns: ``top_k_indices`` (``-1`` = invalid).
-
-        The ``sparse_attn_gather`` kernel instead gathers ``<= k_total`` columns
-        of the SINGLE ``kv_all`` tensor per query. To be element-wise equivalent
-        we emit exactly those kept columns as one index list into ``kv_all``'s
-        ``[0, T + T_c)`` axis:
-
-        * base slot ``w ∈ [0, W)`` → column ``qi - w`` (``-1`` when ``< 0``),
-          which lands in ``[0, T)``, and
-        * compressed → ``top_k_indices + T`` (``-1`` stays ``-1``), landing in
-          ``[T, T + T_c)``.
-
-        The two ranges are disjoint (base ``< T``, compressed ``>= T``) so no
-        cross-duplication, and each subset is internally distinct — the kernel's
-        set-semantics dedup is a no-op here, matching the dense ``scatter_``
-        (each kept column once). Every non-``-1`` index is in ``[0, T + T_c)``:
-        base is clamped ``>= 0`` and ``<= qi < T``; compressed is a valid
-        ``[0, T_c)`` pick (the indexer clamps OOB/invalid picks to ``-1``)
-        shifted by ``T`` into ``[T, T + T_c)`` — so the kernel never reads OOB.
-
-        Args:
-            top_k_indices: ``[T, k]`` int, indexer top-k into ``[0, T_c)``;
-                ``-1`` = invalid/padding.
-            seqlen: base sequence length ``T`` (the shift for the compressed range).
-
-        Returns:
-            ``[T, W + k]`` int64 gather index into ``cat([base_kv, compressed_kv])``.
-        """
-        seq, _ = top_k_indices.shape
-        device = top_k_indices.device
-        W = self.sliding_window
-        qi = torch.arange(seq, device=device).view(seq, 1)
-        w = torch.arange(W, device=device).view(1, W)
-        base = qi - w  # slot w -> column qi - w, valid iff >= 0
-        base = torch.where(base >= 0, base, base.new_full((), -1)).to(torch.int64)
-        comp = torch.where(
-            top_k_indices >= 0,
-            top_k_indices + seqlen,
-            top_k_indices.new_full((), -1),
-        ).to(torch.int64)
-        return torch.cat([base, comp], dim=-1)
 
 class DeepSeekV4TransformerBlock(TransformerBlock):
     """DeepSeek V4 transformer block with Hyper-Connections (mHC).
@@ -609,6 +588,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         dim: int
         hc_mult: int = 4
         hc_sinkhorn_iters: int = 20
+        sinkhorn: HcSplitSinkhorn.Config | None = None
         hc_eps: float = 1e-6
         norm_eps: float = 1e-6
 
@@ -618,6 +598,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         self.dim = config.dim
         self.hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+        self.sinkhorn = config.sinkhorn.build() if config.sinkhorn is not None else None
         self.hc_eps = config.hc_eps
         self.norm_eps = config.norm_eps
 
@@ -675,7 +656,9 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         with torch.profiler.record_function("joyai/hc_pre") if self._kineto_ranges else nullcontext():
             y, post, comb = self._hc_pre_impl(
                 x.unsqueeze(0), hc_fn, hc_scale, hc_base,
-                self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps,
+                self.hc_mult, self.hc_sinkhorn_iters,
+                self.norm_eps if self.sinkhorn is not None else self.hc_eps,
+                self.sinkhorn,
             )
             return y.squeeze(0), post.squeeze(0), comb.squeeze(0)
 
@@ -751,6 +734,59 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         return x
 
 
+class DeepSeekV4MTPBlock(DeepSeekV4TransformerBlock):
+    """One prediction depth over the uncollapsed hyper-connection streams."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV4TransformerBlock.Config):
+        enorm: RMSNorm.Config
+        hnorm: RMSNorm.Config
+        e_proj: Linear.Config
+        h_proj: Linear.Config
+        hc_head: HcHead.Config
+        mtp_norm: RMSNorm.Config
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.enorm = config.enorm.build()
+        self.hnorm = config.hnorm.build()
+        self.e_proj = config.e_proj.build()
+        self.h_proj = config.h_proj.build()
+        self.hc_head = config.hc_head.build()
+        self.mtp_norm = config.mtp_norm.build()
+
+    def forward(
+        self,
+        mtp_input_embed: torch.Tensor,
+        prev_hc_hidden: torch.Tensor,
+        mtp_input_ids_T: torch.Tensor,
+        mtp_input_valid_mask: torch.Tensor,
+        attention_metadata: AttentionMetadata | None,
+        positions: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if prev_hc_hidden.ndim != 3:
+            raise ValueError("DeepSeek V4 MTP expects [tokens, hc_mult, hidden] input")
+        # Broadcast only the new token's embedding across the residual streams.
+        # The next depth needs all streams, even though its sibling loss sees one.
+        valid = mtp_input_valid_mask if padding_mask is None else mtp_input_valid_mask & ~padding_mask
+        previous = prev_hc_hidden * valid[:, None, None].to(prev_hc_hidden.dtype)
+        e = self.e_proj(self.enorm(mtp_input_embed))
+        h = self.h_proj(self.hnorm(previous))
+        remat.recompute_needs_tensor(e, h)
+        streams = super().forward(
+            e.unsqueeze(1) + h,
+            attention_metadata,
+            positions,
+            mtp_input_ids_T,
+            padding_mask=~valid,
+            aux_loss_denominator=aux_loss_denominator,
+        )
+        return streams, self.mtp_norm(self.hc_head(streams))
+
+
 class DeepSeekV4Model(Decoder):
     """DeepSeek V4 decoder (dense/sliding-window + CSA/HCA compressed attention).
 
@@ -761,15 +797,28 @@ class DeepSeekV4Model(Decoder):
     final norm + lm_head. ``input_ids_T`` (the token ids) are threaded into
     every block so hash-routed MoE layers can look them up.
 
-    MTP (multi-token-prediction) blocks are registered for structural/HF-parity
-    completeness but NOT run in forward (``_skip_mtp=True``); real MTP forward
-    (upstream's ``mtp_forward``/``roll_mtp_sequence``) is a later phase — same
-    scope boundary as before this migration, see module docstring.
+    Training with MTP replaces the legacy structural blocks under the same
+    checkpoint prefix. Policy-only forwards still take a single token tensor.
     """
 
     state_dict_adapter_cls = DeepSeekV4StateDictAdapter
 
-    _skip_mtp: bool = True
+    def pipeline(self, **kwargs):
+        """The stage boundary carries all mHC branches, never a collapsed vector."""
+        if not self._skip_mtp:
+            raise ValueError("Pipeline parallelism is not supported with DeepSeek V4 MTP")
+        pp_mesh = kwargs["parallelism_context"].get_mesh("pp")
+        if torch.distributed.get_backend(pp_mesh.get_group("pp")) == "fake":
+            raise ValueError("DeepSeek V4 pipeline parallelism requires a real process group")
+        return super().pipeline(**kwargs)
+
+    def _parallelize(self, parallelism_context) -> None:
+        # TorchTitan splits child modules. Our root mHC parameters retain the
+        # historical flat FQNs, so prune them alongside norm on non-final stages.
+        if self.norm is None:
+            self.hc_head_fn = self.hc_head_base = self.hc_head_scale = None
+            self._preserve_dtype_params = ()
+        super()._parallelize(parallelism_context)
 
     def set_kineto_ranges(self, enabled: bool) -> None:
         """Apply the effective trace policy to this partition before its first forward."""
@@ -792,8 +841,34 @@ class DeepSeekV4Model(Decoder):
         """Expose MTP blocks to upstream's FSDP helper without registering aliases."""
         return self.mtp
 
+    def inactive_optimizer_modules(self) -> tuple[nn.Module, ...]:
+        """Identify structural parameters kept for the original backbone checkpoint.
+
+        The legacy prediction blocks never execute. CSA selects indices under
+        no_grad unless the training objective also requests their scores. An
+        eval-mode forward alone does not make trainable indexers inactive.
+        """
+        if self._released_layout or not self._skip_mtp or self.config.mtp_layers:
+            return ()
+        if len(self.mtp) != self.config.num_nextn_predict_layers or any(
+            not isinstance(block, DeepSeekV4TransformerBlock) or isinstance(block, DeepSeekV4MTPBlock)
+            for block in self.mtp
+        ):
+            raise ValueError("Invalid legacy DeepSeek V4 prediction blocks")
+        inactive = list(self.mtp)
+        for block in self.layers.values():
+            attention = block.attention
+            if (
+                isinstance(attention, DeepSeekV4Attention)
+                and isinstance(attention.inner_attention, CompressedSparseAttention)
+                and isinstance(attention.indexer, LightningIndexer)
+                and not attention.trains_indexer
+            ):
+                inactive.append(attention.indexer)
+        return tuple(inactive)
+
     def _remat_block_container_fqns(self) -> list[str]:
-        """Include the structural MTP blocks in upstream activation remat.
+        """Include each MTP block once in upstream activation remat.
 
         Mirrors upstream DeepSeekV4Model after #6246. The read-only
         ``mtp_layers`` property resolves to ``self.mtp`` without registering a
@@ -802,16 +877,9 @@ class DeepSeekV4Model(Decoder):
         return [*super()._remat_block_container_fqns(), "mtp_layers"]
 
     def _apply_fsdp(self, *, parallelism_context, precision, parallelism) -> None:
-        """Apply per-layer MoE-aware FSDP to the structural-only MTP blocks.
-
-        Temporarily append the structural MTP blocks to ``model.layers``,
-        call ``Decoder._apply_fsdp``, and restore the module tree in
-        ``finally``. Unlike upstream ``MTPDecoder._apply_fsdp`` these blocks
-        never execute in ``forward``, so upstream's MTP forward-prefetch and
-        ``tok_embeddings`` reshard hooks are intentionally not installed.
-        The read-only ``mtp_layers`` property avoids registering a second
-        module path, so checkpoint parameter FQNs remain unchanged.
-        """
+        """Include every prediction layer in the decoder's MoE-aware FSDP pass."""
+        if not self._skip_mtp and parallelism.fsdp_unshard_in_current_stream:
+            raise ValueError("MTP reuses token embeddings and requires fsdp_unshard_in_current_stream=False")
         if not self.mtp_layers:
             return super()._apply_fsdp(
                 parallelism_context=parallelism_context,
@@ -835,24 +903,59 @@ class DeepSeekV4Model(Decoder):
                 del self.layers[key]
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Decoder.Config):
+    class Config(MTPDecoder.Config):
         dim: int = 4096
         vocab_size: int = 129280
         hc_mult: int = 4
         hc_eps: float = 1e-6
         norm_eps: float = 1e-6
         num_nextn_predict_layers: int = 1
+        released_layout: bool = False
+
+        @property
+        def compress_ratios(self) -> tuple[int, ...]:
+            return tuple(block.attention.compress_rate for block in self.layers)
+
+        @property
+        def n_layers(self) -> int:
+            return len(self.layers)
+
+        @property
+        def n_mtp_layers(self) -> int:
+            return len(self.mtp_layers)
+
+        def build_flops_estimator(self, model, *, seq_len: int, excluded_submodules=()):
+            estimate = super(DeepSeekV4Model.Config, self).build_flops_estimator(
+                model, seq_len=seq_len, excluded_submodules=excluded_submodules
+            )
+            if not self.mtp_layers:
+                return estimate
+            # h_proj is applied to each mHC branch. The standard estimator
+            # accounts for the parameter once and for the repeated LM head.
+            repeated = 6 * (self.hc_mult - 1) * sum(
+                p.numel() for layer in model.mtp_layers for p in layer.h_proj.parameters()
+            )
+            return lambda inputs: estimate(inputs) + repeated * int((~inputs["padding_mask"]).sum())
 
         def get_nparams_and_flops(
             self, model: nn.Module, seq_len: int
         ) -> tuple[int, int]:
-            attn = self.first_attention
-            assert isinstance(attn, DeepSeekV4Attention.Config)
+            attn = self.layers[0].attention
             return get_moe_model_nparams_and_flops(
                 self, model, attn.n_heads, attn.head_dim, seq_len
             )
 
     def __init__(self, config: Config):
+        if config.released_layout:
+            from torchtitan.distributed.spmd_types import spmd_mesh_size
+
+            tp = spmd_mesh_size("tp")
+            for layer in config.layers:
+                for axis in ("n_heads", "n_groups"):
+                    if getattr(layer.attention, axis) % tp:
+                        raise ValueError(f"DeepSeek V4 {axis} must be divisible by TP={tp}")
+            if spmd_mesh_size("cp") > 1:
+                raise NotImplementedError("Context parallelism is not supported by DeepSeek V4 sparse attention")
         super().__init__(config)
         self._kineto_ranges = False
         self.hc_mult = config.hc_mult
@@ -872,19 +975,30 @@ class DeepSeekV4Model(Decoder):
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
         self.reset_parameters()
 
-        # MTP blocks: structure only (not run in forward, _skip_mtp=True).
-        self.mtp = nn.ModuleList(
-            [
-                config.layers[-1].build()
-                for _ in range(config.num_nextn_predict_layers)
-            ]
-        )
+        self._skip_mtp = not config.mtp_layers
+        self._released_layout = config.released_layout
+        if self._skip_mtp:
+            # The original local flavors persisted a structural placeholder.
+            # Official backbones must not expose inactive trainable parameters.
+            self.mtp = (
+                ModuleList() if config.released_layout else nn.ModuleList(
+                    config.layers[-1].build() for _ in range(config.num_nextn_predict_layers)
+                )
+            )
+        else:
+            if len(config.mtp_layers) != config.num_nextn_predict_layers or not all(
+                isinstance(layer, DeepSeekV4MTPBlock.Config) for layer in config.mtp_layers
+            ):
+                raise ValueError("Expected one DeepSeek V4 MTP block per configured prediction depth")
+            self.mtp = ModuleList(layer.build() for layer in config.mtp_layers)
 
         # Swappable HC-head impl (optimization seam); default = eager pure fn.
         self._hc_head_impl = hc_head_fn
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
+            if self.hc_head_fn is None:
+                return
             nn.init.normal_(self.hc_head_fn, std=0.02)
             self.hc_head_base.zero_()
             self.hc_head_scale.fill_(1.0)
@@ -904,7 +1018,7 @@ class DeepSeekV4Model(Decoder):
         """Check every runtime module; only structural-only MTP is exempt."""
         failures: list[tuple[str, str]] = []
         for fqn, mod in self.named_modules():
-            if fqn == "mtp" or fqn.startswith("mtp."):
+            if self._skip_mtp and (fqn == "mtp" or fqn.startswith("mtp.")):
                 continue  # Structural-only MTP blocks (not run in forward)
             if not isinstance(mod, Module):
                 failures.append((fqn, type(mod).__name__))
@@ -913,6 +1027,26 @@ class DeepSeekV4Model(Decoder):
             raise RuntimeError(
                 f"The following modules do not satisfy the Module protocol: {details}"
             )
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Reject legacy dense prefixes and shifted hash tables before copying tensors."""
+        if self._released_layout:
+            from ._released_weights import validate_hash_table, validate_topology
+
+            keys = set(state_dict)
+            if len(self.layers) == len(self.config.layers):
+                validate_topology(self.config, keys, hf=False)
+            expected = self.state_dict()
+            if strict and (mismatch := set(expected) ^ keys):
+                raise ValueError(f"Incompatible DeepSeek V4 layout: {sorted(mismatch)[:5]}")
+            for name in keys & expected.keys():
+                source, target = state_dict[name], expected[name]
+                if source.shape != target.shape:
+                    raise ValueError(f"Unexpected DeepSeek V4 shape for {name}: {source.shape} vs {target.shape}")
+                if name.endswith(".tid2eid"):
+                    index = int(name.split(".", 2)[1])
+                    validate_hash_table(source, self.config.layers[index].feed_forward, name)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def _hc_head(self, x: torch.Tensor) -> torch.Tensor:
         """Collapse ``hc_mult`` copies to one. x: [T,hc,d] -> [T,d].
@@ -926,18 +1060,73 @@ class DeepSeekV4Model(Decoder):
                 x.unsqueeze(0), self.hc_head_fn, self.hc_head_scale, self.hc_head_base, self.hc_eps
             ).squeeze(0)
 
+    def _get_attention_metadata(
+        self,
+        positions: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        max_num_documents: int | None = None,
+    ) -> AttentionMetadataMap:
+        metadata = super()._get_attention_metadata(
+            positions, padding_mask=padding_mask, max_num_documents=max_num_documents
+        )
+        if not self._skip_mtp:
+            # Some backbones use only compressed attention. The decoder scans
+            # trunk layers alone, so MTP's sliding-window mask may be missing.
+            inner = self.config.mtp_layers[0].attention.inner_attention
+            if inner._owner not in metadata:
+                metadata[inner._owner] = inner.build_attention_metadata(
+                    positions,
+                    padding_mask=padding_mask,
+                    max_num_documents=max_num_documents,
+                    max_context_length=self.config.max_context_length,
+                )
+        return metadata
+
+    def preprocess_inputs(self, input_dict, **kwargs):
+        if self._skip_mtp:
+            inputs, labels, forward_kwargs, loss_kwargs = super().preprocess_inputs(input_dict, **kwargs)
+            if self._released_layout:
+                forward_kwargs["input_ids_T"] = inputs
+            return inputs, labels, forward_kwargs, loss_kwargs
+        from titaninfra.speculative.builtin import preprocess_mtp_inputs
+
+        return preprocess_mtp_inputs(self, input_dict, **kwargs)
+
     def forward(
         self,
-        tokens: torch.Tensor,
+        tokens: torch.Tensor | tuple[torch.Tensor, ...],
         positions: torch.Tensor | None = None,
         attention_metadata: AttentionMetadataMap | None = None,
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
-        # Expand to hc_mult copies for Hyper-Connections.
-        h = h.unsqueeze(1).repeat(1, self.hc_mult, 1)
+        mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
+        input_ids_T: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        with_mtp = isinstance(tokens, tuple)
+        if with_mtp:
+            if self._skip_mtp or len(tokens) != len(self.mtp) + 1:
+                raise ValueError("MTP requires the main token tensor and one token tensor per enabled depth")
+            if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(self.mtp):
+                raise ValueError("MTP requires one validity mask per depth")
+            if aux_loss_denominators is not None and aux_loss_denominators.numel() != len(tokens):
+                raise ValueError("Expected one aux-loss denominator per MTP objective")
+            tokens, *depth_tokens = tokens
+            for ids, valid in zip(depth_tokens, mtp_input_valid_masks, strict=True):
+                if valid.dtype != torch.bool or valid.shape != tokens.shape or ids.shape != tokens.shape:
+                    raise ValueError("MTP requires aligned token tensors and boolean validity masks")
+        elif mtp_input_valid_masks is not None:
+            raise ValueError("MTP validity masks require shifted token inputs")
+
+        if self.tok_embeddings is None:
+            if with_mtp:
+                raise ValueError("DeepSeek V4 MTP requires token embeddings")
+            h = tokens  # The previous PP stage already expanded the mHC streams.
+        else:
+            if input_ids_T is None:
+                input_ids_T = tokens.detach().long()
+            h = self.tok_embeddings(tokens).unsqueeze(1).repeat(1, self.hc_mult, 1)
         with spmd.no_typecheck():
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
@@ -952,13 +1141,37 @@ class DeepSeekV4Model(Decoder):
                 h,
                 layer_attention_metadata,
                 positions,
-                tokens,
+                input_ids_T,
                 padding_mask=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
             )
-        # Collapse the hc copies back to a single stream, then gather the root
-        # norm output for the vocab-parallel LM head and its full-token labels.
-        h = self._pre_lm_head_norm_and_gather(self._hc_head(h))
-        if self._skip_lm_head:
-            return h
-        return self.lm_head(h) if self.lm_head is not None else h
+        if not with_mtp:
+            if self.norm is None:
+                return h
+            h = self._pre_lm_head_norm_and_gather(self._hc_head(h))
+            return h if self._skip_lm_head or self.lm_head is None else self.lm_head(h)
+
+        streams = h
+        predictions = []
+        for depth, (block, ids, valid) in enumerate(
+            zip(self.mtp, depth_tokens, mtp_input_valid_masks, strict=True), start=1
+        ):
+            with spmd.no_typecheck():
+                denominator = None if aux_loss_denominators is None else aux_loss_denominators[depth]
+            streams, prediction = block(
+                self.tok_embeddings(ids),
+                streams,
+                ids,
+                valid,
+                None if attention_metadata is None else attention_metadata.get(type(block.attention.inner_attention)),
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=denominator,
+            )
+            predictions.append(prediction)
+        main = self._pre_lm_head_norm_and_gather(self._hc_head(h))
+        outputs = (main, *predictions)
+        if self._skip_lm_head or self.lm_head is None:
+            return outputs
+        # Share one projection (and one FSDP all-gather) across all depths.
+        return self.lm_head(torch.cat(outputs)).split(main.shape[0])

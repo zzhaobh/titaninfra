@@ -69,7 +69,7 @@ def test_mini_grpo_without_task_pair_binds_explicit_step_and_optimizer(tmp_path)
     from titaninfra.rl.runtime.monarch import _bound_checkpoint_step
     from titaninfra.rl.task_pair import mini_dist_muon_digest
 
-    config = build_config(tmp_path / "fresh", saturated=True, dist_muon_compile_ns=False, muon_lr=5e-6)
+    config = build_config(tmp_path / "fresh", saturated=True, optimizer_name="DistMuon", muon_lr=5e-6)
     assert config.task_pair is None and config.mtp is None
     source = tmp_path / "source"
     for step in (1, 2):
@@ -245,8 +245,89 @@ def test_builder_refuses_to_commit_without_each_writer_rank(tmp_path):
         build_checkpoint_integrity(path, expected_rank_count=2)
 
 
+def test_segmented_dcp_bound_copy_restores_every_part_and_rejects_missing_middle(tmp_path, monkeypatch):
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    from titaninfra.checkpointing._writer import BoundedFileSystemWriter
+
+    source = tmp_path / "source" / "step-7"
+    source.mkdir(parents=True)
+    monkeypatch.setattr(BoundedFileSystemWriter, "_shard_bytes", 32)
+    tensors = {
+        k: torch.arange(n, dtype=torch.float32) + n
+        for k, n in (("model", 3), ("momentum", 5), ("draft", 9), ("draft_momentum", 8))
+    }
+    dcp.save({**tensors, "step": 7}, storage_writer=BoundedFileSystemWriter(source), no_dist=True)
+    manifest = build_checkpoint_integrity(source, expected_rank_count=1)
+    files = set(manifest["files"])
+    assert len(files) == 4
+    (middle,) = files - {".metadata", "__0_0_0.distcp", "__0_0.distcp"}
+    verify_checkpoint_integrity(source, manifest)
+    state = {
+        "schema_version": 1,
+        "state": "committed",
+        "policy_version": 7,
+        "task_pair_digest": _PAIR,
+        CHECKPOINT_INTEGRITY_KEY: manifest,
+    }
+    (source / SIDECAR_NAME).write_text(json.dumps(state))
+    target = tmp_path / "restored"
+    integrity.copy_bound_checkpoint(source.parent, target, 7, task_pair_digest=_PAIR)
+    assert preflight_checkpoint(target, task_pair_digest=_PAIR) == 7
+    restored = {k: torch.empty_like(v) for k, v in tensors.items()} | {"step": 0}
+    dcp.load(restored, checkpoint_id=target / "step-7", no_dist=True)
+    assert restored["step"] == 7
+    assert all(torch.equal(restored[k], v) for k, v in tensors.items())
+
+    (source / middle).unlink()
+    with pytest.raises(CheckpointIntegrityError, match="missing"):
+        verify_checkpoint_integrity(source, manifest)
+    with pytest.raises(CheckpointIntegrityError, match="missing"):
+        integrity.copy_bound_checkpoint(source.parent, tmp_path / "partial", 7, task_pair_digest=_PAIR)
+    assert not (tmp_path / "partial").exists()
+
+
+def test_segmented_and_plain_shards_share_rank_accounting(tmp_path):
+    path = _commit(tmp_path, 4)
+    for name in ("__0_0_0.distcp", "__0_1358_0.distcp", "__1_1.distcp"):
+        (path / name).write_bytes(b"abc")
+    manifest = build_checkpoint_integrity(path, expected_rank_count=2)
+    assert set(manifest["files"]) == {".metadata", *(p.name for p in path.glob("*.distcp"))}
+    with pytest.raises(CheckpointIntegrityError, match="shard ranks"):
+        build_checkpoint_integrity(path, expected_rank_count=5)
+    (path / "__0_1358_0.distcp").write_bytes(b"bad")
+    with pytest.raises(CheckpointIntegrityError, match="checksum mismatch"):
+        verify_checkpoint_integrity(path, manifest)
+
+
+@pytest.mark.parametrize(
+    "extra,omit,reason",
+    [
+        ("__0_13_0.distcp", None, "incomplete DCP segments"),
+        ("__0_0_0.distcp", "__0_0.distcp", "incomplete DCP segments"),
+        ("__0_0_1.distcp", None, "unexpected DCP shard"),
+        ("__0_0_0_0.distcp", None, "unexpected DCP shard"),
+        ("__0_-1_0.distcp", None, "unexpected DCP shard"),
+    ],
+)
+def test_segmented_dcp_rejects_bad_names_or_incomplete_rank_even_with_matching_receipts(tmp_path, extra, omit, reason):
+    path = _commit(tmp_path, 4)
+    manifest = json.loads((path / SIDECAR_NAME).read_bytes())[CHECKPOINT_INTEGRITY_KEY]
+    files = manifest["files"]
+    (path / extra).write_bytes(b"abc")
+    files[extra] = files["__0_0.distcp"]
+    if omit:
+        (path / omit).unlink()
+        del files[omit]
+    with pytest.raises(CheckpointIntegrityError, match=reason):
+        build_checkpoint_integrity(path, expected_rank_count=2)
+    with pytest.raises(CheckpointIntegrityError, match=reason):
+        verify_checkpoint_integrity(path, manifest)
+
+
 def test_independent_draft_preflight_binds_versions_recipe_and_all_shard_bytes(tmp_path):
-    from titaninfra.config import Inkling2MTPConfig
+    from titaninfra.config import MTPConfig
     from titaninfra.rl.checkpoint_integrity import copy_bound_checkpoint
     from titaninfra.rl.inkling2_draft import MINI_DRAFT_SHA256, draft_recipe_sha256
 
@@ -255,9 +336,9 @@ def test_independent_draft_preflight_binds_versions_recipe_and_all_shard_bytes(t
     sidecar = step_dir / SIDECAR_NAME
     state = json.loads(sidecar.read_text())
     del state["task_pair_digest"]
-    recipe = draft_recipe_sha256(Inkling2MTPConfig(raw_model_path="/inputs/mini"))
-    assert recipe == draft_recipe_sha256(Inkling2MTPConfig(raw_model_path="/other-mount/mini"))
-    assert recipe != draft_recipe_sha256(Inkling2MTPConfig(raw_model_path="/inputs/mini", lr=1e-4))
+    recipe = draft_recipe_sha256(MTPConfig(raw_model_path="/inputs/mini"))
+    assert recipe == draft_recipe_sha256(MTPConfig(raw_model_path="/other-mount/mini"))
+    assert recipe != draft_recipe_sha256(MTPConfig(raw_model_path="/inputs/mini", lr=1e-4))
     receipt = {"policy_version": 7, "draft_version": 6, "recipe_sha256": recipe, "asset_sha256": MINI_DRAFT_SHA256}
     binding = dict(task_pair_digest=None, draft_recipe_sha256=recipe)
     for bad in (

@@ -1,0 +1,1448 @@
+{
+  "revision": "429b33b9fac14323c097771dfaa0ab11d246e1b7",
+  "models_tree": "592b6b28582d38f8baf92b8a171958ce3ddae781",
+  "license": {
+    "source": "LICENSE",
+    "destination": "LICENSE.torchtitan",
+    "sha256": "6eea30995941126beeb99ef775f0968ed8320beb4834ad28d6ae6704a1a92930"
+  },
+  "files": [
+    {
+      "source": "torchtitan/models/README.md",
+      "sha256": "9f459f562256b422dbe735b749f6ab40d803d8c99232238fa2963c7fef056ac6",
+      "mode": "100644",
+      "destination": "titaninfra/models/README.torchtitan.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/__init__.py",
+      "sha256": "31dddc0870fb027a3d915d793ea19b89c8143be44c761e1a572d722a20edff11",
+      "mode": "100644",
+      "destination": "titaninfra/models/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/base/__init__.py",
+      "sha256": "dbfd778bc6398d6a54f71c2341ad0980a72454e5bd8a3f2ce1e6b31edfaa671e",
+      "mode": "100644",
+      "destination": "titaninfra/models/base/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/base/model.py",
+      "sha256": "d95b42b89e7a1b602fd2026b0bc81647cbfa9fd11ab7915b0363539103e83fcb",
+      "mode": "100644",
+      "destination": "titaninfra/models/base/model.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/base/module.py",
+      "sha256": "80089657c438f2f82fa68aeb2ab6ae97c9b2179038a9ce13c13735e6d1277f70",
+      "mode": "100644",
+      "destination": "titaninfra/models/base/module.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/base/sharding.py",
+      "sha256": "2a01da08e058aafd1d68e90b293b1e7ece73271a75a3c913dec05d773179fb3c",
+      "mode": "100644",
+      "destination": "titaninfra/models/base/sharding.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/base/state_dict_adapter.py",
+      "sha256": "853c78468d3c1d46d13397e7b4e080d797a13e32ef7bb57c86f6169435d10c4e",
+      "mode": "100644",
+      "destination": "titaninfra/models/base/state_dict_adapter.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/__init__.py",
+      "sha256": "d0ae8f24abc57ec08c586842d5c96ec0c1eeee9996c95f44fcf9885f2a4b9398",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/activation.py",
+      "sha256": "bf250ec9189fc9385a9bf6db06cf09d9df51681c91851473b9ad108ff9571dad",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/activation.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/__init__.py",
+      "sha256": "d77b2ac2ded83aa7c077d4227eb787c1bd9304082ba0efa285079055993047f3",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/attention.py",
+      "sha256": "f264a53fbda8dbdf08c2e7e11a43785818cab60d55f8fb9d0dce03e4496e73b8",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/attention.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/cp_attention.py",
+      "sha256": "14cc2af9fcbb7a2bc75ebc4030005bffbc910ea47d884987a25dff2a5d11a351",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/cp_attention.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/cp_gdn.py",
+      "sha256": "9ab1df2354068683e1b77a095b2632bfe386c114341cb289b86af928e4fcfc81",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/cp_gdn.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/cp_kda.py",
+      "sha256": "2c741819bfea50108f01dfcc0f7ce5d8ff5a296a399fa3055eb78d3d4ec3e778",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/cp_kda.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/cp_linear_attention.py",
+      "sha256": "8e7e7507a3d5ff87e5df934251cb4807f0d4eb09acf79ac306eb25792abfb109",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/cp_linear_attention.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/cp_mla.py",
+      "sha256": "d9a367cbe76f7b1d6b793a92d9871ccf0b81168cd0b01f4177a48672e0141999",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/cp_mla.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/gdn.py",
+      "sha256": "7061f405f23c4fbf4f643c7ebb6d374cf543fc7c9e78be826b411591c27bbb68",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/gdn.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/kda.py",
+      "sha256": "5e951cf07add509c44f734c2f18d2e820b4caa377268eccda199ce9aa38cfc7f",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/kda.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/linear_attention.py",
+      "sha256": "847c474b41d1b0de9b7356a5158451b3c5a54d7fd423ecd54506ebaba6694af2",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/linear_attention.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attention/mla.py",
+      "sha256": "5667ecc6f30b072bf9d0b220762064c34cce718f60544e472c5d0048a13df34d",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attention/mla.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/attn_gym.py",
+      "sha256": "9383df02ced748ae8282130c2a7f642430a558b8700d133838009d38f2f86db0",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/attn_gym.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/aux_loss.py",
+      "sha256": "cee035cef8a06ccf5a2a0a62028d66a21329b44789e0fed4fcbb09c88482122d",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/aux_loss.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/config_utils.py",
+      "sha256": "5a58819e2d60e026283e10580ad3e615099afd7c3f919d3fad00491bf456713d",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/config_utils.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/decoder.py",
+      "sha256": "9438d2c05813517a61ffe1a5cc80ed04933f6d6e9ab8a184cf6fec4a973c2c3b",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/decoder.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/decoder_sharding.py",
+      "sha256": "294bd66707921dbf365f507b0996c0d7d5ffab1b3d5ea218266a42e27315d36c",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/decoder_sharding.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/dist_moe/README.md",
+      "sha256": "af9a350482529d66737854c96becb41dc141d0080347e823b876d528e84aad37",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/dist_moe/README.md",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/dist_moe/__init__.py",
+      "sha256": "a541f7fc5da3ac7a04525ecd78d2089bf6cf802e0d74db64e30154389edbc081",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/dist_moe/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/dist_moe/mxfp8.py",
+      "sha256": "a77bb04d8fdb84ff5539abbef41aea32e588409a85fa0be98465eeca267be162",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/dist_moe/mxfp8.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/dist_moe/routed_experts.py",
+      "sha256": "62204c45cfa0992da2a385188e8614f0765cd3230b1bdefb7359a1c4ef604582",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/dist_moe/routed_experts.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/dist_moe/runtime.py",
+      "sha256": "ce587100c909252caddd017e0ff237d6f4dc83eb9bdee2c107381ba139f901bb",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/dist_moe/runtime.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/embedding.py",
+      "sha256": "a3b8bfd7c40f54ac4104b026807d90690c40862e59809219c25c6f1b2297a989",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/embedding.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/feed_forward.py",
+      "sha256": "15dcc1dd7fb10bf2b1e321dc6311dbba4e81f984d7e15298fb85b35d7acb4f06",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/feed_forward.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/flops.py",
+      "sha256": "4e7eaf5b7bcddeb23d775cccbfea6a6b4a4c9d6f3d09d44b742f0af9a63b659a",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/flops.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/linear/__init__.py",
+      "sha256": "bf834be81bc0e7d86a888a103841fcc54652f9d8b137f2f95dab0cae82a46ec6",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/linear/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/linear/async_linear.py",
+      "sha256": "42e17a54c0a4e8576d3107186e8394d6905194900a92afd2c12d3f051f3e2534",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/linear/async_linear.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/linear/hi_mid_lo_linear.py",
+      "sha256": "0c1b2bb1eab9ab2b6c474af1a56a1d065e8f92f3fe196b087fba5ed0b2bfb4ed",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/linear/hi_mid_lo_linear.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/linear/inplace_wgrad_accum.py",
+      "sha256": "b1086699045a0c753df637460512eede4448772ba78c17c23f7863c9987df467",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/linear/inplace_wgrad_accum.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/linear/linear.py",
+      "sha256": "3de411318423742d6a1c9daa910c4e5589f4c0ee21afdb39dcc2cea5c469210d",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/linear/linear.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/lora.py",
+      "sha256": "6fdd8a517141d821172b4e96d62f87ead4f9626b7452095541ecef333a4c3ccc",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/lora.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/README.md",
+      "sha256": "575223f87550d3176f0d5e6e72a4e2b56d660e7d45a4148d6bbc3969e297c0e8",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/README.md",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/ROUTER_SCORE_ABSORPTION.md",
+      "sha256": "5086ef7a792e9114afb9b8605ff3948cd120c7b1b70e2d940c31a11966e1465d",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/ROUTER_SCORE_ABSORPTION.md",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/SHARDING.md",
+      "sha256": "5fb47df65440aa1d6cae56c69e80f0fd3df795527aa1dfc755da5efe649288e1",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/SHARDING.md",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/__init__.py",
+      "sha256": "f0637b8469ddd5bf32b062cd08136c6197b1db335f672a518099b38e5cde54b6",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/__init__.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/moe.py",
+      "sha256": "c02c94111df71537acd489c2070ff790810a0c6c772ef5f823fe86a0b1687664",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/moe.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/sharding.py",
+      "sha256": "d066a9c6095eb01e2595d43727ab6665b9be488144a8438c141c881324f9ef94",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/sharding.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/state_dict_adapter.py",
+      "sha256": "e737cfbab734a4bf3ec20bb702d52ef25d1aebf61c597ceb0c21c19e1739b714",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/state_dict_adapter.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/moe/token_dispatcher.py",
+      "sha256": "9b461a7e3c572c1c4e2fccde6c56f3b3b3af36b7da7b6a6c7e0a6792a1ce2889",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/moe/token_dispatcher.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/mtp.py",
+      "sha256": "9482df0e98b197d221c41448e392cf7090549f4674ad6d3d4cd4ef4babdba583",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/mtp.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/multimodal.py",
+      "sha256": "b095e9bb1ee565eda815a6cf23ab9c0c74aeaac7b72cbe63ea4820eabcfb923a",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/multimodal.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/nn_modules.py",
+      "sha256": "39905fff5ce67f2601627c4c68cd332df93c9ed1c7357b4637aab5b4899717e0",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/nn_modules.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/norm.py",
+      "sha256": "2c0895917b37b0ac0f7a6be7861112ebb62aaa1a4fc81c2ac679320911291790",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/norm.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/param_init.py",
+      "sha256": "cb3833d7f77eab1d55ceb965c46ab21ca6baccc7ce86edc696e018a7d86bb7ae",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/param_init.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/rope.py",
+      "sha256": "23c88a0b03c9a8cdc70291df1cbc0735dc728167cfd6b39d6e76fd698bcaa342",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/rope.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/vision_encoder.py",
+      "sha256": "336e7d30e87a1d98df921e84cd0bfcb09dc50972859da69a499231513fdb3d75",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/vision_encoder.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/common/vision_encoder_sharding.py",
+      "sha256": "30f2cf519cbcc9a97b3bbc7c339fde7593bf729d06deda34b3edaa7af8581594",
+      "mode": "100644",
+      "destination": "titaninfra/models/common/vision_encoder_sharding.py",
+      "owner": "torchtitan.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/MTP.md",
+      "sha256": "2ac14f8f595486264dfc3836c63c5493f02a0e8ef1bc3992c5f06351ce0fee5c",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/MTP.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/README.md",
+      "sha256": "8ea9fa7fdc693c1276b23fba908e3646391a71e4035806b62640a0e1cda447e4",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/__init__.py",
+      "sha256": "76f6e7cb25e770fdbc66c1f6e37f9a31e6b1cfc9c4206007a29d777a12f54994",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/attention.py",
+      "sha256": "788135409a49e8f2e2567a0398d35be9fe6a19dfd11834971735ea4f6092f8b0",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/attention.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/flavors.py",
+      "sha256": "f4878d263020f8a47cfcced37b5f731622d2872182e6e8e75cf1c54070f89fe6",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/model.py",
+      "sha256": "12fbe93a64e9b6b60b1994faf6c851183517c0bcedad544bbc665a63b84b6c3e",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/moe.py",
+      "sha256": "b02a35bd336374aefb23b92ad66b87f89a3a827cb3d9612799c1266be9605af8",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/mtp.py",
+      "sha256": "df93c02f8a949514c51c1d53e4a34d089686970223dddce631d951da795c97fe",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/mtp.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/sharding.py",
+      "sha256": "2095cb8ba606963a72a29b94a892d674d9dbcaa6c40d650f962927e55a074111",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v3/state_dict_adapter.py",
+      "sha256": "32695e10ac0863c45d83b72092f33f78f2f3ed35dc6ec585df699ded1f9c11f4",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v3/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/README.md",
+      "sha256": "a532ddf3b50d31a7e9839c817930c5bd151ee5f55aee6abf75bc2a3ba6beeb2c",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/__init__.py",
+      "sha256": "9fc36aeba58226358b28f6adfb2d1a44263e3e3d483e892cb2e5db182e31482f",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/attention.py",
+      "sha256": "8dfb5a48471eca1799986fd8101fb00a94af0b20f479bf6c18d5dd33d682ccb3",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/attention.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/compressor.py",
+      "sha256": "75a57653472d25992123e892becd73ce6f4026a6903124e0a95cd75df8f3603f",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/compressor.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/flavors.py",
+      "sha256": "b28fdd7fb6d8e3ff09913f11ff9401c0fdeb57e49db644426aa81b5318fa0541",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/mhc.py",
+      "sha256": "aa3a6290ad7ee851459fda08167255fd6546eeea8130dfe7eacba8415920358a",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/mhc.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/model.py",
+      "sha256": "a654875327d697f91f87f59a402eefbb5ed8a5e2f7b6fb384233eb46a65e460a",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/moe.py",
+      "sha256": "301f25f8e97b7031533e9ee68a41261767acae3277618e0c54609e6da6f541ec",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/mtp.py",
+      "sha256": "a2e06d9ded151d74b5e1dac4d34dfb3119defebaae2533c3921a6255ac8f27a6",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/mtp.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/sharding.py",
+      "sha256": "3fee0b72ce89f5fdef3aaeef51e31ba2661793195343c8dd8fb4018747f43497",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/deepseek_v4/state_dict_adapter.py",
+      "sha256": "b5a40850fbb595acdccb27374dbbaf8a5c38301bfd400ca19b1bcd778eaf1a94",
+      "mode": "100644",
+      "destination": "titaninfra/models/deepseek_v4/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/README.md",
+      "sha256": "b8b9c744d52ca60f3c0b8f72d762f78edb12762d5d65a8f00c0d1bce79c18cc7",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/__init__.py",
+      "sha256": "1dcdfb83c7e990ef26aba7a36cb1be773f36f5a0d29ecabc313d0e1d77704c48",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/autoencoder.py",
+      "sha256": "1c42ec6159e9495e55c1e4580e1b81f6ad1922cb915781259739d3986eda1ab3",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/autoencoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/data.py",
+      "sha256": "ee231051de481fd4e278644202e79653f6f4f8067c6a61372bda89768d8852b3",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/data.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/flavors.py",
+      "sha256": "3beead8e3c59330a75a3f0e80d70be190c4bfdbcf26875ab3f6cb43279d82988",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/hf_embedder.py",
+      "sha256": "548e8b2a93ceea90dc111d36e59448d0c7df004478822c94e54962c51cd9ddcc",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/hf_embedder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/inference/infer.py",
+      "sha256": "cc0302ce11fdc5e0e560197bd281510c128f0063a96ed9b1b5eb0a681ccfa8f1",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/inference/infer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/inference/prompts.txt",
+      "sha256": "9fedc1dcc970857a1ca3399e6827b99fb4172b3e32b7bf5a2bb44694ad78c5bb",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/inference/prompts.txt",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/inference/sampling.py",
+      "sha256": "b03f8a27a7f614c30bfab4c7559bc49d4304fde532059ab3a7ddf272c1527979",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/inference/sampling.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/layers.py",
+      "sha256": "4b2335aa06378870fa1f1671f52e874f1b1ba1077db618f525baa15f500e508f",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/layers.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/model.py",
+      "sha256": "3d78faf4cc76ea7bff97b93864d003a7bb605e0d7f73f7e82f56a89b83280586",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/requirements-flux.txt",
+      "sha256": "854f39d4b68831b65cdfa7576ea9ece7ef93e4d25ad6140de88b6fd82dd242ff",
+      "mode": "120000",
+      "destination": "titaninfra/models/flux/requirements-flux.txt",
+      "owner": "titaninfra.models",
+      "link": "../../../.ci/docker/requirements-flux.txt",
+      "resolved_source": ".ci/docker/requirements-flux.txt",
+      "resolved_sha256": "daafee30ff84f49545c603d9d4fa8d3107c949eb5b78fc70116e38b60386b718"
+    },
+    {
+      "source": "torchtitan/models/flux/sharding.py",
+      "sha256": "305391b586d4943accf87e3b4faa9e646442f47e91f6cbb9f699ed2d195156bd",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/state_dict_adapter.py",
+      "sha256": "6806566041e3083fe8112a23423614d4c2fc68a51d7fcda20593627fbda82281",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/tokenizer.py",
+      "sha256": "ceeb87769c510bf6a5d877c0fc7f108f75486084acfb436c29ba0d3499bbc3cc",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/tokenizer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/trainer.py",
+      "sha256": "4223b1a6cd8d7e36a23d89a14ae9f329e059c7e7c5efac559fb55fd00654cd57",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/trainer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/utils.py",
+      "sha256": "833a0bfe6a2d9273a2bd812b436d16cf56805af84a3647b89a339062a3eb96aa",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/utils.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/flux/validator.py",
+      "sha256": "3049f0539c7a1da4b64be3ec0be46b6361681236b17ff667e0045f8e0cce44ad",
+      "mode": "100644",
+      "destination": "titaninfra/models/flux/validator.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/README.md",
+      "sha256": "28c0d9cdc62041e56235056a734acca30e689d65b92e6a663e4856357df97c1c",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/__init__.py",
+      "sha256": "cdddf9e3e07a2cb672f2f7076edb0b493a24adb8a7486d124ab3319c89e44c8b",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/flavors.py",
+      "sha256": "f7e524704087fb5468e23c1db3a439e310849df0ca14e169662e16d62cb5df86",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/model.py",
+      "sha256": "964dbe2511912f1eae2ccd8f4c1f25270d3b5fc8812c0b47644257de1ff4a916",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/moe.py",
+      "sha256": "1911831a9f5554b8dcf8f5439fc7d806bfb38135570801e9744a7168cb3ed08e",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/sharding.py",
+      "sha256": "f3304bbcdfac16f38254bff805451bb72bbe2555ea87c44ec6d4962fe9d16731",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/gpt_oss/state_dict_adapter.py",
+      "sha256": "964984b9c6e259f9b5426b814ebdecc920538ee3f0a970182813366bd7f652ea",
+      "mode": "100644",
+      "destination": "titaninfra/models/gpt_oss/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/README.md",
+      "sha256": "3792b9b860177138418eaaca0257f490f5eb8182d2b7fae862b9db187474c87d",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/__init__.py",
+      "sha256": "1dddd89c6f8709939e2d89b182ee56436182d5a32d5eb1089ab99ba640e785d0",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/attention.py",
+      "sha256": "deab59fdc9802bef6e0317fc38607c17311bb2c6d066c83c683d5d1c7a796dc1",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/attention.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/flavors.py",
+      "sha256": "f24d269b0b1e512fd990cb1bce333ab315e7e1fbd65fe2e74a174b40b0d263fb",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/model.py",
+      "sha256": "a6f7f55188596ba87d31c08fbdda120697b40966643c189c589b43034bc7e854",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/moe.py",
+      "sha256": "1c2b951e5d7e1d7c659263f8608d52c2d6980b1f61124a2a328076cd909b6e9b",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/inkling2/state_dict_adapter.py",
+      "sha256": "3e8f6403da2627fdac71947fa5354891dad94abec986733f8c99411e03927e46",
+      "mode": "100644",
+      "destination": "titaninfra/models/inkling2/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/README.md",
+      "sha256": "7a31f55b946afe5765e67ac44ac0f1150be9e83065ac9e0f410c660be6cec286",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/__init__.py",
+      "sha256": "28e20b0ff9b80e2479c180ef334ca9884f0498ba829c90b319f6640783198e6d",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/flavors.py",
+      "sha256": "4c8e0f1fe3dde1eea4e6430219f62a6e6d8049fd359150192bad3500032cb74d",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/model.py",
+      "sha256": "d10c40ac915fec4e60445759ec8fbb110c754f441fe7f069eae8e113e368a7df",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/qk_clip.py",
+      "sha256": "c7ff25c5b5021294da3fb32f6029b743a6a178a431ab19a14e014793b5035c39",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/qk_clip.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/sharding.py",
+      "sha256": "2d333bddc4e4d68eb924aeb271dbc23cf94ddcbe4eb6c1ec40162c879caf123b",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/state_dict_adapter.py",
+      "sha256": "776576bc058f7c522364169bb6d043f29ec26f39dbff506058c174e46050ab9e",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k2_7/vision_encoder.py",
+      "sha256": "206e7c60c7905e93c447079b9b7c6db490d832c70df1ed779f897bb202e68bec",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k2_7/vision_encoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/README.md",
+      "sha256": "61a24749b29e08a70503c9a3f8da8e4773fef45124909baaa7e881e260b986c8",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/__init__.py",
+      "sha256": "fb7ab6bdfef2df072d0375fa4b050134fc81657d4f814bf03d6663afe678e36e",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/attention.py",
+      "sha256": "1cc5679ca99bbb76dc2d571830bd9b7dc128cfd169a8d7edc66e5cd074f9fa5e",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/attention.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/dsa.py",
+      "sha256": "902d994bcb7610ceeab36d83fb7b5828fd205337376436700a320e59e9140839",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/dsa.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/flavors.py",
+      "sha256": "349270f90a1d6f363bc86cde050ddfebc86fa2e5ca380777b3c36af6afe2f693",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/model.py",
+      "sha256": "dfa21e0543849c12f4a89adba77c0f82eb1f7fb3320deea11f2bcfe2e79e11d1",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/moe.py",
+      "sha256": "3f9f84463806180bc97c69d601815a8bdc454934efd9c451b151856701e773ba",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/pipeline_parallel/PP_ATTN_RES_CACHE.md",
+      "sha256": "bd4190a03bd86c2224800d2f52450d51631a1096870c0a51d271fb5fb239067e",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/pipeline_parallel/PP_ATTN_RES_CACHE.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/pipeline_parallel/__init__.py",
+      "sha256": "264ba09da79b8aef46c37b9de57ff1f43b7182aa2aa64d694be1ca86c0aae9f4",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/pipeline_parallel/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/pipeline_parallel/cache.py",
+      "sha256": "b0bc9d2bb79d1b205f54282e6b4eea8419fa9ec4f9e319a1507ef717bc924c9e",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/pipeline_parallel/cache.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/pipeline_parallel/layout.py",
+      "sha256": "5b156f384a5fee38802dfa0f11262d4f8a7e8f58334f6f340971708378b08229",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/pipeline_parallel/layout.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/pipeline_parallel/stage.py",
+      "sha256": "503325c68d4d57c1246e4f562197eedd68aa1c6bd1d844ee7bf5ad0137236abf",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/pipeline_parallel/stage.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/requirements.txt",
+      "sha256": "5c8affb0dc093a32d08081f74146d97a2e8b83f93fbd278180615d56b35bf62c",
+      "mode": "120000",
+      "destination": "titaninfra/models/kimi_k3/requirements.txt",
+      "owner": "titaninfra.models",
+      "link": "../../../.ci/docker/requirements-vlm.txt",
+      "resolved_source": ".ci/docker/requirements-vlm.txt",
+      "resolved_sha256": "cde2260827526e2d5f61837a79f8b958895ee8559de3fb2e12517c875b47377a"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/sharding.py",
+      "sha256": "4809f06065e02b904985f7ff0b180d0fe9b709d00bf6215b710b760fec1f69fb",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/state_dict_adapter.py",
+      "sha256": "0b1698b34f75047a887724ee3b2854fe519feb0a676901e0aa46138d3646fa87",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3/vision_encoder.py",
+      "sha256": "952c68b416f901ddfcac0857d1af42ce6431d95b45c8c5eaa586decf0f8f6dc4",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3/vision_encoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3_1/README.md",
+      "sha256": "f250d938ef338147a543765b8de6cae849c08175b9aa4609597b32cb4c6e7605",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3_1/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3_1/__init__.py",
+      "sha256": "192f2e0a6c37648502e87ef8ac9251c13cd8a6159ddb1081ea3afff3b77bff9f",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3_1/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/kimi_k3_1/flavors.py",
+      "sha256": "4ed07c93d437482fceed8ce24d7e02a877faf044e4d75ad7541e652286c9d58c",
+      "mode": "100644",
+      "destination": "titaninfra/models/kimi_k3_1/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/llama3/README.md",
+      "sha256": "98227cdd6c3123ab971b4c3904a02c79998932614086ab2ff241fe4c938f3f4f",
+      "mode": "100644",
+      "destination": "titaninfra/models/llama3/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/llama3/__init__.py",
+      "sha256": "8d3f3eef3d82570f39e8fa0fc71ecb4ae7ed0d699b2575659e48bd15abb47bcb",
+      "mode": "100644",
+      "destination": "titaninfra/models/llama3/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/llama3/flavors.py",
+      "sha256": "c9018e16f4355cfab98aadd35b6114fe51ab7269154d341c1f41f3a961ba2643",
+      "mode": "100644",
+      "destination": "titaninfra/models/llama3/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/llama3/model.py",
+      "sha256": "27a74c95dd003c3d66ea92c187468164150a90adc3cc4554083a6fd5fd121604",
+      "mode": "100644",
+      "destination": "titaninfra/models/llama3/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/llama3/state_dict_adapter.py",
+      "sha256": "4931560a0b8752cdbdf7c6a9cbe36545fba118620e73ec8d4a93c07fa090bf17",
+      "mode": "100644",
+      "destination": "titaninfra/models/llama3/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/README.md",
+      "sha256": "bafdba5f5bd023eaa0dd50fbbfb3509ca70d5f574da395d1f8e602133ffac2ea",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/__init__.py",
+      "sha256": "90e5f8306f95c2cb7de7f3b62b2cf32473e2081baf1bf534a1ced1263e5c400c",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/atem.py",
+      "sha256": "e8f47e6f613a623313b375a88ca8c9eb51282d55d440af722b7a7cb9013ee8bb",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/atem.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/flavors.py",
+      "sha256": "2a0a1dcc3413d29f752c6701b18cb79551cd1f5736ebb24055f34f72fe1c16a5",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/model.py",
+      "sha256": "8c6dbe9e397443229010016aa49f1482a1b7169c2e8ee29b89dbecf82cb9474a",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/renderer.py",
+      "sha256": "9c0a7b35b34cf8d0aabbff46326c4a07e820d0f443d01f6c1eaf1cf56ce1e51e",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/renderer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/sharding.py",
+      "sha256": "f4c5e7ed8bf48af15e7602342e0a260217b9d0dd45825bdf75f5fc11e6ffab8e",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer/state_dict_adapter.py",
+      "sha256": "c429374a1201b22eb31beff54bf83379c2b04e5f6b3e92e2f8461b8efdb6fe03",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/README.md",
+      "sha256": "30824deb5af0494c30cd0f9a3e9affd080f73d16d4ff5c83bcdaac57f358465a",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/__init__.py",
+      "sha256": "d60e5721ab86114829f76b6628c0bbeb8b73ea3e4ed24c64411c622244d49a32",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/flavors.py",
+      "sha256": "e559773961a2ec37783fd428a0f22f92eeef8ad1622812bc939b08d9ac885ae0",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/model.py",
+      "sha256": "537f6e808fd92c342cacd14007111253e093b3296abdde58358f10780662d926",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/renderer.py",
+      "sha256": "abf7dfbc385e23b540a6e74dc16e95b54fee759d78d7dea6d4049319600fd24e",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/renderer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/tokenizer.py",
+      "sha256": "98ed41eeb3797c49eff19578a3c8bbbc1cbb78f9cc732eb16277bfe181c57942",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/tokenizer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_glimmer1_5/video.py",
+      "sha256": "4ec09fa0557609986de394d002169ab2675918afc3c94c8937ff182e72c7906c",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_glimmer1_5/video.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/README.md",
+      "sha256": "d564abe66d6391cde889991e210ce0ba5fa722103cfc76f42c00134a4bb663ec",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/__init__.py",
+      "sha256": "2de3604215d07c9c7d9921c22dee3c14adc689524b27113546a43ed2e4258cef",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/audio_encoder.py",
+      "sha256": "ddd6e3f30a4c659d5d55b832c57643b921e2cc58d358f8a7b13b17dfe03113ae",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/audio_encoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/flavors.py",
+      "sha256": "78f510f41154a00df472d4725b8627d2009efb04a5873adc3b8b84f0c67bf1d0",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/model.py",
+      "sha256": "7617253cbf6dfad52616c78e33834f3b27e5ca5ec21b0915de91c911d1f0b51b",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/moe.py",
+      "sha256": "79a571f6d77e9f441c5dacc2d2be784ce019bcd9102c2931af0ae96f6b65ac61",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/renderer.py",
+      "sha256": "b0187d11bb22902668ba20eb8362b4ddf949cee048144b99c68c068d75f47380",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/renderer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/sharding.py",
+      "sha256": "bdff3c7e7a3f8deaa28c58e1feeab5b09cb4442b96b60edd55aac9ef89030788",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/state_dict_adapter.py",
+      "sha256": "446a0c8707d4c29814f96522889792a96d34729fa2e018c5fe891687362d8651",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/tokenizer.py",
+      "sha256": "1ada8574ed7feb24671383e6b472f392701c0cb7496580a57da308bc783d2ba3",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/tokenizer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/vision_encoder.py",
+      "sha256": "ff4029bdca85a35b4670926e232222105657eabda64759da7abfd6448813b707",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/vision_encoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/muse_spark/vision_encoder_sharding.py",
+      "sha256": "b408aafbe5cca86e6442f3df91f387c45ef84c9e1809f16dbc56666c4f3de477",
+      "mode": "100644",
+      "destination": "titaninfra/models/muse_spark/vision_encoder_sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3/README.md",
+      "sha256": "d2c848bf25d53e84f0fb77b888ce9b360129f38641073a9ccccde8fbb84761d8",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3/__init__.py",
+      "sha256": "d45ce39ba46d02c9331168af4ef6a9603a640ec240014ffc4d6b9f8cc951ecad",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3/flavors.py",
+      "sha256": "82ada0904f7031c3647b09dc6241bf83919b00883b34cded2ea7ade23422e962",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3/model.py",
+      "sha256": "be00007bee933a71db3c4c15a9b57172c01e47b5c7d8b652005601a71ce08f18",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3/state_dict_adapter.py",
+      "sha256": "48c31c797b6cc7f242a6555f7055a8d7590eeebebf6cdab7fdb2c988dc6a6a80",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/README.md",
+      "sha256": "05bc526ecc6698ea69d3b4d6c0b08c3a3ef0ef34349190af73abeab88110e1d0",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/__init__.py",
+      "sha256": "fc065864b781729b9b108b614cb6f5a0f40d187623172d299c6dcaba27085773",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/flavors.py",
+      "sha256": "671e4e9bfd1a3b91c3ec78df4a41ed36c951721cd9cfed97a3dc1fd90fa06de8",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/model.py",
+      "sha256": "2cc818bdcb89ee3dc1e28a7987a8b804ef2287db1b5dc94b82f367b869e60f1c",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/moe.py",
+      "sha256": "21157e0b1f53ac1e73ba8bbae8deb9eb6232a53ef2e474e8178c7dabc6b5d1d7",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/moe.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/renderer.py",
+      "sha256": "f934afb554a2082d98cb8100c3eef60a478132b6730cb322ead45006bf880e20",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/renderer.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/requirements.txt",
+      "sha256": "5c8affb0dc093a32d08081f74146d97a2e8b83f93fbd278180615d56b35bf62c",
+      "mode": "120000",
+      "destination": "titaninfra/models/qwen3_5/requirements.txt",
+      "owner": "titaninfra.models",
+      "link": "../../../.ci/docker/requirements-vlm.txt",
+      "resolved_source": ".ci/docker/requirements-vlm.txt",
+      "resolved_sha256": "cde2260827526e2d5f61837a79f8b958895ee8559de3fb2e12517c875b47377a"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/rope.py",
+      "sha256": "07924c0c9fc603527e6dc1118d6269ac3afb34e944f69038cd13138659416548",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/rope.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/sharding.py",
+      "sha256": "c9b069691aa5ad0af7c232b652c5ee5931e487a5745119d3e6891588feb63dec",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/state_dict_adapter.py",
+      "sha256": "ce255ab33e155926e12b814908507ee6a4059e16a2a7407d1abf25ab603d258a",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_5/vision_encoder.py",
+      "sha256": "39874f42930babf2d5ab872d3066665e050bca6d177a2c46f4893c47e70225e3",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_5/vision_encoder.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_6/README.md",
+      "sha256": "360de02bed98c29284d34e95116b0dfde4b4a8bab9a5dec63938c272815b0dd1",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_6/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_6/__init__.py",
+      "sha256": "301694465ae5fb22829ccaf659663ad7f4fa0c90ea3f3a0d65b41e2be7c225ec",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_6/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_6/flavors.py",
+      "sha256": "01b7ac6a703cf73abbad31b678ac32988f03567bd2d3f297f17ddbe9d758439e",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_6/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8/README.md",
+      "sha256": "0413c2e1e2fe2e5500fbc7e0566c7e6db3b80d3418b4709f9dd26128ca4dc228",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8/__init__.py",
+      "sha256": "00d574e4c7bad76a2ff65697a5cdc29d361b4120d677b564ff43896001dfb34f",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8/flavors.py",
+      "sha256": "db532e9d17a343c8577f8229a817267bccb49d8cef38562a9995b5f0ba111cc7",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/README.md",
+      "sha256": "eba493d58f90fc78853a6ae7185b29ed668146ee44985bc217f85bbd7d8e8681",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/ROW_SHARDED_EMBEDDING.md",
+      "sha256": "0bfe684ecfdd8dd29fa0b9682f84794c09e153c47895b3ccee67f8ab3abf155d",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/ROW_SHARDED_EMBEDDING.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/__init__.py",
+      "sha256": "d0f105e15c58c70887381e879d62002840659603b9dfa0e350d50807c0f46cab",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/attention.py",
+      "sha256": "6ab525a21854264f47cc4282d66cf2a3d04f7c8dc6466fc11e435f2567a98281",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/attention.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/embedding.py",
+      "sha256": "f278d3214b2fa898ff91af628525f6a126d1865dd1f7f68905da4249f3ad81bd",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/embedding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/flavors.py",
+      "sha256": "7d8f7621a0ce01e3f180911b2b3ef78eda20b5be1bc7eef6b982f6f5578a6d18",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/flavors.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/gdn.py",
+      "sha256": "d925ecab3dc403777bab5b4994cfc318917d9bc5e7b5e85a53f35b0f5a408784",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/gdn.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/model.py",
+      "sha256": "af9d85cc871e8e8cd47e4e680512e73540388d75a486b5c55c22f0f7ddf4b1ca",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/model.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/norm.py",
+      "sha256": "dddb205bffa8e5504923faab7c0349aab6f5ffef15dde67c653b86bf4ac4b1e9",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/norm.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/row_sharded_embedding.py",
+      "sha256": "df90e5a3574554cde11c73a640f223a068eb4422e30371fd7cbe0f0eeb1e7652",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/row_sharded_embedding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/sharding.py",
+      "sha256": "ac4037eb98f8313ec9fa98c4aecb296e64523541d50814a2a8d27ac60a3238a7",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/sharding.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen3_8_flash_next/state_dict_adapter.py",
+      "sha256": "d141feeda2ffeef6471edc78a663385a70326b8d55fa71698888fa65d90a7698",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen3_8_flash_next/state_dict_adapter.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen4/README.md",
+      "sha256": "5338a8a023aaf7f883f4a79c8c003c9efc210b0795b6522c7968a0c8f99d6d75",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen4/README.md",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen4/__init__.py",
+      "sha256": "8facb86f358340f30b004050b3662c0a9cac965e6ce0e1dca31f5c166be83539",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen4/__init__.py",
+      "owner": "titaninfra.models"
+    },
+    {
+      "source": "torchtitan/models/qwen4/flavors.py",
+      "sha256": "84b749b8b1c706167874d8acde3e065991871a5658054c580e0fbb86e76345d6",
+      "mode": "100644",
+      "destination": "titaninfra/models/qwen4/flavors.py",
+      "owner": "titaninfra.models"
+    }
+  ]
+}

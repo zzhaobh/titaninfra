@@ -1,4 +1,4 @@
-"""Verify the dense Qwen3 activation selected before TorchTitan split the model."""
+"""Verify selected trainer components after TorchTitan has partitioned the model."""
 
 from __future__ import annotations
 
@@ -37,8 +37,20 @@ def _owned_layers(engine: TrainingEngine) -> list[list[str]]:
     return [[name.removeprefix("layers.") for name in stages[i] if name.startswith("layers.")] for i in indices]
 
 
+def _require_cuda(device, rank: int, choice: str) -> None:
+    import torch
+
+    if device.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available():
+        raise ValueError(f"model.kernels {choice} requires CUDA on rank {rank}, got {device}")
+
+
 def observe_kernel_overrides(engine: TrainingEngine, *, rank: int) -> dict[str, object]:
     """Check actual rank-local callables and the projections producing their inputs."""
+    if getattr(engine.model_config, "vision_encoder", None) is not None:
+        _require_cuda(engine.device, rank, "MoonViTSDPA")
+        from titaninfra.models.kimi_vl.moonvit_override import observe_moonvit_sdpa
+
+        return observe_moonvit_sdpa(engine, rank=rank)
     if not engine.model_parts or not engine.model_config.layers:
         raise ValueError("model.kernels requires a built dense decoder")
     observed = []
@@ -50,12 +62,10 @@ def observe_kernel_overrides(engine: TrainingEngine, *, rank: int) -> dict[str, 
 
         # BinaryActivationFn is a callable, not a registered nn.Module. An
         # embedding-only or output-only stage has no activation device to probe.
-        import torch
         from torchtitan_recipes.overrides.fused_swiglu import FusedSwiGLU
 
         device = engine.device
-        if device.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available():
-            raise ValueError(f"model.kernels FusedSwiGLU requires CUDA on rank {rank}, got {device}")
+        _require_cuda(device, rank, "FusedSwiGLU")
         for index in expected:
             path = f"layers.{index}.feed_forward.activation_fn"
             ffn = part.layers[index].feed_forward

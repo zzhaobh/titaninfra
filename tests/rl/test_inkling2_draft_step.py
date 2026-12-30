@@ -6,8 +6,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from titaninfra.rl import inkling2_draft_step, inkling2_dspark
-from titaninfra.rl.inkling2_draft_step import DraftRows, train_draft_step
+from titaninfra.speculative import anchors as selector
+from titaninfra.speculative import draft, dspark
+from titaninfra.speculative.draft import DraftRows, train_draft_step
 
 
 class _Decoder(nn.Module):
@@ -53,7 +54,7 @@ def test_chunked_step_reuses_selected_targets_and_fixed_scale(monkeypatch):
     optimizer = torch.optim.SGD(decoder.parameters(), lr=1.0)
     args = _args()
     rows = [_rows([0, 0, 1, 0, 0, 1, 1, 0], [0, 0, 0, 0, 1, 1, 1, 1]), _rows([0, 0], [0, 0])]
-    build = inkling2_draft_step.build_draft_targets
+    build = selector.build_draft_targets
     built = []
 
     def prepare(*args, **kwargs):
@@ -63,8 +64,8 @@ def test_chunked_step_reuses_selected_targets_and_fixed_scale(monkeypatch):
     def reject_rebuild(*args, **kwargs):
         pytest.fail("anchor chunks must reuse the prepared supervision")
 
-    monkeypatch.setattr(inkling2_draft_step, "build_draft_targets", prepare)
-    monkeypatch.setattr(inkling2_dspark, "build_draft_targets", reject_rebuild)
+    monkeypatch.setattr(selector, "build_draft_targets", prepare)
+    monkeypatch.setattr(dspark, "build_draft_targets", reject_rebuild)
     score = decoder.score.detach().clone().requires_grad_()
     zero, one = -F.log_softmax(torch.stack((score, score * 0)), dim=0)
     # Selected rows in the first microbatch are 0, 2 and 6. The second adds row 0.
@@ -96,7 +97,7 @@ def test_mini_step_matches_torchtitan_mtp_loss_and_gradients(scale, chunk):
     from torchtitan.components.loss import IGNORE_INDEX
     from torchtitan.models.common.mtp import MTPCrossEntropyLoss
 
-    from titaninfra.config import Inkling2MTPConfig
+    from titaninfra.config import MTPConfig
 
     class DepthDecoder(nn.Module):
         block_size = 8
@@ -113,7 +114,7 @@ def test_mini_step_matches_torchtitan_mtp_loss_and_gradients(scale, chunk):
     optimizer = torch.optim.SGD(decoder.parameters(), lr=1.0)
     rows = [_rows([1, 0, 1, 0, 1, 0, 0], [0] * 7), _rows([0, 1, 1], [0] * 3)]
     args = _args()
-    args["config"] = Inkling2MTPConfig(
+    args["config"] = MTPConfig(
         raw_model_path="/models/Mini-raw", mtp_scale=scale, anchors_per_microbatch=8, anchor_chunk_size=chunk
     )
     # Shift independently of the Mini target builder within each original
@@ -211,9 +212,9 @@ def test_empty_rank_reduces_remote_gradients_and_steps(monkeypatch, per_document
             value[0] = 9
 
     expected_group = group
-    monkeypatch.setattr(inkling2_draft_step.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(inkling2_draft_step.dist, "get_world_size", lambda supplied: 2 if supplied is group else 0)
-    monkeypatch.setattr(inkling2_draft_step.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(draft.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(draft.dist, "get_world_size", lambda supplied: 2 if supplied is group else 0)
+    monkeypatch.setattr(draft.dist, "all_reduce", all_reduce)
 
     metrics = train_draft_step(
         decoder, optimizer, [], group=group, **_args(max_grad_norm=1.0, anchors_per_document=per_document)
@@ -243,7 +244,7 @@ def test_document_selection_uses_independent_midpoints_and_endpoints(per_documen
         positions=torch.tensor([0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 0]),
         action_mask=torch.tensor([True] * 5 + [False] + [True] * 5),
     )
-    anchors, targets = inkling2_draft_step._select_anchors(
+    anchors, targets = selector._select_anchors(
         rows, device=torch.device("cpu"), hidden=2, block_size=5, limit=4, per_document=per_document
     )
     assert anchors.tolist() == expected
@@ -275,7 +276,7 @@ def test_packed_document_selection_rejects_cap_overflow_before_optimizer_step():
 
 def test_per_document_selection_with_no_eligible_anchors_is_empty():
     rows = _rows([0, 1], [0, 1])
-    anchors, targets = inkling2_draft_step._select_anchors(
+    anchors, targets = selector._select_anchors(
         rows, device=torch.device("cpu"), hidden=2, block_size=5, limit=4, per_document=1
     )
     assert not anchors.numel()
@@ -322,7 +323,7 @@ def test_strict_gradient_receipts_do_not_change_the_update():
     assert torch.equal(plain.score, traced.score) and not torch.equal(before, traced.score)
     local = observed["mtp/gradient/score/local_sha256"]
     assert len(local) == 64 and observed["mtp/gradient/score/sum_sha256"] == local
-    assert observed["mtp/gradient/score/clipped_sha256"] == inkling2_draft_step._gradient_digest(plain.score.grad)
+    assert observed["mtp/gradient/score/clipped_sha256"] == draft._gradient_digest(plain.score.grad)
     assert observed["mtp/gradient/score/clipped_sha256"] != local
     with pytest.raises(ValueError, match="all requested draft gradient probes"):
         step(traced, "missing")
@@ -351,7 +352,7 @@ def test_measured_post_clip_norm_matches_gradient_without_changing_update():
 
 
 def test_empty_rank_records_local_zero_before_sum_and_averaging(monkeypatch):
-    dist = inkling2_draft_step.dist
+    dist = draft.dist
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
 
@@ -364,9 +365,7 @@ def test_empty_rank_records_local_zero_before_sum_and_averaging(monkeypatch):
     optimizer = torch.optim.SGD(module.parameters(), lr=1.0)
     metrics = train_draft_step(module, optimizer, [], gradient_probes=("score",), **_args())
     for stage, value in (("local", 0.0), ("sum", 4.0), ("clipped", 2.0)):
-        assert metrics[f"mtp/gradient/score/{stage}_sha256"] == inkling2_draft_step._gradient_digest(
-            torch.tensor(value)
-        )
+        assert metrics[f"mtp/gradient/score/{stage}_sha256"] == draft._gradient_digest(torch.tensor(value))
 
 
 def test_64_anchor_step_keeps_exact_counts_and_private_gradients():

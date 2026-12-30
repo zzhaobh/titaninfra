@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from ._decoder import decoder_shape, region_layout
+from . import _decoder
+from .kernels import FusedSwiGLU, MoonViTSDPA
 
 if TYPE_CHECKING:
     from titaninfra.config.model import ModelConfig
@@ -13,27 +15,70 @@ if TYPE_CHECKING:
     from titaninfra.config.train import TrainConfig
 
 
+MOONVIT_SDPA_IMPLEMENTATION = "torch.nn.functional.scaled_dot_product_attention"
 FUSED_SWIGLU_IMPLEMENTATION = "torchtitan_recipes.overrides.fused_swiglu.FusedSwiGLU"
 _FUSED_SWIGLU_FACTORY = "torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"
 
-_KERNELS = {
-    "deepseek_v4": ("hc_pre", "hc_post", "hc_head"),
-    "kimi_vl": ("moonvit_rope", "moonvit_patch_merge"),
-}
+
+def _choice(model: ModelConfig) -> FusedSwiGLU | MoonViTSDPA | None:
+    kernels = getattr(model, "kernels", None)
+    if kernels is None or not kernels.overrides:
+        return None
+    if len(kernels.overrides) != 1 or type(kernels.overrides[0]) not in (FusedSwiGLU, MoonViTSDPA):
+        raise ValueError("model.kernels.overrides requires one supported component")
+    return kernels.overrides[0]
+
+
+def moonvit_sdpa_targets(model: ModelConfig) -> tuple[str, ...]:
+    """Resolve the expanded vision tree, independently of text decoder depth."""
+    if not isinstance(_choice(model), MoonViTSDPA):
+        return ()
+    depth = _decoder.moonvit_sdpa_depth(model)
+    if depth is None or depth < 1 or model.attn_backend != "flex":
+        raise ValueError("MoonViTSDPA requires kimi_k2_7/Kimi-VL-A3B with attn_backend='flex'")
+    if model.dtype != "bf16" or model.lora is not None or not model.tp == model.cp == model.pp == 1:
+        raise ValueError("MoonViTSDPA requires BF16, no LoRA and TP=CP=PP=1")
+    return tuple(f"vision_encoder.layers.{i}.attn.inner_attention" for i in range(depth))
+
+
+def _vision_parameters(depth: int):
+    # TorchTitan splits the HF vision QKV weights and biases on import.
+    parts = ("norm1", "norm2", "attn.wq", "attn.wk", "attn.wv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2")
+    yield "vision_encoder.pos_embed"
+    for suffix in ("weight", "bias"):
+        for name in ("patch_embed", "final_norm", "projector.pre_norm", "projector.linear_1", "projector.linear_2"):
+            yield f"vision_encoder.{name}.{suffix}"
+        for layer in range(depth):
+            for name in parts:
+                yield f"vision_encoder.layers.{layer}.{name}.{suffix}"
+
+
+def _validate_frozen_vision(train: TrainConfig, depth: int) -> None:
+    if train.receives_rollouts or train.mtp is not None:
+        raise ValueError("MoonViTSDPA requires ordinary SFT without MTP")
+    if train.freeze_params != ["vision_encoder"] or train.vision_training is not None:
+        raise ValueError("MoonViTSDPA requires freeze_params=['vision_encoder'] without vision_training")
+    for pattern in train.optimizer.layer_lr_overrides or ():
+        if any(re.search(pattern, name) for name in _vision_parameters(depth)):
+            raise ValueError(f"MoonViTSDPA layer_lr_overrides pattern {pattern!r} overlaps frozen vision_encoder")
 
 
 def fused_swiglu_targets(model: ModelConfig) -> tuple[str, ...]:
     """Return paths in the full decoder. Workers verify exact types before partitioning."""
-    kernels = getattr(model, "kernels", None)
-    if kernels is None or not kernels.overrides:
+    if not isinstance(_choice(model), FusedSwiGLU):
         return ()
-    shape = decoder_shape(model)
-    if model.family != "qwen3" or shape is None or shape.experts:
+    return resolve_fused_swiglu(model)[1]
+
+
+def resolve_fused_swiglu(model: ModelConfig) -> tuple[_decoder.DecoderShape, tuple[str, ...]]:
+    """Return both projection widths and all pre-partition paths for a requested override."""
+    shape = _decoder.fused_swiglu_layout(model)
+    if shape is None or shape.experts or min(shape.layers, shape.dim, shape.ffn) <= 0:
         raise ValueError(
             "model.kernels.overrides with FusedSwiGLU requires a known dense qwen3 decoder. "
             f"Got model.name={model.name!r}. Mini uses SiTUGLU."
         )
-    return tuple(f"layers.{i}.feed_forward.activation_fn" for i in range(shape.layers))
+    return shape, tuple(f"layers.{i}.feed_forward.activation_fn" for i in range(shape.layers))
 
 
 def validate_rl_kernel_overrides(config: RLConfig) -> None:
@@ -63,22 +108,24 @@ def validate_rl_kernel_overrides(config: RLConfig) -> None:
 def _validate_qwen3_chat(config: RLConfig) -> None:
     """Restrict both activation choices to the same text-only execution path."""
     from .gpu import DisjointGPUConfig
-    from .kernels import FusedSwiGLU, KernelConfig
+    from .kernels import KernelConfig
     from .rl import GRPOConfig, RendererConfig, RLConfig, SyncConfig
 
     if not isinstance(config, RLConfig) or type(config.renderer) is not RendererConfig:
         raise ValueError("Qwen3 requires a validated RL recipe and renderer")
     model, train = config.model, config.train
+    worker = _decoder.rl_worker(model)
     if type(model.kernels) is not KernelConfig or model.kernels.overrides not in ((), (FusedSwiGLU(),)):
         raise ValueError("Unknown Qwen3 model.kernels.overrides")
     validate_kernel_selection(model, train)
     if (
-        model.name != "qwen3/0.6B"
+        not worker.qwen3_chat
+        or worker.weight_export != "qwen3_chat"
         or model.dtype != "bf16"
         or model.param_dtype != "fp32"
         or model.compile
         or model.cpu_offload
-        or model.lora_rank is not None
+        or model.lora is not None
         or model.attn_backend != "varlen"
         or model.attn_mask_type != "block_causal"
         or not train.receives_rollouts
@@ -138,19 +185,30 @@ def _validate_qwen3_chat(config: RLConfig) -> None:
 def validate_kernel_selection(model: ModelConfig, train: TrainConfig | None = None) -> None:
     """Validate the request without loading Torch or probing the driver host."""
     enabled = getattr(model, "kernel_impls", None)
-    if fused_swiglu_targets(model):
+    vision = moonvit_sdpa_targets(model)
+    if vision or fused_swiglu_targets(model):
         if enabled:
             raise ValueError("model.kernels.overrides conflicts with model.kernel_impls")
         if model.cpu_offload:
             raise ValueError("model.kernels.overrides requires CUDA-resident parameters. Set model.cpu_offload=False.")
-        if "fused_binary_activation" in (model.local_compile_regions or ()):
+        if not vision and "fused_binary_activation" in (model.local_compile_regions or ()):
             raise ValueError(
                 "model.kernels.overrides with FusedSwiGLU bypasses the fused_binary_activation region. "
                 "Remove it from model.local_compile_regions."
             )
         if train is not None:
-            if train.uses_grain:
-                raise ValueError("model.kernels.overrides requires train.data_loading='full_preload' without Grain")
+            if vision:
+                _validate_frozen_vision(train, len(vision))
+            elif train.uses_grain and (
+                model.attn_backend != "flex" or (model.tp, model.pp, model.cp, model.ep) != (1, 1, 1, 1)
+                or model.lora is not None or model.use_mxfp8
+            ):
+                # Backward overwrites the gate/up intermediate. Keep the two native
+                # projections and check their actual owners again on the worker.
+                raise ValueError(
+                    "Grain FusedSwiGLU requires dense Qwen3 with FlexAttention, TP=PP=CP=EP=1 "
+                    "and native projections without LoRA or MXFP8."
+                )
             if train.use_torchtitan_npu:
                 raise ValueError("model.kernels.overrides requires CUDA and cannot run on NPU")
             if train.torchtitan_overrides:
@@ -161,7 +219,7 @@ def validate_kernel_selection(model: ModelConfig, train: TrainConfig | None = No
         train is not None
         and _FUSED_SWIGLU_FACTORY in train.torchtitan_overrides
         and "fused_binary_activation" in (model.local_compile_regions or ())
-        and region_layout(model) == "dense"
+        and _decoder.region_layout(model) == "dense"
     ):
         raise ValueError(
             f"train.torchtitan_overrides with {_FUSED_SWIGLU_FACTORY} bypasses the fused_binary_activation region. "
@@ -169,7 +227,7 @@ def validate_kernel_selection(model: ModelConfig, train: TrainConfig | None = No
         )
     if not enabled:
         return
-    supported = _KERNELS.get(model.family, ())
+    supported = _decoder.custom_kernel_targets(model)
     for name in enabled:
         if name == "csa_gather":
             raise ValueError(

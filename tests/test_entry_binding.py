@@ -20,17 +20,57 @@ class Block:
         if fullname in {"torch", "torchtitan", "vllm", "monarch", "titaninfra.engine", "titaninfra.rl.runtime.monarch"}:
             raise AssertionError(fullname)
 sys.meta_path.insert(0, Block())
-from titaninfra import Trainer
-from titaninfra.rl import RLTrainer
+from titaninfra import RLTrainer, Trainer
+from titaninfra.rl import RLTrainer as ExistingRLTrainer
+assert ExistingRLTrainer is RLTrainer
 assert callable(Trainer) and callable(RLTrainer.run)
 """
     subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60)
 
 
+def test_offline_construction_defers_setup_and_reuses_the_native_loop(monkeypatch):
+    from torchtitan.trainer import Trainer as TorchTitanTrainer
+    from torchtitan.training_engine import TrainingEngine as TorchTitanTrainingEngine
+
+    from titaninfra import OfflineTrainer, Trainer, TrainResult
+    from titaninfra.engine import pretrain
+    from titaninfra.engine.train_step import TrainingEngine
+    from titaninfra.planning import admission
+
+    assert OfflineTrainer.__bases__ == (TorchTitanTrainer,)
+    assert OfflineTrainer.train is TorchTitanTrainer.train
+    assert TrainingEngine.__bases__ == (TorchTitanTrainingEngine,)
+    setup = Mock(return_value=None)
+    monkeypatch.setattr(TorchTitanTrainer, "__init__", setup)
+    bind = Mock(return_value=None)
+    monkeypatch.setattr(admission, "bind_report", bind)
+    model = make_test_model_config(name="qwen3/0.6B")
+    train = make_test_train_config(steps=1, scheduler={"warmup_steps": 0})
+    streams = [StreamConfig(local="/train", tokenizer_name="qwen3")]
+    result = TrainResult("pretrain", None, 1, model.name)
+    launch = Mock(return_value=result)
+    monkeypatch.setattr(pretrain, "run_train", launch)
+    request = OfflineTrainer(model, train, streams)
+    setup.assert_not_called()
+    bind.assert_not_called()
+    launch.assert_not_called()
+    assert request.run() is result
+    assert launch.call_args.kwargs["_trainer"] is request
+    bind.assert_called_once()
+    with pytest.raises(RuntimeError, match="already started"):
+        request.run()
+    launch.assert_called_once()
+    assert Trainer(model, train, streams) is result
+    assert isinstance(launch.call_args.kwargs["_trainer"], OfflineTrainer)
+    assert launch.call_args.kwargs["_trainer"] is not request
+    assert launch.call_count == 2
+
+
 @pytest.mark.parametrize("stale", [False, True])
 def test_ordinary_plan_precedes_bundle_resolution_and_is_forwarded_once(monkeypatch, stale):
     from titaninfra import Trainer
-    from titaninfra.engine import grain, pretrain
+    from titaninfra.data import grain_processors
+    from titaninfra.engine import pretrain
     from titaninfra.planning import admission
     from titaninfra.utils import distributed
 
@@ -42,8 +82,9 @@ def test_ordinary_plan_precedes_bundle_resolution_and_is_forwarded_once(monkeypa
     binding = (object(), "a" * 64)
     events = []
 
-    def bind(*, model, train, world_size):
+    def bind(*, model, train, streams, world_size):
         events.append("plan")
+        assert streams == [stream]
         assert world_size == 4 and train.model_dump_json() == before
         if stale:
             raise ValueError("stale plan")
@@ -56,7 +97,7 @@ def test_ordinary_plan_precedes_bundle_resolution_and_is_forwarded_once(monkeypa
     launch = Mock()
     monkeypatch.setattr(distributed, "worker_world_size", lambda: 4)
     monkeypatch.setattr(admission, "bind_report", bind)
-    monkeypatch.setattr(grain, "bind_bundle", bundle)
+    monkeypatch.setattr(grain_processors, "bind_bundle", bundle)
     monkeypatch.setattr(pretrain, "run_train", launch)
 
     if stale:
@@ -105,12 +146,16 @@ def test_rl_admission_observation_and_cleanup_order(tmp_path, monkeypatch, injec
     from tests.rl.test_rl_trainer import _committed, _FakeRuntime, _make_config, _train
     from titaninfra.monitoring import preflight
     from titaninfra.planning import admission
+    from titaninfra.planning.inputs import plan_inputs
     from titaninfra.rl import metrics_export, trainer
     from titaninfra.rl.runtime import monarch
 
     config = _make_config(tmp_path, train=_train(tmp_path, steps=1, accelerator_graph="off", enable_wandb=False))
     before = config.model_dump_json()
-    candidate = SimpleNamespace(shapes=SimpleNamespace(layouts=("planned",)))
+    candidate = SimpleNamespace(
+        shapes=SimpleNamespace(layouts=("planned",)),
+        inputs=plan_inputs(config.model, config.train, dp=None, rl=config),
+    )
     events = []
     runtime = _FakeRuntime([_committed(1)])
     runtime.trainer_performance = object()

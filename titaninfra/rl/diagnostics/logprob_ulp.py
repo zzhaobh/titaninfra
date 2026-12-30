@@ -63,6 +63,7 @@ from typing import Any
 
 import torch
 
+from titaninfra.rl._ulp import scalar_spacing, sorted_quantile, tensor_spacing
 from titaninfra.rl.services.correction import geometric_sequence_stats, kish_ess, token_tis_keep
 
 __all__ = [
@@ -71,8 +72,6 @@ __all__ = [
 ]
 
 _FP32_MANTISSA_BITS = 23
-_FP32_MIN_SUBNORMAL = 2.0**-149
-_FP32_MIN_NORMAL = 2.0**-126
 
 
 def fp32_ulp(x: float) -> float:
@@ -82,31 +81,7 @@ def fp32_ulp(x: float) -> float:
     value = float(x)
     if not math.isfinite(value):
         raise ValueError(f"fp32_ulp requires a finite value, got {value!r}")
-    magnitude = abs(value)
-    if magnitude < _FP32_MIN_NORMAL:
-        return _FP32_MIN_SUBNORMAL
-    mantissa, exponent = math.frexp(magnitude)  # |x| = m * 2**e, 0.5 <= m < 1
-    return math.ldexp(1.0, exponent - 1 - _FP32_MANTISSA_BITS)
-
-
-def _fp32_ulp_tensor(values: torch.Tensor) -> torch.Tensor:
-    """Elementwise fp32 ULP grid spacing, float64, for finite values."""
-    magnitude = values.detach().to(torch.float64).abs()
-    _, exponent = torch.frexp(magnitude)  # |x| = m * 2**e, 0.5 <= m < 1
-    ulp = torch.exp2((exponent - 1 - _FP32_MANTISSA_BITS).to(torch.float64))
-    return torch.where(magnitude < _FP32_MIN_NORMAL, _FP32_MIN_SUBNORMAL, ulp)
-
-
-def _quantile(sorted_values: torch.Tensor, q: float) -> float:
-    """Deterministic linear-interpolation quantile of a 1-D sorted tensor."""
-    count = sorted_values.numel()
-    if count == 1:
-        return float(sorted_values[0])
-    position = q * (count - 1)
-    lower = int(math.floor(position))
-    upper = min(lower + 1, count - 1)
-    fraction = position - lower
-    return float(sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction)
+    return scalar_spacing(value, mantissa_bits=_FP32_MANTISSA_BITS)
 
 
 def _sequence_metrics(ids: torch.Tensor, gaps: torch.Tensor) -> dict[str, Any]:
@@ -122,13 +97,13 @@ def _sequence_metrics(ids: torch.Tensor, gaps: torch.Tensor) -> dict[str, Any]:
         "count": n,
         "geo_mean_log_ratio": {
             "mean": float(means.mean()) if n else None,
-            "p50": _quantile(means, 0.5) if n else None,
-            "p95": _quantile(means, 0.95) if n else None,
+            "p50": sorted_quantile(means, 0.5) if n else None,
+            "p95": sorted_quantile(means, 0.95) if n else None,
             "max_abs": float(means.abs().max()) if n else None,
             "min": float(means[0]) if n else None,
         },
         "max_abs_log_ratio": {
-            "p95": _quantile(peaks.sort().values, 0.95) if n else None,
+            "p95": sorted_quantile(peaks.sort().values, 0.95) if n else None,
             "max": float(peaks.max()) if n else None,
         },
         "geometric_mask_shadow": {
@@ -261,7 +236,9 @@ def logprob_ulp_metrics(
         return {**empty, **extra}
     abs_diff = gaps.abs()
     magnitude = selected_behavior.double().abs()
-    ulp_distance = abs_diff / _fp32_ulp_tensor(magnitude.clamp_min(ulp_reference_floor))
+    ulp_distance = abs_diff / tensor_spacing(
+        magnitude.clamp_min(ulp_reference_floor), mantissa_bits=_FP32_MANTISSA_BITS
+    )
     extra["ulp_reference_floor"] = ulp_reference_floor
     extra["near_zero_reference_fraction"] = float((magnitude < ulp_reference_floor).double().mean())
     sorted_distance, _ = torch.sort(ulp_distance)
@@ -307,9 +284,9 @@ def logprob_ulp_metrics(
         importance_ratio = {
             "mean": None,
             "max": None,
-            "p50": _quantile(sorted_finite, 0.5) if finite_ratio_T.numel() else None,
-            "p95": _quantile(sorted_finite, 0.95) if finite_ratio_T.numel() else None,
-            "p99": _quantile(sorted_finite, 0.99) if finite_ratio_T.numel() else None,
+            "p50": sorted_quantile(sorted_finite, 0.5) if finite_ratio_T.numel() else None,
+            "p95": sorted_quantile(sorted_finite, 0.95) if finite_ratio_T.numel() else None,
+            "p99": sorted_quantile(sorted_finite, 0.99) if finite_ratio_T.numel() else None,
             "nonfinite_count": nonfinite_count,
             "nonfinite_fraction": nonfinite_count / count,
             "quantiles_finite_only": True,
@@ -324,9 +301,9 @@ def logprob_ulp_metrics(
         importance_ratio = {
             "mean": mean if mean_finite else None,
             "max": maximum if maximum_finite else None,
-            "p50": _quantile(sorted_ratio, 0.5),
-            "p95": _quantile(sorted_ratio, 0.95),
-            "p99": _quantile(sorted_ratio, 0.99),
+            "p50": sorted_quantile(sorted_ratio, 0.5),
+            "p95": sorted_quantile(sorted_ratio, 0.95),
+            "p99": sorted_quantile(sorted_ratio, 0.99),
             "nonfinite_count": 0,
             "nonfinite_fraction": 0.0,
             "quantiles_finite_only": False,
@@ -348,9 +325,9 @@ def logprob_ulp_metrics(
         },
         "ulp": {
             "mean": float(ulp_distance.mean()),
-            "p50": _quantile(sorted_distance, 0.5),
-            "p95": _quantile(sorted_distance, 0.95),
-            "p99": _quantile(sorted_distance, 0.99),
+            "p50": sorted_quantile(sorted_distance, 0.5),
+            "p95": sorted_quantile(sorted_distance, 0.95),
+            "p99": sorted_quantile(sorted_distance, 0.99),
             "max": float(ulp_distance.max()),
         },
         **extra,

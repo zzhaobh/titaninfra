@@ -14,10 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 import titaninfra.config.task_pair as task_pair
 from titaninfra.config import DistMuonConfig, MuonAdamWConfig
+from titaninfra.config._dist_muon import muon_recipe, resolve_dist_muon
 from titaninfra.config._gpu_manifest import _LEGACY_DEDICATED_MEMORY
+from titaninfra.config._optimizer_manifest import MATRIX_DIST_MUON_KEYS
 
 if TYPE_CHECKING:
-    from titaninfra.config import RLConfig, TrainConfig
+    from titaninfra.config import ModelConfig, RLConfig, TrainConfig
+    from titaninfra.config._dist_muon import ResolvedDistMuon
 
 
 def _digest(value: Any) -> str:
@@ -37,10 +40,13 @@ class TaskPairManifest:
 
 
 def _geometry_content(config: RLConfig) -> dict:
-    from titaninfra.rl.datasets.geometry3k import audit
+    from titaninfra.rl.datasets.geometry3k import audit, split_audit
 
     kwargs = config.environment.dataset_kwargs
-    manifest = audit(kwargs["path"])
+    if config.environment.dataset in (task_pair.GEOMETRY_SPLIT_DATASET_PATH, task_pair.GEOMETRY_BASE_DATASET_PATH):
+        manifest = split_audit(path=kwargs["path"], train_ids=kwargs.get("train_ids"))
+    else:
+        manifest = audit(kwargs["path"])
     ids = manifest.pop("sample_ids")
     limit = kwargs.get("max_samples")
     if limit and limit > len(ids["train"]):
@@ -97,6 +103,19 @@ def resolve_task_pair(
     if not task_pair.uses_task_pair_binding(config):
         return None
 
+    if config.mtp is not None and not config.mtp.detached:
+        # A function environment can stream an unbounded dataset. Bind its
+        # declaration without constructing it or advancing its input cursor.
+        return TaskPairManifest({
+            "model": config.model.name,
+            "mtp": config.mtp.model_dump(mode="json"),
+            "renderer": config.renderer.model_dump(mode="json"),
+            "rollout": config.rollout.model_dump(mode="json"),
+            "function_recipe_sha256": _digest(config.model_dump(mode="json", include={"environment", "rubric"})),
+            "versions": _versions(),
+            "runtime_identity": dict(runtime_identity or {}),
+        })
+
     from titaninfra.rl.runtime.monarch import _resolve_trusted_path
     from titaninfra.rl.vision import SPECS
 
@@ -110,7 +129,13 @@ def resolve_task_pair(
         if role == "dataset" and config.task_pair and getattr(module, "TASK_PAIR", None) != config.task_pair:
             raise ValueError("task pair differs from trusted dataset declaration")
         sources[role] = hashlib.sha256(inspect.getsource(module).encode()).hexdigest()
-    content = _geometry_content(config) if env.dataset == task_pair.GEOMETRY_DATASET_PATH else _sample_content(config)
+    if env.dataset == task_pair.GEOMETRY_BASE_DATASET_PATH:
+        from titaninfra.rl.datasets import geometry3k
+        from titaninfra.rl.environments import inkling_base
+
+        for role, module in (("split_reader", geometry3k), ("base_renderer", inkling_base)):
+            sources[role] = hashlib.sha256(inspect.getsource(module).encode()).hexdigest()
+    content = _geometry_content(config) if env.dataset in task_pair.GEOMETRY_READERS else _sample_content(config)
     content.update(
         **paths,
         source_sha256=sources,
@@ -144,7 +169,7 @@ class _Asset:
     sha256: str
 
 
-def _assets(root: Path, cached: tuple[_Asset, ...] = ()) -> tuple[_Asset, ...]:
+def _assets(root: Path, cached: tuple[_Asset, ...] = (), *, mini_base: bool = False) -> tuple[_Asset, ...]:
     """Reuse a controller hash only for the very same, unchanged local file."""
     previous = {asset.name: asset for asset in cached}
     paths = sorted(
@@ -165,6 +190,19 @@ def _assets(root: Path, cached: tuple[_Asset, ...] = ()) -> tuple[_Asset, ...]:
         stat = path.stat()
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
+    if mini_base:
+        from titaninfra.rl.weights.inkling_base import verified_assets, verified_fixed_actions, verified_receipt_sha256
+
+        before = {path.name: stamp(path) for path in paths}
+        verified = verified_assets(root)
+        if not names <= verified.keys() or any(stamp(path) != before[path.name] for path in paths):
+            raise ValueError("Mini Base assets changed during task binding")
+        # Include the verified export receipt, even when the underlying HF shards are identical.
+        origin = (_Asset("../receipt.json", (), verified_receipt_sha256(root)),)
+        if (fixed := verified_fixed_actions(root)) is not None:
+            origin += (_Asset("../fixed-actions", (), fixed.sha256),)
+        return tuple(_Asset(name, before[name], verified[name]) for name in sorted(names)) + origin
+
     def inspect_asset(path: Path) -> _Asset:
         before = stamp(path)
         old = previous.get(path.name)
@@ -180,7 +218,27 @@ def _assets(root: Path, cached: tuple[_Asset, ...] = ()) -> tuple[_Asset, ...]:
         return tuple(pool.map(inspect_asset, paths))
 
 
-def _optimization_identity(train: TrainConfig) -> dict:
+def _require_legacy_k3(train: TrainConfig) -> None:
+    """Only the old standalone K3 reader lacks a model and a resolved layout."""
+    optimizer = train.optimizer
+    if (
+        not isinstance(optimizer, DistMuonConfig) or train.receives_rollouts or train.uses_grain
+        or optimizer.has_matrix_threshold or optimizer.dist_muon_ns_backend != "torchtitan"
+    ):
+        raise ValueError("DistMuon identity requires the model to resolve its layout and backend")
+
+
+def _optimization_identity(train: TrainConfig, model: ModelConfig | None = None) -> dict:
+    resolved = None
+    if isinstance(train.optimizer, DistMuonConfig):
+        if model is not None:
+            resolved = resolve_dist_muon(train, model)
+        else:
+            _require_legacy_k3(train)
+    return _optimization_fields(train, resolved)
+
+
+def _optimization_fields(train: TrainConfig, resolved: ResolvedDistMuon | None) -> dict:
     """Bind active optimizer choices while preserving fixed-warmup AdamW digests.
 
     Older checkpoints cannot attest a warmup ratio, Muon recipe or rule order.
@@ -215,19 +273,35 @@ def _optimization_identity(train: TrainConfig) -> dict:
     if isinstance(optimizer, (MuonAdamWConfig, DistMuonConfig)):
         if optimizer.muon_ns_inductor_deterministic is not None:
             optimization["muon_ns_inductor_deterministic"] = optimizer.muon_ns_inductor_deterministic
-        if isinstance(optimizer, DistMuonConfig) and optimizer.dist_muon_compile_ns is None:
-            # K3 has a fixed layout and RMS scaling.
+        if isinstance(optimizer, DistMuonConfig) and (resolved is None or resolved.layout == "mla_kda"):
+            # Native K3 fixed the router, precision and RMS policy. Keep its
+            # historical digest even when eager execution is now explicit.
             fields = {"muon_lr", "muon_weight_decay", "muon_momentum", "muon_nesterov", "muon_ns_steps"}
+            optimization.update(optimizer.model_dump(mode="json", include=fields))
+            if resolved is not None and resolved.ns_backend != "torchtitan":
+                optimization.update(
+                    dist_muon_layout=resolved.layout,
+                    dist_muon_ns_backend=resolved.ns_backend,
+                    dist_muon_compile_ns=resolved.compile_ns,
+                    muon_ns_dtype=optimizer.muon_ns_dtype,
+                    steps=train.steps,
+                )
         else:
-            fields = set(_MUON_REQUIRED_FIELDS)
-        optimization.update(optimizer.model_dump(mode="json", include=fields))
-        if isinstance(optimizer, DistMuonConfig) and optimizer.dist_muon_compile_ns is not None:
-            # Mini binds the training horizon and the effective kernel.
-            optimization["steps"] = train.steps
-            optimization["dist_muon_compile_ns"] = optimizer.dist_muon_compile_ns
-            optimization["dist_muon_ns_backend"] = optimizer.dist_muon_ns_backend or "titaninfra"
-        elif isinstance(optimizer, MuonAdamWConfig) and optimizer.muon_qk_clip_tau is not None:
-            optimization["muon_qk_clip_tau"] = optimizer.muon_qk_clip_tau
+            recipe = muon_recipe(train)
+            optimization.update({field: recipe[field] for field in _MUON_REQUIRED_FIELDS})
+            if resolved is not None:
+                # Loop and Kimi-VL already bind their layout in the outer digest.
+                # A general matrix recipe must never inherit either sidecar identity.
+                if resolved.layout in MATRIX_DIST_MUON_KEYS:
+                    optimization["dist_muon_layout"] = resolved.layout
+                optimization.update(
+                    steps=train.steps,
+                    muon_include_router=resolved.include_router,
+                    dist_muon_compile_ns=resolved.compile_ns,
+                    dist_muon_ns_backend=resolved.ns_backend,
+                )
+            elif isinstance(optimizer, MuonAdamWConfig) and optimizer.muon_qk_clip_tau is not None:
+                optimization["muon_qk_clip_tau"] = optimizer.muon_qk_clip_tau
     if optimizer.layer_lr_overrides and len(optimizer.layer_lr_overrides) > 1:
         # Canonical JSON sorts mapping keys, but the first matching pattern wins.
         optimization["layer_lr_order"] = list(optimizer.layer_lr_overrides)
@@ -248,20 +322,33 @@ def dist_muon_binding(config: RLConfig) -> dict[str, str]:
     """Bind the layout, backend and optimization recipe before loading any shards."""
     train = getattr(config, "train", None)
     optimizer = getattr(train, "optimizer", None)
-    if not isinstance(optimizer, DistMuonConfig) or optimizer.dist_muon_compile_ns is None:
+    if not isinstance(optimizer, DistMuonConfig):
         return {}
-    from titaninfra.config._dist_muon import mini_dist_muon_layout, validate_kimi_vl_dist_muon
+    if getattr(config, "model", None) is None:
+        _require_legacy_k3(train)
+        return {}
+    from titaninfra.config._dist_muon import KIMI_VL_DIST_MUON_LAYOUT, mini_dist_muon_layout
     from titaninfra.config._pipeline import validate_rl_mesh
 
-    mesh = validate_rl_mesh(config)
-    if config.model.name == "kimi_k2_7/Kimi-VL-A3B":
+    mesh = validate_rl_mesh(config) if train.receives_rollouts else None
+    resolved = resolve_dist_muon(train, config.model, dp_shard=mesh["dp_shard"] if mesh else None)
+    if resolved.layout == "mla_kda":
+        # K3 has no independent RL checkpoint sidecar key.
+        return {}
+    if resolved.layout in MATRIX_DIST_MUON_KEYS:
+        raise ValueError(f"The {resolved.layout} DistMuon layout is Grain-only and cannot restore RL optimizer state.")
+    if mesh is None:
+        raise ValueError("DistMuon RL checkpoint requires a resolved trainer mesh")
+    if resolved.layout == "kimi_vl":
         key = "kimi_vl_dist_muon_sha256"
-        layout = validate_kimi_vl_dist_muon(train, config.model, mesh["dp_shard"])
-    else:
+        layout = KIMI_VL_DIST_MUON_LAYOUT
+    elif resolved.layout == "loop":
         key = "mini_dist_muon_sha256"
         layout = mini_dist_muon_layout(mesh["dp_replicate"], mesh["dp_shard"], mesh["ep"])
-        if layout is None or config.model.name != "inkling2_loop/Mini":
+        if layout is None:
             raise ValueError("Mini DistMuon checkpoint requires a supported full-matrix trainer layout")
+    else:
+        raise ValueError(f"Missing DistMuon checkpoint binding for layout={resolved.layout!r}")
     digest = _digest(
         {
             "layout": layout,
@@ -271,7 +358,7 @@ def dist_muon_binding(config: RLConfig) -> dict[str, str]:
             "param_dtype": config.model.param_dtype,
             "dtype": config.model.dtype,
             "reduce_dtype": config.model.reduce_dtype,
-            "optimization": _optimization_identity(train),
+            "optimization": _optimization_fields(train, resolved),
         }
     )
     return {key: digest}
@@ -318,13 +405,31 @@ def _runtime_identity(config: RLConfig, assets: tuple[_Asset, ...]) -> dict:
         schedule_identity = schedule.mode
     else:
         schedule_identity = config.physical_schedule
+    model_identity = config.model.model_dump(mode="json")
+    if config.model.lora is None:
+        # Keep the checkpoint digest of an existing full-training job stable.
+        # New manifests and config validation only use the nested schema.
+        model_identity.pop("lora", None)
+        model_identity.update(
+            lora_rank=None,
+            lora_alpha=16.0,
+            lora_target_modules=None,
+            lora_trainable_modules=[],
+            lora_expert_adapter_layout="per_expert",
+        )
     return {
         "asset_sha256": {asset.name: asset.sha256 for asset in assets},
-        "model": config.model.model_dump(mode="json"),
+        "model": model_identity,
+        **(
+            {"packed_trim_alignment": config.packed_trim_alignment}
+            if config.environment.dataset == task_pair.GEOMETRY_BASE_DATASET_PATH
+            and config.packed_trim_alignment is not None
+            else {}
+        ),
         **({"balance_packed_rows": True} if config.balance_packed_rows else {}),
         **({"deterministic_training": True} if config.deterministic_training else {}),
         "algorithm": config.algorithm.model_dump(mode="json"),
-        "optimization": _optimization_identity(config.train),
+        "optimization": _optimization_identity(config.train, config.model),
         "resources": resources,
         "generator": generator,
         "schedule": schedule_identity,
@@ -345,7 +450,8 @@ class TaskPairBinding:
 
     def verify(self, config: RLConfig | None = None, path: str | None = None) -> str:
         recipe = self.config if config is None else config
-        identity = _runtime_identity(recipe, _assets(Path(path or self.path), self.assets))
+        mini_base = recipe.environment.dataset == task_pair.GEOMETRY_BASE_DATASET_PATH
+        identity = _runtime_identity(recipe, _assets(Path(path or self.path), self.assets, mini_base=mini_base))
         verify_task_pair(recipe, self.digest, runtime_identity=identity)
         return self.digest
 
@@ -355,7 +461,7 @@ def bind_task_pair(config: RLConfig, hf_path: str, attempt_root: Path | None = N
     task_pair.validate_task_pair(config)
     if not task_pair.uses_task_pair_binding(config):
         return None
-    assets = _assets(Path(hf_path))
+    assets = _assets(Path(hf_path), mini_base=config.environment.dataset == task_pair.GEOMETRY_BASE_DATASET_PATH)
     manifest = resolve_task_pair(config, runtime_identity=_runtime_identity(config, assets))
     if manifest is None:
         raise ValueError("task pair resolution returned no identity")
