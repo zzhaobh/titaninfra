@@ -905,6 +905,29 @@ def _manifest_copy(original, destination, payload):
     return destination
 
 
+def test_archived_cycle_rejected_before_replay_even_with_infinite_override(tmp_path):
+    with ExitStack() as stack:
+        options, _, _, cfg = _pair(stack, tmp_path)
+        loader = options["loader"]
+        initial = loader.state_dict()
+        for field in ("source_attempt", "grain_attempt"):
+            root = options[field]
+            payload = json.loads((root / "resolved_config.json").read_bytes())
+            payload["train"]["grain_end_policy"] = "cycle"
+            retired = _manifest_copy(root, tmp_path / field, payload)
+            if field == "source_attempt":
+                pin = replace(options["control"], run_sha256=_sha(retired / "run.json"))
+                with pytest.raises(MigrationError, match="cycle"):
+                    prepare_replay(
+                        control=pin, source_attempt=retired, source_checkpoint=options["source_checkpoint"],
+                        cfg=replace(cfg, mode="infinite"),
+                    )
+            else:
+                with pytest.raises(MigrationError, match="cycle"):
+                    verify_migration(**(options | {"grain_attempt": retired}))
+            assert loader.state_dict() == initial and loader.index == loader.drawn == 0
+
+
 def test_replay_rejects_changed_validation_sampling_and_partial_or_async_restore(tmp_path):
     with ExitStack() as stack:
         origin, _, _, _, cfg = _source_fixture(stack, tmp_path)

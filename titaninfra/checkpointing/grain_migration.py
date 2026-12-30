@@ -386,6 +386,8 @@ def _check_replay_directories(
 
 
 def _manifest(root: Path) -> tuple[dict, dict]:
+    from titaninfra.planning.recovery import check_grain_policy
+
     run = json.loads((root / "run.json").read_text())
     cfg = json.loads((root / "resolved_config.json").read_text())
     expected = cfg.pop("sha256", None)
@@ -404,6 +406,10 @@ def _manifest(root: Path) -> tuple[dict, dict]:
     # but replay_options never included them in a stream or cursor identity.
     # Verify the original bytes above before editing the comparison copy.
     train = cfg["train"]
+    try:
+        check_grain_policy(train)
+    except ValueError as exc:
+        raise MigrationError(str(exc)) from exc
     _require("grain_worker_limit" not in train, "grain_worker_limit was never a saved option")
     if _RETIRED_WORKER_OPTIONS.intersection(train):
         streaming = train.get("data_loading") == "streaming" and "data_backend" not in train
