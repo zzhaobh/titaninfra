@@ -1,0 +1,46 @@
+# Compare the same Python paths on both sides, including acceptance code moved outside RL.
+production = "titaninfra/"
+acceptance = "tests/rl/"
+scripts = "scripts/"
+# Within each of these packages, direct children own their private members.
+private_packages = ["titaninfra.models", "titaninfra"]
+
+[[boundary]]
+code = "ARCH01"
+source = "titaninfra.*"
+targets = ["scripts", "tests", "internal"]
+reason = "Production code imports a test or acceptance script"
+
+[[boundary]]
+code = "ARCH02"
+source = "titaninfra.data.*"
+targets = ["titaninfra.rl", "titaninfra.engine", "titaninfra.optimizers", "titaninfra.trainer"]
+reason = "The data pipeline imports a training policy or execution backend"
+
+[[boundary]]
+code = "ARCH03"
+source = "titaninfra.*kernels*"
+targets = ["titaninfra.config.rl", "titaninfra.config.gpu", "titaninfra.rl",
+           "titaninfra.config.GRPOConfig", "titaninfra.config.SyncConfig", "titaninfra.config.DisjointGPUConfig"]
+reason = "A model kernel imports an RL algorithm, scheduling policy, or resource layout"
+
+[[boundary]]
+code = "ARCH04"
+source = "titaninfra.checkpointing.*"
+targets = ["titaninfra.engine"]
+reason = "Checkpointing imports the execution engine"
+
+[[boundary]]
+code = "ARCH05"
+source = "titaninfra.models.*"
+targets = ["titaninfra.engine", "titaninfra.trainer"]
+reason = "A model imports the training engine"
+
+# An intermediate helper can conceal the import but still leave policy branching in the kernel.
+[[pattern]]
+code = "ARCH07"
+source = "titaninfra.*kernels*"
+reason = "A kernel checks the training resource layout"
+pattern = "isinstance($VALUE, DisjointGPUConfig)"
+invalid = "isinstance(resources, DisjointGPUConfig)"
+valid = "isinstance(layout, TensorLayout)"
